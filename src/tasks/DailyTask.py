@@ -6,7 +6,7 @@ import numpy as np
 from ok.task.exceptions import FinishedException, TaskDisabledException
 from qfluentwidgets import FluentIcon
 
-from src.tasks import business_entry
+from src.tasks import business_entry, daily_settlement
 from src.tasks.BaseBD2Task import BaseBD2Task
 from src.tasks.claim_page import CONFIRM_TEXT, OVERLAY_DISMISS_KEYWORDS, REWARD_DIALOG_TITLES
 from src.tasks.map_trade.models import TemplateSpec
@@ -767,6 +767,7 @@ class DailyTask(TaskVisionMixin, QuickHuntConfigMixin, BaseBD2Task):
 
         wait = float(self.config.get("一键收菜菜单等待秒数", 8.0))
         first_wait = min(wait, BUSINESS_ENTRY_RETRY_SECONDS)
+        self._business_settlement_page = False
         self._click_reference(*BUSINESS_COLLECT_ENTRY_REFERENCE_POINT, after_sleep=1.0)  # 不用确认：还在主页就再点一次
         found, frame, boxes = self._wait_business_collect_popup(first_wait)
         # A click the game swallowed leaves home up: only then press again
@@ -792,6 +793,8 @@ class DailyTask(TaskVisionMixin, QuickHuntConfigMixin, BaseBD2Task):
             self.log_info("一键收菜：未检测到经营管理弹窗关键字，跳过点击。")
             self._status_set("一键收菜返回主页结果", "未执行")
             return self._step_failed("点了经营管理，没认出经营管理弹窗")
+        if self._business_settlement_page:
+            return self._run_business_settlement()
 
         claim = self._business_popup_box(boxes, frame, BUSINESS_COLLECT_CLAIM_TEXT)
         # The keyword gate can pass while the popup is still fading in (live
@@ -970,9 +973,57 @@ class DailyTask(TaskVisionMixin, QuickHuntConfigMixin, BaseBD2Task):
             self.info_set("business_collect 关键字", f"{count}/{len(BUSINESS_COLLECT_KEYWORDS)}")
             if count >= 2:
                 return True, frame, boxes
+            if self._settlement_title_in_boxes(boxes, frame):
+                self._business_settlement_page = True
+                return True, frame, boxes
             if monotonic() >= end_at:
                 return False, frame, boxes
             self.sleep(0.5)
+
+    @staticmethod
+    def _settlement_title_in_boxes(boxes: list, frame) -> bool:
+        """The 每日结算 page (the 2026-12-03 update's 经营管理): its title in
+        the top-left corner, where the old popup never put that word."""
+        height, width = frame.shape[:2]
+        for box in boxes:
+            if "每日结算" not in normalize_ocr_text(getattr(box, "name", "")):
+                continue
+            x, y = getattr(box, "x", None), getattr(box, "y", None)
+            if x is None or y is None:
+                continue
+            ref_x = x * REFERENCE_WIDTH / max(1, width)
+            ref_y = y * REFERENCE_HEIGHT / max(1, height)
+            if ref_x < 760 and ref_y < 110:
+                return True
+        return False
+
+    def _run_business_settlement(self) -> bool:
+        """一键收菜 on the 每日结算 page: the 餐馆营业额 row's 结算."""
+        label = "一键收菜"
+
+        def home_seen(frame) -> bool:
+            return self._frame_confirms_home(frame, "一键收菜返回主页")
+
+        row = daily_settlement.locate_row(self, daily_settlement.RESTAURANT_ROW, label)
+        if row is None:
+            daily_settlement.close_page(self, label, home_seen)
+            self._status_set("一键收菜结果", "每日结算页没找到餐馆营业额")
+            return self._step_failed("每日结算页上没找到「餐馆营业额」这一行")
+        if not row.enabled:
+            self._status_set("一键收菜结果", "结算按钮是灰的")
+            self.log_info("一键收菜：每日结算页「餐馆营业额」的结算是灰的，现在没有可收的。")
+            claimed = True
+        else:
+            self.log_info("一键收菜：每日结算页，按「餐馆营业额」的结算。")
+            claimed = daily_settlement.settle(self, label, row)
+            self._status_set("一键收菜结果", "已领取" if claimed else "未确认领取")
+        home_ok = daily_settlement.close_page(self, label, home_seen)
+        self._status_set("一键收菜返回主页结果", "通过" if home_ok else "失败")
+        if not claimed:
+            return self._step_failed("按了每日结算的「结算」，没看到领取结果")
+        if not home_ok:
+            return self._home_after_done("一键收菜")
+        return True
 
     def _business_popup_box(self, boxes: list, frame, keyword: str):
         """First box containing ``keyword`` whose centre lies inside the popup."""

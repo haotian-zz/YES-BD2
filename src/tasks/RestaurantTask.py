@@ -14,7 +14,7 @@ from qfluentwidgets import FluentIcon
 
 from ok.task.exceptions import FinishedException, TaskDisabledException
 
-from src.tasks import business_entry
+from src.tasks import business_entry, daily_settlement
 from src.tasks.recovery import recover_to_home
 from src.tasks.RewardClaimTasks import _ClaimTaskBase
 from src.utils.ocr_utils import keyword_match_count
@@ -53,8 +53,11 @@ class RestaurantStoneTask(_ClaimTaskBase):
     def run_claim(self) -> bool:
         if not self._wait_for_home_confirmation("常客圣石入口前主页确认"):
             return self._claim_fail("确认主页")
+        self._settlement_page = False
         if not self._open_business_popup():
             return self._claim_fail("打开经营管理")
+        if self._settlement_page:
+            return self._claim_on_settlement_page()
         if not self._go_to_restaurant():
             recover_to_home(self)
             return self._claim_fail("前往餐厅")
@@ -89,6 +92,34 @@ class RestaurantStoneTask(_ClaimTaskBase):
             return self._claim_fail("领取常客圣石")
         if not recover_to_home(self):
             return self._claim_fail("餐厅返回主页")
+        return True
+
+    def _settlement_page_seen(self, frame) -> bool:
+        """The 每日结算 page that replaced the 经营管理 popup (2026-12-03)."""
+        return self._title_visible(frame, daily_settlement.PAGE_TITLE, "每日结算")
+
+    def _claim_on_settlement_page(self) -> bool:
+        """The 格鲁菲餐厅 row's 结算 gives the regulars' stones (live 1080p
+        2026-12-03: 暗×10 风×18 火×20, no trip to the restaurant)."""
+        label = "领取常客圣石"
+        row = daily_settlement.locate_row(self, daily_settlement.REGULARS_ROW, label)
+        if row is None:
+            daily_settlement.close_page(self, label, self._home_only_read)
+            return self._claim_fail("每日结算页找格鲁菲餐厅")
+        if not row.enabled:
+            self.info_set("常客圣石结果", "结算按钮是灰的，今天没有可领的")
+            self.log_info("领取常客圣石：每日结算页「格鲁菲餐厅」的结算是灰的，今天没有可领的圣石。")
+            claimed = True
+        else:
+            claimed = daily_settlement.settle(self, label, row)
+            self.info_set("常客圣石结果", "已领取" if claimed else "未确认领取")
+            if claimed:
+                self.log_info("领取常客圣石：在每日结算页结算了「格鲁菲餐厅」。")
+        home_ok = daily_settlement.close_page(self, label, self._home_only_read)
+        if not claimed:
+            return self._claim_fail("每日结算页结算格鲁菲餐厅")
+        if not home_ok:
+            return self._claim_fail("每日结算返回主页")
         return True
 
     def _in_restaurant(self) -> bool:
@@ -151,6 +182,7 @@ class RestaurantStoneTask(_ClaimTaskBase):
             lambda: self._click_reference(*BUSINESS_ENTRY_POINT, after_sleep=1.2),
             [
                 Next("经营管理弹窗", self._popup_open, goal=True),
+                Next("每日结算页", self._settlement_page_seen, goal=True),
                 Next("主页", self._home_only_read, before=True),
             ],
             capture=self.capture_frame,
@@ -161,6 +193,7 @@ class RestaurantStoneTask(_ClaimTaskBase):
             clock=lambda: monotonic(),
         )
         if outcome:
+            self._settlement_page = outcome.screen == "每日结算页"
             return True
         if outcome.screen == "主页":
             self.log_info(

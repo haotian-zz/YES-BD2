@@ -605,6 +605,7 @@ class SquareGoddessEntryTest(unittest.TestCase):
         task.log_info = lambda message, notify=False: messages.append(message)
         recorded = []
         task._record_wish = lambda: recorded.append(True)
+        task._goddess_on_settlement_page = lambda: None  # 每日结算没成，走广场
         task._enter_square_from_home = lambda: True
         task._pray_at_goddess = lambda: task.done_already(GODDESS_WISHED_NOTE) or True
         task._return_home_from_square = lambda: True
@@ -622,6 +623,7 @@ class SquareGoddessEntryTest(unittest.TestCase):
         task.log_info = lambda message, notify=False: notifications.append(
             (message, notify)
         )
+        task._goddess_on_settlement_page = lambda: None  # 每日结算没成，走广场
         stages = []
         task._enter_square_from_home = lambda: stages.append("enter") or True
         task._pray_at_goddess = lambda: stages.append("pray") or True
@@ -644,6 +646,7 @@ class SquareGoddessEntryTest(unittest.TestCase):
         task.info_set = lambda *_args, **_kwargs: None
         task.log_info = lambda *_args, **_kwargs: None
         task._status_set = lambda *_args: None
+        task._goddess_on_settlement_page = lambda: None  # 每日结算没成，走广场
         stages = []
         task._enter_square_from_home = lambda: stages.append("enter") or True
         task._pray_at_goddess = lambda: stages.append("pray") or False

@@ -42,6 +42,7 @@ from src.utils.fantasia_square import (
     SQUARE_CARTRIDGE_SLOT_POINT,
     square_card_point,
 )
+from src.tasks import daily_settlement
 from src.utils.field_followers import FOLLOWERS_ABSENT, FOLLOWERS_DONE_TODAY
 from src.utils.goddess_navigation import (
     NEW_DAILY_ICON,
@@ -237,6 +238,9 @@ class SquareGoddessTask(BaseBD2Task):
     def run(self):
         self.done_already_note = ""
         self.info_set("状态", "广场女神像启动。")
+        settled = self._goddess_on_settlement_page()
+        if settled is not None:
+            return settled
         self.log_info("广场女神像：开始从主页进入梦幻广场。")
         if not self._enter_square_from_home():
             self.info_set("状态", "广场女神像失败：未能进入梦幻广场。")
@@ -273,6 +277,56 @@ class SquareGoddessTask(BaseBD2Task):
         self.info_set("状态", "女神像许愿完成并返回主页。")
         self.log_completion("广场女神像：许愿完成并返回主页。")
         return True
+
+    def _goddess_on_settlement_page(self) -> bool | None:
+        """The home 每日结算 page (2026-12-03 update): its 玩法奖励 row lists
+        「广场-女神像祈祷 N」, and its 结算 with N=1 completed 「向女神像许愿
+        1/1」 without going to the square (live 1080p 2026-12-03).  N=0: the
+        wish is made today.  ``None``: the page did not work out, go to the
+        square the old way."""
+        label = "广场女神像"
+
+        def wanted(row) -> bool:
+            count = daily_settlement.goddess_count(row.text)
+            return count is None or count >= 1
+
+        self.info_set("当前阶段", "每日结算页结算女神像祈祷")
+        result = daily_settlement.settle_row_from_home(
+            self, label, daily_settlement.PLAY_REWARD_ROW, self._home_frame_seen, wanted=wanted
+        )
+        if result == "settled":
+            self._record_wish()
+            self._status_set("女神像许愿结果", "每日结算")
+            self.info_set("状态", "在每日结算页结算了女神像祈祷。")
+            self.log_completion("广场女神像：在每日结算页结算了「玩法奖励」（女神像祈祷）。")
+            return True
+        if result == "already":
+            self._record_wish()
+            self._status_set("女神像许愿结果", "今天已许愿")
+            self.info_set("状态", "每日结算页女神像祈祷是 0，今天已许愿。")
+            self.log_completion("广场女神像：每日结算页「女神像祈祷」没有可结算的，今天已许愿，跳过。")
+            return True
+        self.log_info("广场女神像：每日结算页没结算成，改去梦幻广场许愿。")
+        return None
+
+    def _home_frame_seen(self, frame) -> bool:
+        """主页 on one frame (the same three signals as the wait below)."""
+        left_text = self._ocr_text(frame, name="主页左列", roi=HOME_LEFT_COLUMN_OCR_REFERENCE_ROI)
+        gacha = home_gacha_ocr_with_fallback(
+            lambda scale: self._ocr_text(
+                frame,
+                name=f"主页抽抽乐 x{scale:g}",
+                roi=HOME_GACHA_OCR_REFERENCE_ROI,
+                ocr_scale=scale,
+            )
+        )
+        return home_confirmation_passes(
+            left_hits=home_left_column_hits(left_text),
+            required_left_hits=HOME_LEFT_COLUMN_REQUIRED_HITS,
+            brightness=home_left_column_brightness(frame),
+            brightness_threshold=self._home_p95_threshold(),
+            gacha_ocr_text=gacha.text,
+        )
 
     def _return_home_from_square(self) -> bool:
         self.info_set("当前阶段", "广场返回主页")
