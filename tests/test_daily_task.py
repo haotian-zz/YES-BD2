@@ -1395,14 +1395,19 @@ class DailyTaskHelperTest(unittest.TestCase):
             (1599 / 1920, 963 / 1080, 1720 / 1920, 1018 / 1080),
             QUICK_HUNT_BUTTON_ROI,
         )
+        # Both reach 845: above 20 hunts the dialog grows and the buttons
+        # move from y≈783 to y≈810 (live 2026-12-03, 180 free rice).
         self.assertEqual(
-            (623 / 1920, 257 / 1080, 1298 / 1920, 826 / 1080),
+            (623 / 1920, 257 / 1080, 1298 / 1920, 845 / 1080),
             QUICK_HUNT_COUNT_ROI,
         )
         self.assertEqual(
-            (963 / 1920, 764 / 1080, 1136 / 1920, 805 / 1080),
+            (963 / 1920, 764 / 1080, 1136 / 1920, 845 / 1080),
             QUICK_HUNT_START_ROI,
         )
+        for button_y in (783, 810):
+            self.assertLess(QUICK_HUNT_START_ROI[1], (button_y - 18) / 1080)
+            self.assertGreater(QUICK_HUNT_START_ROI[3], (button_y + 18) / 1080)
         self.assertEqual(
             (857 / 1920, 965 / 1080, 1055 / 1920, 1019 / 1080),
             QUICK_HUNT_REWARD_ROI,

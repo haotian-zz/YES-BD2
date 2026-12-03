@@ -218,9 +218,14 @@ SMALL_TEXT_HEIGHT = 2160
 
 QUICK_HUNT_BUTTON_ROI = _quick_hunt_relative_roi(1720, 1018, 1599, 963)
 
-QUICK_HUNT_COUNT_ROI = _quick_hunt_relative_roi(1298, 826, 623, 257)
+# Above 20 hunts the dialog adds a line (「每次进行20次狩猎，若中途断线，将返还
+# 未消耗的米饭。」) and grows: 取消 / 「狩猎 🍚 N」 move from y≈783 down to y≈810
+# (free rice 180 = 30 hunts since the 2026-12-03 update; live 1080p).  The old
+# bottom edge 805 cut the button text in half, the cost read None and every
+# quick hunt was cancelled, so both rows reach 845 and cover either height.
+QUICK_HUNT_COUNT_ROI = _quick_hunt_relative_roi(1298, 845, 623, 257)
 
-QUICK_HUNT_START_ROI = _quick_hunt_relative_roi(1136, 805, 963, 764)
+QUICK_HUNT_START_ROI = _quick_hunt_relative_roi(1136, 845, 963, 764)
 
 QUICK_HUNT_REWARD_ROI = _quick_hunt_relative_roi(1055, 1019, 857, 965)
 # After the 点击画面即可返回 tap: how long the reward page may take to go.
