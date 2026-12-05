@@ -122,6 +122,7 @@ class DailyBatchTaskTest(unittest.TestCase):
             "领取成就奖励",
             # Leo 2026-10-03: the red-badged 活动 pages, after the mail.
             "领取活动奖励",
+            "领取人气投票",
             # User 2026-09-28: collection runs daily until the week is done;
             # 2026-10-03: as the very last item, after the mail.
             "每周跑图",
