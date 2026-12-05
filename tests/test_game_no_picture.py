@@ -115,7 +115,10 @@ class ZeroSizeLogTest(unittest.TestCase):
 
     def test_no_log_is_none(self):
         self.assertIsNone(ZeroSizeLog(self.path).new_lines())
-        self.assertIsNone(ZeroSizeLog(None).new_lines())
+        # None means "this user's Player.log": on a PC where that log exists
+        # (win4090 runs BD2 as the same user) it is read, so it is hidden here.
+        with mock.patch.object(game_no_picture, "player_log_path", lambda: None):
+            self.assertIsNone(ZeroSizeLog(None).new_lines())
 
 
 class NoPictureWatchTest(unittest.TestCase):
