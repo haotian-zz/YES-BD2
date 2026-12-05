@@ -153,6 +153,16 @@ class CalendarEntry:
     aliases: tuple[str, ...] = ()
     sell: bool = True
     reserve: int = 0
+    # The amount left after selling may lie in [keep_low, keep_high] instead
+    # of the usual [reserve, reserve + slack] (slimes: Leo 2026-11-10
+    # 「留20000個 拉完條 -5%~+10% 都可以」).  None = the usual range.
+    keep_low: int | None = None
+    keep_high: int | None = None
+    # 史莱姆 / 招募契约书: an account asset sold by the player's own keep setting,
+    # not by the price table.  The owned count is always checked against MAX.
+    asset: bool = False
+    # 招募契约书: the count the plan was made from; another count sells nothing.
+    expect_owned: int | None = None
 
 
 @dataclass(frozen=True)
@@ -161,6 +171,10 @@ class NavigationResult:
     state: ScreenState
     message: str = ""
     map_page_mode: MapPageMode = MapPageMode.UNKNOWN
+    # A field battle met at the start of the step was run from and the step
+    # stopped there: the map it stands on is to be cleared first (Leo
+    # 2026-11-18 「撞怪後 逃跑 然後清怪」).
+    fled_battle: bool = False
 
 
 @dataclass(frozen=True)
@@ -318,6 +332,14 @@ WALK_ONLY_TARGETS = frozenset(
 COVERED_CIRCLE_ICONS = {
     "迪尔索特港口城市": "迪尔索特旅馆",
 }
+# The same maps' ≡-menu row that leaves for a place with its own circle:
+# 第16章's 旅馆 is a map of its own, its circle beside the arrival (Leo
+# 2026-11-11).  Used only on the pass after 艾琳 (TOWN_THEN_LAST_CARD_IDS);
+# that day every area-map try read no 「迪尔索特旅馆」 and 第16章 was skipped
+# after ~4 min; the ≡ menu read 「旅馆 商店 酒馆 招募 艾琳」.
+COVERED_CIRCLE_NAV_ENTRIES = {
+    "迪尔索特港口城市": "旅馆",
+}
 CIRCLE_EXIT_WALKS = {
     "Q_sp18": ("科库托斯暗黑神殿", "科库托斯圣域"),
 }
@@ -369,6 +391,13 @@ RESUMING_WALK_CARD_IDS = frozenset(
 # leaves the character on its exit, where clicking the 拍卖场 exit does
 # nothing (~9 s lost before the restart); Leo left the call to Claude.
 LAST_MAP_THEN_TOWN_CARD_IDS = frozenset({"Q_cp3"})
+# Cards whose pass after the 艾琳 restart runs town -> last map -> back
+# through the middle maps -> town, and may leave the town by its ≡-menu row
+# (COVERED_CIRCLE_NAV_ENTRIES) when the area map still shows no circle.  Leo
+# 2026-11-11, 第16章: the town's circle can hide under a name or the inn; the
+# inn is its own map with its own circle; 「從戰鬥二倒回來比較順」; 「這方法僅限
+# 傳艾琳後 地圖辨識不出傳送陣 才這樣做」.
+TOWN_THEN_LAST_CARD_IDS = frozenset({"Q_sp16"})
 # How long such a walk may keep going, catches included (Leo: 60 s); a
 # screen still for STUCK_SECONDS ends it sooner (Leo 2026-10-14).
 RESUMING_WALK_TIMEOUT = 60.0
@@ -640,6 +669,33 @@ RECIPE_TEMPLATES = {
     "地狱火紫菜包饭": "image/Shop/cook_Hellfire Gimbap.png",
 }
 COOKING_RECIPE_TEMPLATES.update(RECIPE_TEMPLATES)
+
+# 「額外料理」 (Leo 2026-11-10): dishes the game's 2026-11-19 update starts
+# selling at ↑120%.  Lowest priority: cooked after everything else, each one
+# can be unticked.  They are old recipes, so the cards were cut from Leo's own
+# cooking list (2560x1440, 2026-11-10) at the other cards' size.  The seventh,
+# 三文鱼芥末寿司 (22号), came with Leo's sheet of 2026-11-19 (「跑商又改了」);
+# EXTRA_COOKING_FIRST_SIX is what settings saved before it were ticked from.
+EXTRA_COOKING_FIRST_SIX = (
+    "凯洛养身汤",
+    "藏红花甜茶",
+    "水果冰沙",
+    "巧克力面包",
+    "黑啤酒炖锅",
+    "土豆汤",
+)
+EXTRA_COOKING_RECIPES = (*EXTRA_COOKING_FIRST_SIX, "三文鱼芥末寿司")
+EXTRA_RECIPE_TEMPLATES = {
+    "凯洛养身汤": "image/Shop/cook_Kello Wellness Soup.png",
+    "藏红花甜茶": "image/Shop/cook_Saffron Sweet Tea.png",
+    "水果冰沙": "image/Shop/cook_Fruit Smoothie.png",
+    "巧克力面包": "image/Shop/cook_Chocolate Bread.png",
+    "黑啤酒炖锅": "image/Shop/cook_Dark Beer Stew.png",
+    "土豆汤": "image/Shop/cook_Potato Soup.png",
+    "三文鱼芥末寿司": "image/Shop/cook_Salmon Wasabi Sushi.png",
+}
+COOKING_RECIPE_TEMPLATES.update(EXTRA_RECIPE_TEMPLATES)
+EXTRA_COOKING_KEY = "额外料理"
 
 DEFAULT_SALE_WHITELIST = (
     "蜂蜜黄油杏仁",

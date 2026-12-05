@@ -137,6 +137,7 @@ LOCKED_NOTE = (
 )
 NOT_STARTED_NOTE = "一键日常没能开始（可能有别的任务正在跑），这次没有跑。"
 NO_LOGIN_NOTE = "等了 {m} 分钟，游戏还是没打开或没登录进去，这次没有跑。"
+CLONE_FAILED_NOTE = "要在桌面分身跑，但分身没能打开：{why}。这次没有跑。"
 # Opening the game and logging in (a patch download included) is done well
 # within this; AutoLoginTask gives a stuck login up after 3 x 5 minutes.
 WATCHDOG_MINUTES = 25
@@ -190,13 +191,24 @@ def after_start(started: bool) -> None:
     QTimer.singleShot(WATCHDOG_MINUTES * 60_000, guarded("scheduled start check", _check_begun))
 
 
+def clone_failed(why: str) -> None:
+    """定时启动 chose the 桌面分身 and it did not open: say so now, not when
+    the watchdog gives up."""
+    global _watch_started
+    _watch_started = None
+    report_failure(CLONE_FAILED_NOTE.format(why=why.rstrip("。")))
+
+
 def begun_since(since: float) -> bool:
     from src.tasks import run_report
-    from src.ui.shell import data
+    from src.ui.shell import clone_flow, data
 
     batch = data.task_by_name(data.DAILY_BATCH)
     label = getattr(batch, "batch_label", None) or "一键完成日常"
-    for report in (run_report.active(), run_report.load(label)):
+    # The run in the 桌面分身 is only saved when it ends; while it goes, the
+    # tool there publishes it.
+    here_or_clone = clone_flow.active_run()[0]
+    for report in (here_or_clone, run_report.active(), run_report.load(label)):
         if report and report.get("label") == label and (report.get("started") or 0) >= since:
             return True
     return False
@@ -208,7 +220,9 @@ def _check_begun(rechecks: int = 0) -> None:
     since = _watch_started
     if since is None or begun_since(since):
         return
-    if data.busy() and rechecks < WATCHDOG_RECHECKS:
+    from src.ui.shell import clone_flow
+
+    if (data.busy() or clone_flow.busy_in_clone()) and rechecks < WATCHDOG_RECHECKS:
         QTimer.singleShot(
             WATCHDOG_RECHECK_MINUTES * 60_000,
             guarded("scheduled start check", lambda: _check_begun(rechecks + 1)),
@@ -423,6 +437,25 @@ def _batch_items() -> list:
     return data.batch_children(data.task_by_name(data.DAILY_BATCH))
 
 
+def _batch_cards() -> list:
+    """The same as cards (每日结算's items as one, data.batch_cards)."""
+    from src.ui.shell import data
+
+    return data.cards_of(_batch_items())
+
+
+def _card_on(item, keys) -> bool:
+    from src.ui.shell import data
+
+    return data.card_on(item, keys)
+
+
+def _card_parts(item) -> tuple:
+    from src.ui.shell import data
+
+    return data.card_parts(item)
+
+
 def account_ticks(account_id: str) -> set[str]:
     """What the 帳號 has ticked: the current one's from 一键日常 itself."""
     items = _batch_items()
@@ -587,7 +620,7 @@ class TaskPickDialog(Floating):
         # Until a box is touched, the ticks follow the 帳號 picked above.
         self._follow = slot.tasks is None
 
-        self.items = _batch_items()
+        self.items = _batch_cards()
         self._settings = {k: dict(v) for k, v in slot.settings.items()}
         chosen = account_ticks(self._account) if slot.tasks is None else set(slot.tasks)
         # Each item: its box, then its ⚙ in a column of their own so they
@@ -603,10 +636,10 @@ class TaskPickDialog(Floating):
         rows = max(1, (len(self.items) + self.COLUMNS - 1) // self.COLUMNS)
         for index, item in enumerate(self.items):
             row, half = index % rows, index // rows
-            box = CheckBox(item.name, item.key in chosen)
+            box = CheckBox(item.name, _card_on(item, chosen))
             box.toggled.connect(self._ticked)
             grid.addWidget(box, row, 3 * half, Qt.AlignVCenter)
-            if item_setting_keys(item.task):
+            if any(item_setting_keys(part.task) for part in _card_parts(item)):
                 # Its own settings for this slot only (镜中之战's 倍数 ...).
                 gear = _Gear(lambda i=item: self._edit_item(i))
                 grid.addWidget(gear, row, 3 * half + 1, Qt.AlignVCenter)
@@ -642,7 +675,7 @@ class TaskPickDialog(Floating):
         if self._follow:
             ticked = account_ticks(account_id)  # that 帳號's own ticks
             for item, box in zip(self.items, self.boxes):
-                box.set_checked_quietly(item.key in ticked)
+                box.set_checked_quietly(_card_on(item, ticked))
             self._count()
 
     def _show_account(self) -> None:
@@ -650,19 +683,25 @@ class TaskPickDialog(Floating):
             pill.setChecked(pill.account_id == self._account)
 
     def _edit_item(self, item) -> None:
-        dialog = ItemSettingsDialog(item, self._settings.get(item.key, {}), self)
+        if getattr(item, "parts", ()):
+            own = {part.key: self._settings.get(part.key, {}) for part in item.parts}
+        else:
+            own = self._settings.get(item.key, {})
+        dialog = ItemSettingsDialog(item, own, self)
         if dialog.exec():
-            own = dialog.changed()
-            if own:
-                self._settings[item.key] = own
-            else:
-                self._settings.pop(item.key, None)
+            for key, changed in dialog.changed_by_key().items():
+                if changed:
+                    self._settings[key] = changed
+                else:
+                    self._settings.pop(key, None)
             self._show_gears()
 
     def _show_gears(self) -> None:
         # Violet where this slot has its own settings for the item.
+        cards = {item.key: item for item in self.items}
         for key, gear in self.gears.items():
-            own = bool(self._settings.get(key))
+            keys = [part.key for part in _card_parts(cards[key])] if key in cards else [key]
+            own = any(self._settings.get(each) for each in keys)
             gear.set_own(own)
             gear.setToolTip(t("这个时段自己的设定（已改）") if own else t("这个时段自己的设定"))
 
@@ -690,7 +729,12 @@ class TaskPickDialog(Floating):
 
     def tasks(self) -> list[str]:
         """The items ticked here."""
-        return [item.key for item, box in zip(self.items, self.boxes) if box.isChecked()]
+        return [
+            part.key
+            for item, box in zip(self.items, self.boxes)
+            if box.isChecked()
+            for part in _card_parts(item)
+        ]
 
     def mouseReleaseEvent(self, event):
         if not self.panel.geometry().contains(event.position().toPoint()):
@@ -754,7 +798,18 @@ class ItemSettingsDialog(Floating):
         from src.ui.shell.config_form import ConfigForm
 
         super().__init__(parent)
-        self.task = slot_task(item.task, own)
+        # 每日结算 (several items): ``own`` is item key -> its own, and each
+        # item with settings gets its form under its name.
+        self._several = bool(getattr(item, "parts", ()))
+        parts = [
+            part for part in (item.parts if self._several else (item,))
+            if item_setting_keys(part.task)
+        ]
+        self.tasks = {
+            part.key: slot_task(part.task, own.get(part.key, {}) if self._several else own)
+            for part in parts
+        }
+        self.task = next(iter(self.tasks.values()), None)
         column = self.column
         head = hbox(None, (0, 0, 0, 0), 12)
         head.addWidget(HeroIcon("settings", 40), 0, Qt.AlignTop)
@@ -763,8 +818,14 @@ class ItemSettingsDialog(Floating):
         titles.addWidget(Text("只在这个时段这样跑，任务本身的设定不变", "sub", wrap=True))
         head.addLayout(titles, 1)
         column.addLayout(head)
-        self.form = ConfigForm(self.task, keys=item_setting_keys(item.task))
-        column.addWidget(self.form)
+        self.forms = []
+        for part in parts:
+            if self._several:
+                column.addWidget(Text(part.short, "h3"))
+            form = ConfigForm(self.tasks[part.key], keys=item_setting_keys(part.task))
+            column.addWidget(form)
+            self.forms.append(form)
+        self.form = self.forms[0] if self.forms else None
         buttons = hbox(None, (0, 6, 0, 0), 8)
         self.back = Button("", "ghost", "rotate-ccw", on_click=self._same_as_item)
         self.back.setFixedSize(DELETE_SIZE, DELETE_SIZE)
@@ -776,13 +837,19 @@ class ItemSettingsDialog(Floating):
         column.addLayout(buttons)
 
     def _same_as_item(self) -> None:
-        for key in list(self.task.config.changed):
-            self.task.config[key] = self.task.config._base.get(key)
-        self.form.sync()
+        for task in self.tasks.values():
+            for key in list(task.config.changed):
+                task.config[key] = task.config._base.get(key)
+        for form in self.forms:
+            form.sync()
 
     def changed(self) -> dict:
         """The settings this slot runs differently from the item's own."""
-        return dict(self.task.config.changed)
+        return dict(self.task.config.changed) if self.task is not None else {}
+
+    def changed_by_key(self) -> dict[str, dict]:
+        """Item key -> its changed settings (every item of 每日结算)."""
+        return {key: dict(task.config.changed) for key, task in self.tasks.items()}
 
     def mouseReleaseEvent(self, event):
         if not self.panel.geometry().contains(event.position().toPoint()):

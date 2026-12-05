@@ -46,6 +46,7 @@ from src.utils import accounts
 from src.ui.shell.safe import guarded
 from src.ui.shell.trade_line import TradeLine
 from src.ui.shell.widgets import (
+    Alert,
     SHADOW_MARGINS,
     Bar,
     Button,
@@ -108,6 +109,8 @@ def summary_switch_text(label: str) -> str:
 
 
 class ClickableCard(Card):
+    edge_fades = True
+
     def __init__(self, parent=None, tone: str | None = None, on_click: Callable | None = None):
         super().__init__(parent, tone)
         self._on_click = on_click
@@ -286,7 +289,7 @@ class BoardTile(ClickableCard):
         self.tile.follow_hover(self)
         top.addWidget(self.tile)
         top.addStretch(1)
-        self.include = CheckBox("", child.included, box=20)
+        self.include = CheckBox("", child.included)
         self.include.setFixedSize(26, 26)
         self.include.setToolTip(t("勾选：一键完成日常会跑这项"))
         if on_include is not None:
@@ -587,7 +590,11 @@ class GameSizeCard(Card):
         self.combo = ComboBox(self)
         for size in self._sizes:
             self.combo.addItem(f"{GAME_SIZES[size]} · {format_resolution(size)}", userData=size)
-        self.combo.setCurrentIndex(self._sizes.index(DEFAULT_MANUAL_RESOLUTION))
+        from src.utils import game_size
+
+        self._saved = game_size.saved_size()
+        start = self._saved if self._saved in self._sizes else DEFAULT_MANUAL_RESOLUTION
+        self.combo.setCurrentIndex(self._sizes.index(start))
         self.combo.setMinimumWidth(150)
         row.addWidget(self.combo)
         self.apply_button = Button("调整", "secondary", size="sm")
@@ -597,8 +604,19 @@ class GameSizeCard(Card):
         self.combo.currentIndexChanged.connect(self._picked)
         self._message = ""
         self._message_at = 0.0
-        # Until someone picks a size, the list follows the game window.
-        self._user_picked = False
+        # Until someone picks a size, the list follows the game window; a
+        # saved size is the player's pick (2026-12-04 「自选分辨率…记忆」).
+        self._user_picked = self._saved is not None
+        # Each newly opened game window is set to the saved size once.  Its
+        # own timer: the 首页 only refreshes while it is shown and idle.
+        self._watch = game_size.SavedSizeWatch()
+        self._watch_timer = QTimer(self)
+        self._watch_timer.setInterval(1000)
+        self._watch_timer.timeout.connect(
+            guarded("game size watch", self._watch_tick, self._watch_timer.stop)
+        )
+        self._watch_timer.start()
+        self.apply_button.clicked.connect(self._pressed)
 
     @property
     def selected_resolution(self) -> tuple[int, int]:
@@ -607,6 +625,53 @@ class GameSizeCard(Card):
 
     def _picked(self, _index: int) -> None:
         self._user_picked = True
+
+    def _pressed(self) -> None:
+        # A size set by hand is this window's: the watch leaves it alone.
+        self._watch.done(self._live_hwnd())
+
+    def remember_resolution(self, size: tuple[int, int]) -> None:
+        """「调整」 worked: keep the size for next time (the controller calls this)."""
+        from src.utils import game_size
+
+        size = (int(size[0]), int(size[1]))
+        if size not in self._sizes:
+            return
+        game_size.remember_size(size)
+        self._saved = size
+        self._user_picked = True
+        self._watch.done(self._live_hwnd())
+
+    def _live_hwnd(self) -> int:
+        from ok import og
+
+        window = getattr(getattr(og, "device_manager", None), "hwnd_window", None)
+        if window is None or not getattr(window, "exists", False):
+            return 0
+        return int(getattr(window, "hwnd", 0) or 0)
+
+    def _idle(self) -> bool:
+        from ok import og
+
+        executor = getattr(og, "executor", None)
+        if getattr(executor, "current_task", None) is not None:
+            return False
+        try:
+            from src.utils.clone_desktop import in_clone
+
+            # The tool inside a 桌面分身 leaves the clone's game as it is.
+            return not in_clone()
+        except Exception:
+            return True
+
+    def _watch_tick(self) -> None:
+        if self.controller.busy:
+            return
+        hwnd = self._live_hwnd()
+        due = self._watch.due(hwnd, self._live_size(), self._saved, self._idle(), time.monotonic())
+        if due:
+            self._watch.done(hwnd)
+            self.controller.apply_saved_resolution(self._saved)
 
     def set_status(self, status: str) -> None:
         self._message = status
@@ -636,7 +701,16 @@ class GameSizeCard(Card):
         if size is None:
             self.status.set_text("游戏开着时，选好大小按「调整」")
             return
-        self.status.set_text(tf("现在 {size}，选好大小按「调整」", size=self._format(size)))
+        if self._saved is not None:
+            self.status.set_text(
+                tf(
+                    "现在 {size} · 游戏打开时自动调成 {saved}",
+                    size=self._format(size),
+                    saved=self._format(self._saved),
+                )
+            )
+        else:
+            self.status.set_text(tf("现在 {size}，选好大小按「调整」", size=self._format(size)))
         if not self._user_picked and size in self._sizes:
             index = self._sizes.index(size)
             if self.combo.currentIndex() != index:
@@ -759,7 +833,22 @@ class HomePage(Page):
             t("打开启动器或工具后自动开始一键日常，只跑今天还没做的；游戏没开会自己打开并登录")
         )
         self.autorun_box.toggled.connect(autorun.set_enabled)
-        buttons.addWidget(self.autorun_box, 0, Qt.AlignHCenter)
+        # 玩家 2026-11-16, Leo 「開啟程式就跑 和定時跑 都可以選擇是要在桌面
+        # 還是桌面分身」, 「設計的有點違和了」: a second box like the first,
+        # under it, on PCs that have the 桌面分身.  Leo 「要上面那個勾選才可以勾
+        # 不然就文字變淡」: it is there all the time, usable (and its words
+        # dark) only while the box above is ticked.  定时启动 has its own box.
+        self.autorun_clone = CheckBox("在桌面分身跑", autorun.in_clone_chosen())
+        self.autorun_clone.setToolTip(t("打开工具自动跑时在桌面分身跑；不勾就在桌面跑"))
+        self.autorun_clone.toggled.connect(autorun.set_in_clone)
+        self._show_autorun_clone(autorun.enabled())
+        self.autorun_box.toggled.connect(self._show_autorun_clone)
+        # Both boxes start at the same left edge, the pair in the middle.
+        boxes = QWidget()
+        column = vbox(boxes, (0, 0, 0, 0), 6)
+        column.addWidget(self.autorun_box, 0, Qt.AlignLeft)
+        column.addWidget(self.autorun_clone, 0, Qt.AlignLeft)
+        buttons.addWidget(boxes, 0, Qt.AlignHCenter)
         buttons.addStretch(1)
         hero.addLayout(buttons)
         layout.addWidget(self.hero)
@@ -816,7 +905,7 @@ class HomePage(Page):
         self.schedule_card.refresh()
         batch = data.task_by_name(data.DAILY_BATCH)
         data.sync_weekly_ticks(batch)
-        children = data.batch_children(batch)
+        children = data.batch_cards(batch)
         included = [child for child in children if child.included]
         done = [child for child in included if data.child_done(child)]
         remaining = [child for child in included if not data.child_done(child)]
@@ -827,7 +916,9 @@ class HomePage(Page):
             self.hero_sub.set_text("到「任务设定」把要跑的项目加进一键日常")
         elif remaining:
             self.hero_title.set_text(tf("还剩 {n} 项", n=len(remaining)))
-            estimate = data.estimate_seconds(child.name for child in remaining)
+            estimate = data.estimate_seconds(
+                name for child in remaining for name in data.child_names(child)
+            )
             self.hero_sub.set_text(
                 tf("预计 {time}（照上次的用时估算）", time=fmt_minutes(estimate))
                 if estimate
@@ -854,6 +945,8 @@ class HomePage(Page):
         # Still usable then: the tool in the clone takes the run when it is free.
         self.start_clone.setEnabled(not data.busy())
         self.autorun_box.set_checked_quietly(autorun.enabled())
+        self.autorun_clone.set_checked_quietly(autorun.in_clone_chosen())
+        self._show_autorun_clone(autorun.enabled())
         # Leo 2026-10-09: players must see that it is about to start by itself.
         left = autorun.seconds_left()
         self.cancel_autorun.setVisible(left is not None)
@@ -937,7 +1030,7 @@ class HomePage(Page):
                 tile.order.setEnabled(not busy)
             tile.set_included(child.included)
             if data.child_done(child):
-                record = data.last_run(child.name) or {}
+                record = data.child_record(child) or {}
                 finished = record.get("finished")
                 when = data.clock_text(finished)
                 if child.weekly and data.day_text(finished) != "今天":
@@ -966,7 +1059,7 @@ class HomePage(Page):
         # Lay out now (not on the next event) so the cards can be put back and slid.
         self.tiles.activate()
         batch = data.task_by_name(data.DAILY_BATCH)
-        self._tile_keys = [child.key for child in data.batch_children(batch)]
+        self._tile_keys = [child.key for child in data.batch_cards(batch)]
         tile.order.set_first(first)
         self.map_order.set_text("跑图顺序：最先跑" if first else "跑图顺序：最后跑")
 
@@ -1036,9 +1129,7 @@ class HomePage(Page):
 
     def _set_included(self, key: str, on: bool) -> None:
         """Same switch as 「加入一键完成日常」 on the item's settings page."""
-        batch = data.task_by_name(data.DAILY_BATCH)
-        if batch is not None:
-            batch.config[key] = bool(on)
+        data.set_included(data.task_by_name(data.DAILY_BATCH), key, on)
         self.refresh()
 
     def _confirm(self, batch, clone: bool) -> str | None:
@@ -1054,7 +1145,7 @@ class HomePage(Page):
         if picked is None:
             return None
         mode, ticks = picked
-        for key, on in ticks.items():
+        for key, on in data.expand_ticks(ticks).items():
             if bool(batch.config.get(key, True)) != on:
                 batch.config[key] = on
         return RUN_MODE_INCOMPLETE if mode == run_confirm.MODE_LEFT else RUN_MODE_ALL
@@ -1070,6 +1161,19 @@ class HomePage(Page):
         if run_mode is not None:
             actions.start(batch, self.window(), run_mode)
             self.refresh()
+
+    def _show_autorun_clone(self, on: bool) -> None:
+        self.autorun_clone.setVisible(clone_flow.available())
+        self.autorun_clone.setEnabled(bool(on))
+        # The ticked square faded with its words, so it does not look in use.
+        from PySide6.QtWidgets import QGraphicsOpacityEffect
+
+        if on:
+            self.autorun_clone.setGraphicsEffect(None)
+        elif not isinstance(self.autorun_clone.graphicsEffect(), QGraphicsOpacityEffect):
+            faded = QGraphicsOpacityEffect(self.autorun_clone)
+            faded.setOpacity(0.45)
+            self.autorun_clone.setGraphicsEffect(faded)
 
     def _start_in_clone(self) -> None:
         batch = data.task_by_name(data.DAILY_BATCH)
@@ -1354,8 +1458,9 @@ class HomePage(Page):
         # Leo 2026-11-04 「報表要說明清楚」: a failed run with an FPS tool open says so.
         from src.ui.shell.fps_notice import WarnIcon
 
-        self.sum_fps = QWidget()
-        fps_row = hbox(self.sum_fps, (0, 0, 0, 0), 8)
+        # oink-ui Alert (2026-11-09): the note sits in a soft amber box.
+        self.sum_fps = Alert("warn")
+        fps_row = hbox(self.sum_fps, (12, 10, 14, 10), 8)
         fps_row.addWidget(WarnIcon(22), 0, Qt.AlignTop)
         self.sum_fps_text = Text("", "warn", wrap=True)
         fps_row.addWidget(self.sum_fps_text, 1)
@@ -1376,8 +1481,11 @@ class HomePage(Page):
         self.problem_card = ProblemCard()
         self.problem_card.hide()
         side.addWidget(self.problem_card)
+        # Leo 2026-12-03: what 每日结算's 一键进行 gave (抽抽乐 too).
+        self.settle_card, self.settle_grid = self._picture_card("一键进行领到的", "每日结算 · 点图看大图")
         self.gacha_card, self.gacha_grid = self._picture_card("抽到的", "白嫖抽抽乐 · 点图看大图")
         self.mail_card, self.mail_grid = self._picture_card("邮件领到的", "领取邮件 · 点图看大图")
+        side.addWidget(self.settle_card)
         side.addWidget(self.gacha_card)
         side.addWidget(self.mail_card)
         side.addStretch(1)
@@ -1454,11 +1562,13 @@ class HomePage(Page):
         if key != self._shown_summary_key:
             self._shown_summary_key = key
             images = report.get("images") or {}
+            has_settle = self._fill_pictures(self.settle_grid, images.get("settle") or [])
             has_gacha = self._fill_pictures(self.gacha_grid, images.get("gacha") or [])
             has_mail = self._fill_pictures(self.mail_grid, images.get("mail") or [])
+            self.settle_card.setVisible(has_settle)
             self.gacha_card.setVisible(has_gacha)
             self.mail_card.setVisible(has_mail)
-            self._summary_pictures = has_gacha or has_mail
+            self._summary_pictures = has_settle or has_gacha or has_mail
             self._problem_found = False
             self._problem_looked = False
         # A stop the player pressed is not a problem to report: the run stays

@@ -161,7 +161,8 @@ def running_status(
         # Leo 2026-11-07 「不要重複資訊 不要顯示參數」, mockup A: one line.
         if stopping:
             return Status(STOP, name, t("正在停止"), clock, icon=icon, compact=True)
-        step = shown_step(child, stage_text(child))
+        own = getattr(child, "status_bar_step", None)
+        step = t(own()) if callable(own) else shown_step(child, stage_text(child))
         if paused:
             return Status(PAUSE, name, _join(t("已暂停"), step), clock, icon=icon,
                           buttons=buttons(True) + PIN_BUTTON, compact=True)
@@ -190,6 +191,10 @@ PREV, NEXT = "stage_prev", "stage_next"
 STEP_SLOT_CHARS = 11  # the longest step 推主线 says: 「商店或花费页面，已暂停」
 # The capsule's 置顶 (Leo 2026-11-07 「膠囊右邊多一個置頂的圖案」).
 PIN = "pin"
+# The capsule's eye: hides it until the 推剧情 page shows it again (Leo
+# 2026-11-17 「過劇情功能的懸浮視窗可以隱藏嗎」).  Only the capsule goes: the
+# state runs on, 停止 stays on the page and on its key.
+HIDE = "hide"
 
 
 def with_picker(status: Status, picker) -> Status:
@@ -225,7 +230,7 @@ def step_stage(picker, action: str) -> None:
     picker.pick(shown)
 
 
-PIN_BUTTON = ((PIN, "置顶", ""),)
+PIN_BUTTON = ((PIN, "置顶", ""), (HIDE, "隐藏", ""))
 # Steps too quick to be worth a word on the capsule (Leo 2026-11-07 「跳過對話
 # 跳過對話確認 膠囊不用顯示出來」, 「不要跳等鼠標停下」): it keeps saying the
 # step before them.
@@ -250,6 +255,20 @@ def buttons(paused: bool, current: dict[str, str] | None = None) -> tuple[tuple[
         (hotkeys.PAUSE, t("继续" if paused else "暂停"), t(current[hotkeys.PAUSE])),
         (hotkeys.STOP, t("停止"), t(current[hotkeys.STOP])),
     )
+
+
+def own_end_status(task, name: str, started: float | None, now: float) -> Status | None:
+    """The end line of a task that words it itself (无限抽抽乐: 「抽取完成」 only
+    when it got what the player asked for, Leo 2026-12-04 「抽到想要的才顯示抽取
+    完成」); None = no end line, the bar just goes."""
+    try:
+        word = task.status_bar_end()
+    except Exception:
+        return None
+    if not word:
+        return None
+    clock = fmt_clock(now - started) if started else ""
+    return Status(DONE, name, t(word), clock, icon="check", buttons=PIN_BUTTON, compact=True)
 
 
 def finished_status(report: dict | None, name: str, started: float | None, now: float) -> Status:
@@ -740,6 +759,15 @@ class StatusBar(QWidget):
             pill = QRectF(x, mid - parts["button_h"] / 2, width, parts["button_h"])
             hover = self._hover == action
             stop = action == hotkeys.STOP
+            if action == HIDE:
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(QColor(255, 255, 255, 52 if hover else 26))
+                painter.drawRoundedRect(pill, pill.height() / 2, pill.height() / 2)
+                ink = QColor(255, 255, 255, 255 if hover else 200)
+                icons.paint(painter, QRectF(pill.center().x() - icon / 2, mid - icon / 2, icon, icon), "eye-off", ink, 2.2)
+                self._button_rects.append((action, pill))
+                x = pill.right() + round(4 * unit)
+                continue
             if action == PIN:
                 fill = QColor("#7467C4") if self.pinned else QColor(255, 255, 255, 52 if hover else 26)
                 if self.pinned and hover:
@@ -1135,6 +1163,10 @@ class Watch(QObject):
         self._watching: tuple[str | None, float | None, str, float | None] | None = None
         self._end: Status | None = None
         self._end_at = 0.0
+        self._end_linger = LINGER_SECONDS
+        self._task = None  # the task the bar watches (its own end words)
+        self._key = game_status_bar.STORY_KEY  # the forced capsule's switch
+        self._forced = False
         self._state: str | None = None  # what the log last said about the bar
         self._last_area: QRect | None = None
         self._timer = QTimer(self)
@@ -1146,9 +1178,24 @@ class Watch(QObject):
         status = self._status(now)
         # A task that is a state the player plays along with (推主线) shows
         # the bar whatever 设置 says: its 停止 is how the player ends it.
-        forced = bool(getattr(data.current_task() if data.busy() else None, "status_bar_always", False))
-        if status is None or not (forced or game_status_bar.enabled()):
-            self._hide("no run" if status is None else "turned off in 设置")
+        # The player may still hide it with its eye (Leo 2026-11-17); then
+        # 停止 is on the 推剧情 page and on its key.
+        task = data.current_task() if data.busy() else None
+        if task is not None:
+            self._key = getattr(task, "status_bar_key", game_status_bar.STORY_KEY)
+            self._forced = bool(getattr(task, "status_bar_always", False))
+        elif status is None:
+            self._forced = False
+        # The end line of a forced capsule (无限抽抽乐 「抽取完成」) stays forced.
+        forced = self._forced
+        if status is None:
+            self._hide("no run")
+            return
+        if forced and not game_status_bar.shown(self._key):
+            self._hide(f"hidden by the player ({self._key}; its page shows it again)")
+            return
+        if not (forced or game_status_bar.enabled()):
+            self._hide("turned off in 设置")
             return
         window = getattr(getattr(data.og(), "device_manager", None), "hwnd_window", None)
         pinned = forced and game_status_bar.pinned()
@@ -1175,6 +1222,10 @@ class Watch(QObject):
                 self.bar.set_pinned(not self.bar.pinned)
             self.tick()
             return
+        if action == HIDE:
+            game_status_bar.set_shown(self._key, False)
+            self.tick()
+            return
         if action in (PREV, NEXT):
             if self._picker is not None:
                 step_stage(self._picker, action)
@@ -1193,6 +1244,7 @@ class Watch(QObject):
             started = report.get("started") if report else getattr(task, "start_time", None)
             name = data.tr(str(getattr(task, "name", ""))) if task is not None else ""
             self._watching = (label, started, name, getattr(task, "start_time", None))
+            self._task = task if report is None else None
             self._end = None
             child = None
             if report is not None:
@@ -1209,10 +1261,16 @@ class Watch(QObject):
         if self._watching is not None:
             label, started, name, task_started = self._watching
             self._watching = None
-            finished = run_report.load_run(label, started) if label else None
-            self._end = finished_status(finished, name, task_started, now)
+            task, self._task = self._task, None
             self._end_at = now
-        if self._end is not None and now - self._end_at < LINGER_SECONDS:
+            self._end_linger = LINGER_SECONDS
+            if task is not None and hasattr(task, "status_bar_end"):
+                self._end = own_end_status(task, name, task_started, now)
+                self._end_linger = float(getattr(task, "status_bar_linger", LINGER_SECONDS))
+            else:
+                finished = run_report.load_run(label, started) if label else None
+                self._end = finished_status(finished, name, task_started, now)
+        if self._end is not None and now - self._end_at < self._end_linger:
             return self._end
         self._end = None
         return None

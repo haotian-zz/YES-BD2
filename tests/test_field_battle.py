@@ -106,8 +106,8 @@ class ScreensTest(unittest.TestCase):
             *game_menu()[1:],
         ]
         self.assertTrue(field_battle.pause_menu(boxes))
-        self.assertTrue(field_battle.in_battle(boxes))
-        self.assertTrue(field_battle.in_battle(game_menu()))
+        self.assertTrue(field_battle.battle_shown(boxes))
+        self.assertTrue(field_battle.battle_shown(game_menu()))
         # The run-away dialog is still its own screen, not the menu.
         self.assertFalse(field_battle.pause_menu(game_flee_dialog()))
         self.assertFalse(field_battle.pause_menu(_boxes("暂停", "关闭")))
@@ -274,6 +274,7 @@ class LeaveBattleTest(unittest.TestCase):
         self.assertEqual("left", task.leave_field_battle("跑图", _boxes(*VICTORY)))
         self.assertEqual([], task.escapes)
         self.assertEqual(1, len(task.clicks))
+        self.assertTrue(task.field_battle_ended_by_result)
 
 
 class PressAfterPopupTest(unittest.TestCase):

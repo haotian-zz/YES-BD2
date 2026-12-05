@@ -87,6 +87,8 @@ QUICK_RESULT_TIMEOUT = 10.0
 # battle) is never pressed.
 DEFEAT_ROI = (160, 60, 1600, 1000)
 DEFEAT_KEYWORDS = ("DEFEAT", "重新挑战", "失败", "战败", "败北")
+DEFEAT_RETRY_TEXT = "重新挑战"
+DEFEAT_WORDS = tuple(word for word in DEFEAT_KEYWORDS if word != DEFEAT_RETRY_TEXT)
 DEFEAT_LEAVE_TEXTS = ("返回", "确认", "确定", "关闭")
 # Leo 2026-10-14 「不會導致戰鬥到一半被終止吧」: nothing that could end a battle
 # (a pause menu's 放弃/退出/撤退) or start one is ever pressed here.
@@ -129,7 +131,22 @@ FAIL_SETTLE_SECONDS = 300.0
 BANNER_CLICK_ATTEMPTS = 3
 BANNER_POSITION_TOLERANCE = 24
 HUB_RETRY_SECONDS = 6.0
+# The way home after the battles looks for the stage page / hub this long.
+ROUTE_LOOK_SECONDS = 1.0
 MODE_CLICK_ATTEMPTS = 3
+# A mode press the game did not take leaves the hub as it was; a taken one
+# turns the screen dark within ~1.5 s (Leo's 2K clone run 2026-12-04
+# 11:48:55: first 「普通战斗」 press dropped, the hub stayed and the run waited
+# 9 s before pressing again).  This many looks in a row (~1.2 s apart, the
+# first 1.5 s after the press) still on the untouched hub = press again now;
+# 3 looks re-pressed 4.9 s after the press in the clone (13:53-13:55), while a
+# taken press was already dark at the first look.
+DROPPED_PRESS_HUB_LOOKS = 2
+# The first mode press comes at least this long after the hub was first seen
+# from the banner: in the clone all 4 first presses ~0.6 s after it were not
+# taken (2026-12-04), the morning run on the main desktop pressed ~1.8 s
+# after the hub began to show and was taken.
+HUB_FIRST_PRESS_SETTLE_SECONDS = 2.0
 # The hub check reads the row's boxes as one text, so OCR cutting a button in
 # two (「挑战」「战斗」) passes it while a one-box lookup finds nothing.  A
 # player's 2560x1440 run stopped 「活动页里没找到「挑战战斗」」 right after the
@@ -188,6 +205,8 @@ STATE_KEYS = ("stage", "free_ap", "auto", "quick")
 # does not count, up to LOADING_MAX_SECONDS of it (Leo 2026-10-15 「我說的10秒
 # 是卡死 或者辨識不到」「你單純等載入怎麼可以改成只等10秒」).
 PAGE_STUCK_SECONDS = MAX_WAIT_SECONDS
+# A step's own wait ends first and says why; the guard only after it.
+GUARD_MARGIN_SECONDS = 2.0
 
 NORMAL_MODE = "普通战斗"
 CHALLENGE_MODE = "挑战战斗"
@@ -197,7 +216,10 @@ HUB_KEYWORDS = MODES
 # 普通战斗解锁; both open the event.  Fixed in the code, not a setting (Leo
 # 2026-10-04).  追踪者 alone (Leo 2026-10-27 「只要認到追蹤者就可以了」): the
 # 繁中 banner 魔獸追蹤者解鎖 simplifies to it.
-BANNER_KEYWORDS = ("战斗解锁", "普通战斗", "挑战战斗", "追踪者")
+# 「般战斗」: the 繁中 banner 「一般戰鬥開始」 with its 「一」 dropped by OCR,
+# read so 9 times out of 9 in Leo's 2K clone (2026-12-04 13:41-13:42); the
+# run took it for 「没有活动」 and skipped the event battles.
+BANNER_KEYWORDS = ("战斗解锁", "普通战斗", "挑战战斗", "追踪者", "般战斗")
 AUTO_TOGGLE_TEXT = "自动战斗"
 QUICK_BATTLE_TEXT = "快速战斗"
 DIALOG_KEYWORDS = ("将按照指定次数", "自动进行战斗", "MAX")
@@ -231,6 +253,26 @@ BONUS_PATTERN = re.compile(r"\+\s*(\d+)")
 AP_BONUS_MAX = 99
 COST_PATTERN = re.compile(r"(\d+)\s*$")
 PROGRESS_PATTERN = re.compile(r"第(\d+)次[/／]共(\d+)次")
+# The 繁中 client words the chain's line 「目前於5次之中進行3次」 (total first,
+# as 镜中之战's 「目前於1次之中進行1次」, 2K clone 2026-11-03); the word table
+# makes it 「5次之中正在进行3次」.  PROGRESS_PATTERN never matched it, so on
+# 繁中 no battle of the chain counted as seen, and the gap after a battle
+# (pan, MVP, VICTORY, fade) fell back to 8 s + one tap + 8 s: player summary
+# v0.5.7 2026-12-05 (繁中, 1920x1080) stopped 「打完后停在认不出的画面」 on the
+# chain's VICTORY.
+PROGRESS_PATTERN_TW = re.compile(r"(\d+)次之中(?:正在)?进行(?:第)?(\d+)次")
+
+
+def parse_progress(text: str) -> tuple[int, int] | None:
+    """(battle, of battles) from the chain's line, 简中 or 繁中, or None."""
+    normalized = normalize_ocr_text(text)
+    match = PROGRESS_PATTERN.search(normalized)
+    if match:
+        return int(match.group(1)), int(match.group(2))
+    match = PROGRESS_PATTERN_TW.search(normalized)
+    if match:
+        return int(match.group(2)), int(match.group(1))
+    return None
 
 
 def parse_ap(text: str) -> tuple[int | None, int]:
@@ -327,6 +369,8 @@ class EventBattleTask(_ClaimTaskBase):
         self._battles_done = 0
         self._why = ""
         self._page_deadline = None
+        self._hub_unsure = False
+        self._mode_unopened = False
 
     def load_config(self):
         # Saved settings from before this update: 只刷普通难度 goes back off
@@ -376,11 +420,16 @@ class EventBattleTask(_ClaimTaskBase):
         pushed = min(since + LOADING_MAX_SECONDS, now + PAGE_STUCK_SECONDS)
         self._page_deadline = max(self._page_deadline, pushed)
 
-    @staticmethod
-    def _page_wait(timeout: float) -> ProgressWait:
+    def _page_wait(self, timeout: float) -> ProgressWait:
         """``timeout``, stretched only by the black loading screen (up to
         LOADING_MAX_SECONDS): the event art keeps moving, so movement does
-        not count here (see ``_page_wait_over``)."""
+        not count here (see ``_page_wait_over``).
+
+        The page guard waits for it: a step that may wait longer than the
+        guard (banner click: 6 + 2 + 10 s) used to be cut off by the guard's
+        「10 秒没走到下一步」, which hid the step's own reason and remedy
+        (player v0.3.5 2026-11-09, Leo 「報告要寫出真正卡在哪」)."""
+        self._hold_guard(timeout)
         return ProgressWait(monotonic(), stuck=max(0.0, timeout), cap=max(timeout, LOADING_MAX_SECONDS))
 
     @staticmethod
@@ -396,6 +445,39 @@ class EventBattleTask(_ClaimTaskBase):
         """A page, stage or battle was reached: the guard starts over."""
         if getattr(self, "_page_deadline", None) is not None:
             self._page_deadline = monotonic() + PAGE_STUCK_SECONDS
+
+    def _recognised(self) -> None:
+        """What a step waited for was read (a page, a dialog, a count): both
+        10 s watches start over, the page guard and the still-screen watch.
+
+        A player's v0.3.23 run (1920x1080 at 125%, 2026-11-17) pressed
+        快速战斗, saw the dialog open, and was stopped 「10 秒没走到下一步」
+        while looking at its 仅使用免费活动AP switch: reading the big dialog
+        area (the 活动AP不足 check, then the dialog check) took that PC about
+        9 s, and the dialog showing never counted, so the 10 s ran from the
+        press (replayed in tests/test_event_quick_dialog_slow_pc.py).  Leo 2026-10-15 「我說的10秒是卡死 或者辨識
+        不到」: a page that is being read is not stuck.  Not called on a press
+        (operate): the still-screen watch's 「点了几次都没变化」 count must keep
+        going there.
+        """
+        self._progressed()
+        note = getattr(self, "note_progress", None)
+        if callable(note):
+            note()
+
+    def _hold_guard(self, seconds: float) -> None:
+        """A step's own wait of ``seconds`` is running: the guard does not end it."""
+        deadline = getattr(self, "_page_deadline", None)
+        if deadline is not None:
+            self._page_deadline = max(deadline, monotonic() + max(0.0, seconds) + GUARD_MARGIN_SECONDS)
+
+    def _unguarded(self, step):
+        """``step`` has its own limits (going home, a load): no page guard meanwhile."""
+        self._pause_guard()
+        try:
+            return step()
+        finally:
+            self._resume_guard()
 
     def _pause_guard(self) -> None:
         self._page_deadline = None
@@ -423,14 +505,25 @@ class EventBattleTask(_ClaimTaskBase):
         modes = self._modes()
         farm = None  # (mode, stage) for the AP left once nothing more can be pushed
         stuck: list[str] = []
+        unopened: list[str] = []
         done_text = "完成"
-        for mode in modes:
+        for at, mode in enumerate(modes):
             if self._battle_budget() <= 0:
                 break
+            self._mode_unopened = False
             result = self._run_mode(mode)
             if result == "no_event":
                 return self._no_event()
+            if result == "failed" and self._mode_unopened and at + 1 < len(modes):
+                # Leo 2026-11-09: once on the event page, 普通 or 挑战 must be
+                # tried; one that would not open does not end the run.
+                unopened.append(f"{mode}：{self._why}")
+                self.log_warning(f"活动每日战斗：{mode}没打开（{self._why}），改试下一个。")
+                self._why = ""
+                continue
             if result == "failed":
+                if unopened:
+                    self._why = "；".join(unopened + [f"{mode}：{self._why}"])
                 return self._event_fail(mode)
             if result == "no_ap":
                 return self._finish(self._no_ap_text())
@@ -522,9 +615,31 @@ class EventBattleTask(_ClaimTaskBase):
         self._pause_guard()
         self.info_set("活动战斗结果", f"{message}，本次战斗 {self._battles_done} 场")
         self.log_info(f"活动每日战斗：{message}，本次战斗 {self._battles_done} 场。")
-        if not recover_to_home(self):
+        if not (self._back_home_by_route() or recover_to_home(self)):
             return self._claim_fail("返回主页")
         return True
+
+    def _back_home_by_route(self) -> bool:
+        """关卡页 → 活动页 → 主页 with the back arrow, each step confirmed.
+
+        The way out of the event is always the same; the general recovery
+        worked out each page first (~4 s a look) and read for notices, 22 s
+        from the stage page to 主页 (Leo's 2K run 2026-12-04 08:31:15-37).
+        False (nothing more pressed) as soon as a page is not the expected
+        one: the general recovery takes over from there.
+        """
+        if self._wait_for_home_confirmation("活动结束主页确认", timeout=0.0):
+            return True
+        where = self._where_in_event(grace=ROUTE_LOOK_SECONDS)
+        if not where:
+            return False
+        self.info_set("当前阶段", "活动：按返回回主页")
+        if where != "hub":
+            self._click_reference(*BACK_BUTTON_POINT, after_sleep=1.0)  # 不用确认：下一行等活动首页，没等到交给一般恢复
+            if not self._wait_for_hub(timeout=HUB_RETRY_SECONDS):  # 有备案：一般恢复（recover_to_home）接手
+                return False
+        self._click_reference(*BACK_BUTTON_POINT, after_sleep=1.0)  # 不用确认：下一行等主页（含加载），没等到交给一般恢复
+        return self._wait_for_home_confirmation("活动返回主页")
 
     def _failed(self, why: str) -> str:
         """Keep why this step failed for the 问题摘要; returns "failed"."""
@@ -584,6 +699,7 @@ class EventBattleTask(_ClaimTaskBase):
         self._progressed()  # the carousel wait has its own limit
         wait = float(self.config.get("横幅轮播等待秒数", MAX_WAIT_SECONDS))
         end_at = monotonic() + min(max(wait, 0.0), MAX_WAIT_SECONDS)
+        self._hold_guard(min(max(wait, 0.0), MAX_WAIT_SECONDS))
         tolerance = BANNER_POSITION_TOLERANCE / REFERENCE_WIDTH * max(1, int(self.width))
         looked = False  # 至少看一次：时间已到也先看一眼再说没看到
         while not looked or monotonic() <= end_at:
@@ -614,18 +730,26 @@ class EventBattleTask(_ClaimTaskBase):
         stage page to the hub instead of going home and through the banner
         again (user, 2026-09-27).
         """
-        if self._wait_for_hub(timeout=0.0):
-            return "ok"
-        if any(self._wait_for_stage_page(mode, timeout=0.0, quiet=True) for mode in MODES):
-            self._click_reference(*BACK_BUTTON_POINT, after_sleep=1.0)  # 不用确认：下面等活动首页，没等到就回主页
-            if self._wait_for_hub(timeout=HUB_RETRY_SECONDS):
+        self.info_set("当前阶段", "进活动页")
+        # Already on 主页 (一键日常 comes from the task before): straight to
+        # the banner.  Looking for the event page first, with its grace,
+        # cost ~6 s there (Leo's 2K run 2026-12-04 08:28:14-08:28:20).
+        if not self._wait_for_home_confirmation("活动入口前主页确认", timeout=0.0):
+            where = self._where_in_event()
+            if where == "hub":
                 return "ok"
-        if not recover_to_home(self):
-            return self._failed("回不到主页，没能去点活动横幅")
-        if not self._wait_for_home_confirmation("活动入口前主页确认"):
-            return self._failed("没认出主页，没去点活动横幅")
+            if where:
+                self._click_reference(*BACK_BUTTON_POINT, after_sleep=1.0)  # 不用确认：下面等活动首页，没等到就回主页
+                if self._wait_for_hub(timeout=HUB_RETRY_SECONDS):
+                    return "ok"
+            self.info_set("当前阶段", "回主页去点活动横幅")
+            if not self._unguarded(lambda: recover_to_home(self)):
+                return self._failed("回不到主页，没能去点活动横幅")
+            if not self._unguarded(lambda: self._wait_for_home_confirmation("活动入口前主页确认")):
+                return self._failed("没认出主页，没去点活动横幅")
         keywords = BANNER_KEYWORDS
         for attempt in range(1, BANNER_CLICK_ATTEMPTS + 1):
+            self.info_set("当前阶段", "主页找活动横幅")
             banner = self._find_stable_banner(keywords)
             if banner is None:
                 # Home confirmed yet no caption during a whole carousel cycle.
@@ -634,17 +758,49 @@ class EventBattleTask(_ClaimTaskBase):
                 return self._failed("点了活动横幅没进去，之后横幅也找不到了")
             self._sleep_after_recognition()
             self._click_box(banner, after_sleep=1.0)  # 不用确认：循环里还在主页就再点横幅
+            self.info_set("当前阶段", "点了活动横幅，等活动页")
             if self._wait_for_hub(timeout=HUB_RETRY_SECONDS):
+                self._hub_since = monotonic()
                 return "ok"
+            self._hold_guard(2.0)
             if self._wait_for_home_confirmation("活动横幅重试前主页确认", timeout=2.0):
                 # Swallowed click: still on home, look for the banner again.
                 self.log_info(f"活动每日战斗：第{attempt}次点击横幅未生效，重试。")
                 continue
             # Left home (loading): give the hub its full time.
             if self._wait_for_hub(timeout=MAX_WAIT_SECONDS):
+                self._hub_since = monotonic()
                 return "ok"
-            return self._failed("点了活动横幅后，活动页一直没出来")
+            # Leo 2026-11-09 「我都打開活動頁了，那程式一定得去普通戰鬥或挑戰戰鬥」:
+            # home is gone after the banner, so this is most likely the event
+            # page the checks did not recognise.  The mode buttons are looked
+            # for anyway (text, swords, usual spot); the stage page decides.
+            self.log_info(
+                "活动每日战斗：点了活动横幅后没认出活动页，但已经离开主页，照样去找普通／挑战战斗。"
+            )
+            self._hub_unsure = True
+            return "ok"
         return self._failed(f"活动横幅点了 {BANNER_CLICK_ATTEMPTS} 次都没进活动页")
+
+    def _where_in_event(self, grace: float = SLOW_PC_GRACE_SECONDS) -> str:
+        """"hub", a mode whose stage page shows, or "" (not inside the event).
+
+        Looked at again for ``grace``: one look of each used to decide, and a
+        player's run on the 挑战战斗 page (v0.3.5 2026-11-09, both modes just
+        cleared, about to quick-battle 挑战15) missed it once and went home
+        from there instead; the trip home then ran into the page guard.
+        """
+        self._hold_guard(grace)
+
+        def look():
+            if self._wait_for_hub(timeout=0.0):
+                return "hub"
+            return next(
+                (mode for mode in MODES if self._wait_for_stage_page(mode, timeout=0.0, quiet=True)),
+                None,
+            )
+
+        return wait_for(look, max(0.0, grace), sleep=self.sleep, poll=0.5) or ""
 
     def _wait_for_hub(self, timeout: float = MAX_WAIT_SECONDS) -> bool:
         wait = self._page_wait(timeout)
@@ -655,7 +811,7 @@ class EventBattleTask(_ClaimTaskBase):
                 text = self._boxes_text(boxes)
                 self.info_set("活动页 OCR", text or "-")
                 if self._hub_shown(frame, text):
-                    self._progressed()
+                    self._recognised()
                     return True
             if self._page_wait_over(wait, frame):
                 return False
@@ -669,11 +825,21 @@ class EventBattleTask(_ClaimTaskBase):
 
     def _open_mode(self, mode: str) -> str:
         """Open one mode's stage page from home: ok / no_event / failed."""
+        self._hub_unsure = False
+        self._hub_since = None
         entered = self._enter_hub()
         if entered != "ok":
             return entered
+        opened = self._open_mode_from_hub(mode)
+        if opened == "failed" and self._hub_unsure:
+            self._why = f"点了活动横幅后没认出活动页，照样试了：{self._why}"
+        return opened
+
+    def _open_mode_from_hub(self, mode: str) -> str:
         for attempt in range(1, MODE_CLICK_ATTEMPTS + 1):
             self._hub_read = ""
+            self.info_set("当前阶段", f"活动页找「{mode}」")
+            self._hold_guard(SLOW_PC_GRACE_SECONDS)
             button = wait_for(
                 lambda: self._mode_button(mode), SLOW_PC_GRACE_SECONDS, sleep=self.sleep, poll=0.5
             )
@@ -685,18 +851,56 @@ class EventBattleTask(_ClaimTaskBase):
             if button is None:
                 return self._failed(missed)
             self._sleep_after_recognition()
+            self._let_new_hub_settle()
             self._click_box(button, after_sleep=1.5)  # 不用确认：循环里还在活动页就再点
-            if self._wait_for_stage_page(mode, timeout=HUB_RETRY_SECONDS, quiet=True):
+            self.info_set("当前阶段", f"点了「{mode}」，等关卡页")
+            seen = self._after_mode_press(mode)
+            if seen == "stage":
+                return "ok"
+            if seen == "left" and self._wait_for_stage_page(mode, timeout=HUB_RETRY_SECONDS, quiet=True):
                 return "ok"
             if usual:
                 return self._failed(f"{missed}，照平常位置点了一下也没进关卡页")
-            if self._wait_for_hub(timeout=2.0):
+            if seen == "dropped" or self._wait_for_hub(timeout=2.0):
                 self.log_info(f"活动每日战斗：第{attempt}次点击{mode}未生效，重试。")
                 continue
             if self._wait_for_stage_page(mode):
                 return "ok"
             return self._failed(f"点了「{mode}」后关卡页一直没出来")
         return self._failed(f"「{mode}」点了 {MODE_CLICK_ATTEMPTS} 次都没进关卡页")
+
+    def _let_new_hub_settle(self) -> None:
+        """Before the first press on a hub just opened from the banner, wait
+        until HUB_FIRST_PRESS_SETTLE_SECONDS have passed since it showed."""
+        since, self._hub_since = getattr(self, "_hub_since", None), None
+        if since is None:
+            return
+        rest = HUB_FIRST_PRESS_SETTLE_SECONDS - (monotonic() - since)
+        if rest > 0:
+            self._hold_guard(rest)
+            self.sleep(rest)
+
+    def _after_mode_press(self, mode: str) -> str:
+        """Right after a mode press: "stage" (its page shows), "dropped" (the
+        hub stayed for DROPPED_PRESS_HUB_LOOKS looks: the game did not take
+        the press) or "left" (the hub went away, the page is not there yet:
+        the usual wait through the loading screen follows)."""
+        hub_looks = 0
+
+        def look():
+            nonlocal hub_looks
+            if self._wait_for_stage_page(mode, timeout=0.0, quiet=True):
+                return "stage"
+            if not self._wait_for_hub(timeout=0.0):
+                return "left"
+            hub_looks += 1
+            if hub_looks >= DROPPED_PRESS_HUB_LOOKS:
+                self.log_info(f"活动每日战斗：点了「{mode}」后活动页一直没变，马上再点。")
+                return "dropped"
+            return None
+
+        self._hold_guard(HUB_RETRY_SECONDS)
+        return wait_for(look, HUB_RETRY_SECONDS, sleep=self.sleep, poll=0.8) or "left"
 
     def _mode_button(self, mode: str):
         """The hub's ``mode`` button on a fresh frame, also when OCR cut it in two."""
@@ -787,8 +991,11 @@ class EventBattleTask(_ClaimTaskBase):
             frame = self.capture_frame()
             if not is_loading_dark(frame) and self._title_visible(frame, (mode,), mode):
                 panel = self._boxes_text(self._roi_boxes(frame, PANEL_TITLE_ROI, f"{mode}关卡"))
-                if parse_stage_number(panel, mode) is not None:
-                    self._progressed()
+                # The stage number, else the page's own buttons: a number the
+                # art makes unreadable must not keep the run off a page it is
+                # on (Leo 2026-11-09 「一定得去普通戰鬥或挑戰戰鬥嘗試」).
+                if parse_stage_number(panel, mode) is not None or self._stage_buttons_shown(frame):
+                    self._recognised()
                     return True
             if self._page_wait_over(wait, frame):
                 break
@@ -796,6 +1003,15 @@ class EventBattleTask(_ClaimTaskBase):
         if not quiet:
             self.log_info(f"活动每日战斗：未确认{mode}关卡页。")
         return False
+
+    def _stage_buttons_shown(self, frame) -> bool:
+        """自动战斗 or 快速战斗 at the stage page's bottom right."""
+        toggle = self._boxes_text(self._roi_boxes(frame, AUTO_TOGGLE_ROI, "自动战斗开关"))
+        buttons = self._boxes_text(self._roi_boxes(frame, BOTTOM_BUTTONS_ROI, "关卡按钮"))
+        return (
+            keyword_match_count(toggle, (AUTO_TOGGLE_TEXT,)) >= 1
+            or keyword_match_count(buttons, (QUICK_BATTLE_TEXT,)) >= 1
+        )
 
     # -- stage page state ---------------------------------------------------
 
@@ -809,6 +1025,7 @@ class EventBattleTask(_ClaimTaskBase):
         read (Leo 09:00Z: they are on the same page, one late means both
         late).  Up to AP_READ_SECONDS; then the last read.
         """
+        self._hold_guard(AP_READ_SECONDS)
         reads = [self._stage_state(mode)]
 
         def agreed():
@@ -924,6 +1141,8 @@ class EventBattleTask(_ClaimTaskBase):
             "quick": keyword_match_count(buttons, (QUICK_BATTLE_TEXT,)) >= 1,
         }
         self.info_set(f"{mode}状态", str(state))
+        if state["stage"] is not None or state["auto"] or state["quick"]:
+            self._recognised()  # the stage page was read: not stuck
         return state
 
     def _usable_ap(self, state: dict) -> int:
@@ -943,15 +1162,24 @@ class EventBattleTask(_ClaimTaskBase):
         """
         opened = self._open_mode(mode)
         if opened != "ok":
+            self._mode_unopened = opened == "failed"
             return opened
         cap = self._stage_cap(mode)
         for _round in range(3):
+            self.info_set("当前阶段", f"读{mode}关卡页")
             state = self._stable_stage_state(mode)
             if not state["auto"] and not state["quick"]:
-                # Cleared shows 快速战斗; neither is not a page to judge from.
-                return self._failed(
-                    f"{mode}关卡页右下 {AP_READ_SECONDS:g} 秒都没看到「自动战斗」或「快速战斗」"
+                # Leo 2026-11-09 「一定得去嘗試點戰鬥或快速戰鬥」: neither read,
+                # so 自动战斗 is pressed where it always is.  Opening its dialog
+                # spends nothing; the dialog's own checks (free AP switch, MAX,
+                # count) decide whether anything is fought.
+                if state["free_ap"] == 0:
+                    return "no_ap"
+                self.log_info(
+                    f"活动每日战斗：{mode}关卡页右下 {AP_READ_SECONDS:g} 秒都没看到「自动战斗」或"
+                    "「快速战斗」，照平常位置按自动战斗试试。"
                 )
+                state = dict(state, auto=True, unread=True)
             if not state["auto"]:
                 state = self._select_unfinished_stage(mode, state)
             if cap < LAST_STAGE and state["stage"] is not None and (
@@ -979,6 +1207,19 @@ class EventBattleTask(_ClaimTaskBase):
                 wanted = self._battle_budget()
             else:
                 wanted = min(self._usable_ap(state), self._battle_budget())
+            if cap < LAST_STAGE and state["stage"] is None:
+                # 挑战战斗最高关卡 is set: an unknown stage could chain past it
+                # (Leo 2026-11-09 「設定頁也有相關設定 不要出錯」).  Read once more.
+                again = self._stable_stage_state(mode)
+                if again["stage"] is None:
+                    return self._failed(
+                        f"设定只打到第{cap}关，但读不到{mode}现在是第几关，"
+                        "为了不超过设定没开打"
+                    )
+                state = dict(state, stage=again["stage"])
+                if state["stage"] > cap or (state["stage"] == cap and not again["auto"]):
+                    self.log_info(f"活动每日战斗：{mode}已推到设定的第{cap}关，不再往后打。")
+                    return "capped"
             if cap < LAST_STAGE and state["stage"] is not None:
                 # The chain moves on a stage per win: stop it at the cap.
                 wanted = min(wanted, cap - state["stage"] + 1)
@@ -986,6 +1227,17 @@ class EventBattleTask(_ClaimTaskBase):
                 return "no_ap"
             self._defeated = False
             fought = self._auto_battle(mode, wanted, state)
+            if fought is None and state.get("unread"):
+                # Not the 自动战斗 page after all (a cleared stage shows only
+                # 快速战斗): read the page once more and go on from what shows.
+                again = self._stable_stage_state(mode)
+                if again["auto"] or again["quick"]:
+                    self._why = ""
+                    continue
+                return self._failed(
+                    f"{mode}关卡页右下没看到「自动战斗」或「快速战斗」，"
+                    "照平常位置按了自动战斗也没出选场数的窗口"
+                )
             if fought is None:
                 return "failed"
             if fought == 0:
@@ -999,7 +1251,7 @@ class EventBattleTask(_ClaimTaskBase):
             # 4K PC 2026-10-10), and 25 - 0 counted 25 battles.
             self._battles_done += fought
             lost = getattr(self, "_defeated", False) or (
-                after["auto"] and after["stage"] == state["stage"]
+                after["auto"] and after["stage"] is not None and after["stage"] == state["stage"]
             )
             if lost:
                 self._lost_stage = after["stage"] if after["stage"] is not None else state["stage"]
@@ -1088,7 +1340,10 @@ class EventBattleTask(_ClaimTaskBase):
 
     def _dialog_open(self) -> bool:
         boxes = self._roi_boxes(self.capture_frame(), DIALOG_ROI, "自动战斗窗口")
-        return keyword_match_count(self._boxes_text(boxes), DIALOG_KEYWORDS) >= 2
+        if keyword_match_count(self._boxes_text(boxes), DIALOG_KEYWORDS) >= 2:
+            self._recognised()
+            return True
+        return False
 
     def _in_battle(self, frame) -> bool:
         progress = self._boxes_text(self._roi_boxes(frame, PROGRESS_ROI, "自动战斗进度"))
@@ -1154,6 +1409,8 @@ class EventBattleTask(_ClaimTaskBase):
     def _dialog_cost(self) -> int | None:
         cost, text = self._button_cost(DIALOG_START_ROI, "自动战斗开始")
         self.info_set("自动战斗场数", cost if cost is not None else f"- (OCR {text or '-'})")
+        if cost is not None:
+            self._recognised()
         return cost
 
     def _count_by_presses(self, cost, wanted: int, free, min_point, plus_point, read):
@@ -1268,6 +1525,8 @@ class EventBattleTask(_ClaimTaskBase):
             return 0.0
         ratio = switch_yellow_ratio(crop)
         self.info_set("免费AP开关", f"黄色占比 {ratio:.3f}")
+        if ratio > FREE_AP_SWITCH_YELLOW_RATIO:
+            self._recognised()
         return ratio
 
     def _ensure_free_ap_switch_on(
@@ -1303,6 +1562,9 @@ class EventBattleTask(_ClaimTaskBase):
         battle_at = busy_at  # last frame in battle
         still = StillTimer()
         taps = 0
+        # A battle of the chain was on screen (its line, its stop button or
+        # the game's auto line), whatever the client's wording of the count.
+        fought = False
         looked = False  # 至少看一次：时间已到也先看一眼再说没看到
         while not looked or monotonic() <= end_at:
             looked = True
@@ -1311,16 +1573,18 @@ class EventBattleTask(_ClaimTaskBase):
                 self._boxes_text(self._roi_boxes(frame, PROGRESS_ROI, "自动战斗进度"))
             )
             buttons = self._roi_boxes(frame, RESULT_BUTTONS_ROI, "战斗结果")
-            progress = PROGRESS_PATTERN.search(progress_text)
+            progress = parse_progress(progress_text)
             if progress:
-                seen = max(seen, int(progress.group(1)))
-                self.info_set("自动战斗进度", f"{progress.group(1)}/{progress.group(2)}")
+                seen = max(seen, progress[0])
+                self.info_set("自动战斗进度", f"{progress[0]}/{progress[1]}")
             in_battle = (
-                keyword_match_count(progress_text, (IN_BATTLE_TEXT,)) >= 1
+                progress is not None
+                or keyword_match_count(progress_text, (IN_BATTLE_TEXT,)) >= 1
                 or keyword_match_count(self._boxes_text(buttons), (STOP_AUTO_TEXT,)) >= 1
             )
             back = self._box_with(buttons, (RESULT_BACK_TEXT,))
             if in_battle:
+                fought = True
                 calm = 0
                 defeat_calm = 0
                 busy_at = battle_at = monotonic()
@@ -1348,10 +1612,11 @@ class EventBattleTask(_ClaimTaskBase):
                     return max(seen, 1)
                 screen = self._roi_boxes(frame, None, "活动战斗画面")
                 if field_battle.auto_on(screen):
-                    busy_at = monotonic()
+                    fought = True
+                    busy_at = battle_at = monotonic()
                     taps = 0
                 elif self._between_battles(
-                    frame, screen, seen > 0, still, monotonic() - battle_at
+                    frame, screen, seen > 0 or fought, still, monotonic() - battle_at
                 ):
                     busy_at = monotonic()
                     self.info_set("当前阶段", "连战之间：等下一场开打")
@@ -1403,8 +1668,24 @@ class EventBattleTask(_ClaimTaskBase):
         )
 
     def _defeat_shown(self, frame=None) -> bool:
-        text = self._boxes_text(self._defeat_boxes(frame))
-        return keyword_match_count(text, DEFEAT_KEYWORDS) >= 1
+        frame = self.capture_frame() if frame is None else frame
+        boxes = self._defeat_boxes(frame)
+        text = self._boxes_text(boxes)
+        if keyword_match_count(text, DEFEAT_WORDS) >= 1:
+            return True
+        # 重新挑战 alone: the defeat screen's sits at the bottom centre; the
+        # win screen has one too, at the bottom right beside 返回 (player
+        # summary v0.5.7 2026-12-05), which is no defeat.
+        width = max(1, int(frame.shape[1])) if hasattr(frame, "shape") else REFERENCE_WIDTH
+        right_edge = RESULT_BUTTONS_ROI[0] / REFERENCE_WIDTH * width
+        for found in boxes:
+            if keyword_match_count(str(getattr(found, "name", "")), (DEFEAT_RETRY_TEXT,)) < 1:
+                continue
+            x = getattr(found, "x", None)
+            box_width = getattr(found, "width", 0) or 0
+            if x is None or float(x) + float(box_width) / 2 < right_edge:
+                return True
+        return False
 
     @staticmethod
     def _defeat_leave_box(boxes: list):
@@ -1465,9 +1746,12 @@ class EventBattleTask(_ClaimTaskBase):
         self.log_info("活动每日战斗：失败画面多次尝试仍未离开。")
         return False
 
-    def _dismiss_ap_shortage(self) -> bool:
-        """Cancel the 活动AP不足 popup; its other button (补充) spends paid resources."""
-        boxes = self._roi_boxes(self.capture_frame(), DIALOG_ROI, "AP不足")
+    def _dismiss_ap_shortage(self, boxes=None) -> bool:
+        """Cancel the 活动AP不足 popup; its other button (补充) spends paid resources.
+
+        ``boxes``: a read of DIALOG_ROI just made (one OCR for two checks)."""
+        if boxes is None:
+            boxes = self._roi_boxes(self.capture_frame(), DIALOG_ROI, "AP不足")
         if keyword_match_count(self._boxes_text(boxes), (AP_SHORT_TEXT,)) < 1:
             return False
         self.log_info("活动每日战斗：活动AP不足，取消（不补充）。")
@@ -1498,7 +1782,13 @@ class EventBattleTask(_ClaimTaskBase):
         exceed the free AP read from the top bar.  Other stages and 普通战斗
         are assumed to use the same dialog (not seen live yet).
         """
-        opened = self._open_mode(mode)
+        # Both modes were just read cleared on their stage page: quick battle
+        # starts from there when it is that mode's page (no trip out and in).
+        self.info_set("当前阶段", f"{mode}{stage}：准备快速战斗")
+        if self._where_in_event() == mode:
+            opened = "ok"
+        else:
+            opened = self._open_mode(mode)
         if opened != "ok":
             return opened
         state = self._stable_stage_state(mode)
@@ -1605,9 +1895,13 @@ class EventBattleTask(_ClaimTaskBase):
                 return True
         return False
 
-    def _quick_dialog_open(self) -> bool:
-        boxes = self._roi_boxes(self.capture_frame(), QUICK_DIALOG_ROI, "快速战斗窗口")
-        return keyword_match_count(self._boxes_text(boxes), QUICK_DIALOG_KEYWORDS) >= 2
+    def _quick_dialog_open(self, boxes=None) -> bool:
+        if boxes is None:
+            boxes = self._roi_boxes(self.capture_frame(), QUICK_DIALOG_ROI, "快速战斗窗口")
+        if keyword_match_count(self._boxes_text(boxes), QUICK_DIALOG_KEYWORDS) >= 2:
+            self._recognised()
+            return True
+        return False
 
     def _open_quick_dialog(self) -> bool:
         for attempt in range(1, START_CLICK_ATTEMPTS + 1):
@@ -1621,9 +1915,13 @@ class EventBattleTask(_ClaimTaskBase):
             looked = False  # 至少看一次：时间已到也先看一眼再说没看到
             while not looked or monotonic() <= end_at:
                 looked = True
-                if self._dismiss_ap_shortage():
+                # One OCR per look: the quick dialog lies inside DIALOG_ROI,
+                # where the 活动AP不足 popup is read.  Two reads of that big,
+                # text-full area took about 9 s on a player's PC (2026-11-17).
+                boxes = self._roi_boxes(self.capture_frame(), DIALOG_ROI, "快速战斗窗口")
+                if self._dismiss_ap_shortage(boxes):
                     return False
-                if self._quick_dialog_open():
+                if self._quick_dialog_open(boxes):
                     return True
                 self.sleep(0.4)
             self.log_info(f"活动每日战斗：第{attempt}次点击快速战斗未打开窗口。")
@@ -1632,6 +1930,8 @@ class EventBattleTask(_ClaimTaskBase):
     def _quick_cost(self) -> int | None:
         cost, text = self._button_cost(QUICK_DIALOG_START_ROI, "快速战斗开始")
         self.info_set("快速战斗场数", cost if cost is not None else f"- (OCR {text or '-'})")
+        if cost is not None:
+            self._recognised()
         return cost
 
     def _set_quick_count(self, wanted: int, state: dict) -> int | None:

@@ -6,8 +6,8 @@ from collections.abc import Callable
 from pathlib import Path
 
 from PySide6.QtCore import (
-    QElapsedTimer,
     QEasingCurve,
+    QElapsedTimer,
     QEvent,
     QObject,
     QRectF,
@@ -18,14 +18,26 @@ from PySide6.QtCore import (
     Signal,
 )
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen, QPixmap
-from PySide6.QtWidgets import QAbstractButton, QFrame, QWidget
+from PySide6.QtWidgets import QAbstractButton, QFrame, QSizePolicy, QWidget
 
-from src.ui.shell import clone_flow, data, icons, theme
+from src.ui.shell import clone_flow, data, icons, motion, theme
 from src.ui.shell.safe import guarded
-from src.ui.shell.widgets import Bar, Spinner, StateIcon, Text, draw_fitted, hbox, t, tf, vbox
+from src.ui.shell.widgets import (
+    Bar,
+    Segmented,
+    Spinner,
+    StateIcon,
+    Text,
+    draw_fitted,
+    hbox,
+    t,
+    tf,
+    vbox,
+)
 
 ICON_FILE = Path(__file__).resolve().parents[3] / "icons" / "icon.png"
 SIDE_WIDTH = 204
+THEME_LABELS = {"light": "淡紫", "dark": "深色"}
 # The selected shade slides from row to row and lands with a light bounce,
 # hugging the row's icon and words (Leo 2026-10-27, his reference video:
 # 「宽度也跟着文字长度调整」「落下时带一点轻微回弹」).
@@ -308,10 +320,10 @@ class Sidebar(QWidget):
         ("map", "跑图", "map"),
         # Leo 2026-11-06 推主线: a state, its switch 「放側邊欄」.
         ("story", "推剧情", "scroll-text"),
-        # Leo 2026-10-28 「放側邊欄 把放魔獸追蹤者上面」.
+        # Leo 2026-10-28 「放側邊欄」; 2026-11-08 魔兽追踪者 removed, 塔洛斯 kept.
         ("talos", "塔洛斯教材", "swords"),
-        # Leo 2026-10-06: 魔兽战 back, on a page of its own.
-        ("fiend", "魔兽追踪者", "skull"),
+        # Leo 2026-12-04: 3.5 周年「特別無限抽抽樂」 redrawn until the wanted result.
+        ("gacha", "无限抽抽乐", "roulette"),
     )
     BOTTOM = (
         # Leo (2026-10-05): the guide sits where new players see it; 2026-10-22
@@ -358,6 +370,13 @@ class Sidebar(QWidget):
         layout.addStretch(1)
         for key, label, icon_name in self.BOTTOM:
             layout.addWidget(self._item(key, label, icon_name))
+        layout.addSpacing(8)
+        # 淡紫 / 深色, moved here from 设置 (Leo 2026-11-10); the new colours
+        # open as a circle from the pressed option (motion.switch_theme).
+        self.theme_switch = Segmented(THEME_LABELS, self._theme_now(), self, labels=THEME_LABELS)
+        self.theme_switch.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.theme_switch.changed.connect(self._switch_theme)
+        layout.addWidget(self.theme_switch)
         layout.addSpacing(10)
         self.footer = _StatusFooter(self)
         layout.addWidget(self.footer)
@@ -376,6 +395,15 @@ class Sidebar(QWidget):
         self._map_timer.timeout.connect(self._refresh_map)
         self.apply_style()
         theme.on_theme_changed(self, self.apply_style)
+
+    @staticmethod
+    def _theme_now() -> str:
+        """The colours showing now (also when the old 跟随系统 choice picked them)."""
+        return "dark" if theme.isDarkTheme() else "light"
+
+    def _switch_theme(self, mode: str) -> None:
+        motion.switch_theme(mode, self.theme_switch.button(mode))
+        self.theme_switch.set_value(self._theme_now())
 
     def _item(self, key: str, label: str, icon_name: str) -> NavItem:
         # Leo 2026-10-09: 使用说明 bolder (2026-10-22 bold), always marked 必看.
@@ -396,6 +424,7 @@ class Sidebar(QWidget):
 
     def apply_style(self) -> None:
         self.setStyleSheet(theme.style_sheet())
+        self.theme_switch.set_value(self._theme_now())
         # 淡紫 draws the column as a rounded panel set in from the window edge.
         inset = int(theme.shape("side_inset"))
         self.setFixedWidth(SIDE_WIDTH + 2 * inset)
@@ -504,7 +533,7 @@ class Sidebar(QWidget):
         report, current = clone_flow.active_run()
         for key, batch_name in (("daily", data.DAILY_BATCH),):
             batch = data.task_by_name(batch_name)
-            children = [child for child in data.batch_children(batch) if child.included]
+            children = [child for child in data.batch_cards(batch) if child.included]
             done = sum(1 for child in children if data.child_done(child))
             running = report is not None and report.get("label") == batch_name
             if running:

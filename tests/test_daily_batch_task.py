@@ -95,26 +95,34 @@ class DailyBatchTaskTest(unittest.TestCase):
         executor = SimpleNamespace(scene=None)
         task = DailyBatchTask(executor, SimpleNamespace())
         expected = [
-            "公会、小屋、酒馆",
-            "领取常客圣石",
+            # Leo 2026-12-03 「每日結算先好了 而且你怎麼又把爛裝分解排在抽抽樂
+            # 前面」: the 每日结算 card first, its gear there for 爛装 later;
+            # its 任务奖励 waits for the end so every mission is claimed.
+            # Leo 12-03 「點一鍵進行 也會抽抽樂 所以抽抽樂也可以移除了」: no
+            # 免费抽抽乐 item, 快速狩猎's 一键进行 does it.
             "快速狩猎",
-            "免费抽抽乐",
-            "爛装强化分解",
-            "每日精炼一次",
+            # 2026-12-03 game update: 每日结算's 游戏内容奖励 gives the
+            # 女神像 reward, so the square walk left the daily run; 一键进行
+            # does 收菜/常客 too (Leo 「公會酒館 常客 已經可以都拿掉了」):
+            # 公会签到 only, no 常客圣石 item.
+            "公会、小屋、酒馆",
             "自动PVP",
-            "广场女神像",
-            "跑商",
-            "天赋升星",
             "活动每日战斗",
             # Leo 2026-10-21: 恶魔城 救赎之塔 快速战斗.
             "救赎之塔",
+            # Leo 2026-10-09: the 周常 run in 一键日常, skipped once done this week.
+            # 2026-12-03 game update: 浏览街机菜单 and 小屋增加人气 are no longer
+            # weekly missions, so both are gone.
+            "末日之书",
+            "爛装强化分解",
+            # Leo 2026-12-03 「現在不需要每日精煉了」 took it out; 12-04
+            # 「然後把每日煉製加回來」: back after 爛装.
+            "每日精炼一次",
+            "制作装备",
             "亲密度谈心",
             "格鲁TALK相遇",
-            # Leo 2026-10-09: the 周常 run in 一键日常, skipped once done this week.
-            "浏览街机菜单",
-            "小屋增加人气",
-            "制作装备",
-            "末日之书",
+            "跑商",
+            "天赋升星",
             "领取任务奖励",
             "领取通行证",
             "领取通关礼包",
@@ -122,9 +130,11 @@ class DailyBatchTaskTest(unittest.TestCase):
             "领取成就奖励",
             # Leo 2026-10-03: the red-badged 活动 pages, after the mail.
             "领取活动奖励",
-            "领取人气投票",
             # User 2026-09-28: collection runs daily until the week is done;
             # 2026-10-03: as the very last item, after the mail.
+            # Leo 2026-12-03: the 人气投票 tickets (about 28 days), after
+            # the daily items, before the long map run.
+            "领取人气投票",
             "每周跑图",
         ]
         from src.tasks.DailyBatchTask import DAILY_BATCH_CHILDREN
@@ -1453,6 +1463,144 @@ class DailyBatchTaskTest(unittest.TestCase):
         # The 结算 page (also the one outside the clone) shows why.
         self.assertEqual(CLONE_NO_SHUTDOWN_NOTE, run_report.load("一键完成日常")["notice"])
 
+    def _shutdown_run(
+        self,
+        switch_on: bool = True,
+        second_result: bool = False,
+        when: str | None = CLOSE_WHEN_ALWAYS,
+        before_run=None,
+        in_clone: bool = False,
+    ):
+        """A player asked (2026-11-29): 定时任务 with one or two items failed
+        closed the game, but the PC stayed on while they were away."""
+        from src.utils import clone_desktop
+
+        class First:
+            pass
+
+        class Second:
+            pass
+
+        first = _ChildTask("first", [])
+        second = _ChildTask("second", [], result=second_result)
+        specs = (DailyBatchChild("第一项", First), DailyBatchChild("第二项", Second))
+        task, _resets = self.make_task(
+            {First: first, Second: second},
+            specs,
+            {
+                "启用": True,
+                "完成日常后自动关机": switch_on,
+                "第一项": True,
+                "第二项": True,
+                **({CLOSE_GAME_WHEN_KEY: when} if when else {}),
+            },
+        )
+        if before_run is not None:
+            before_run(task)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            set_default_store(RunHistoryStore(f"{temp_dir}/history.json"))
+            try:
+                with (
+                    mock.patch.object(clone_desktop, "in_clone", return_value=in_clone),
+                    mock.patch(
+                        "src.tasks.DailyBatchTask._schedule_system_shutdown",
+                        return_value=True,
+                    ) as shutdown,
+                ):
+                    DailyBatchTask.run(task)
+            finally:
+                set_default_store(None)
+        return task, shutdown
+
+    def test_shutdown_after_a_failure_when_close_even_after_failure(self):
+        task, shutdown = self._shutdown_run()
+        shutdown.assert_called_once_with(SHUTDOWN_COUNTDOWN_SECONDS)
+        self.assertIn("有几项失败", task.info.get("状态"))
+        self.assertIn("自动关机", task.info.get("状态"))
+
+    def test_shutdown_after_a_failure_follows_the_same_switch_as_close_game(self):
+        for when in (None, CLOSE_WHEN_CLEAN):
+            with self.subTest(when=when):
+                _task, shutdown = self._shutdown_run(when=when)
+                shutdown.assert_not_called()
+
+    def test_shutdown_after_a_failure_still_needs_the_shutdown_box(self):
+        _task, shutdown = self._shutdown_run(switch_on=False)
+        shutdown.assert_not_called()
+
+    def test_scheduled_shutdown_after_a_failure(self):
+        """定时启动's own 做完关机, with 一键日常's 跑失败也关."""
+
+        def scheduled(task):
+            task._scheduled_option = lambda name: name == "shutdown"
+
+        _task, shutdown = self._shutdown_run(switch_on=False, before_run=scheduled)
+        shutdown.assert_called_once_with(SHUTDOWN_COUNTDOWN_SECONDS)
+
+    def test_no_shutdown_after_a_failure_before_a_relogin_that_runs_on(self):
+        def resumes(task):
+            task._resume_after_login_set = lambda: True
+
+        _task, shutdown = self._shutdown_run(before_run=resumes)
+        shutdown.assert_not_called()
+
+    def test_no_shutdown_after_a_failure_waits_for_the_next_account(self):
+        def queued(task):
+            task._others_in_line = lambda _action: True
+
+        _task, shutdown = self._shutdown_run(before_run=queued)
+        shutdown.assert_not_called()
+
+    def test_no_shutdown_after_a_failure_on_the_clone_desktop(self):
+        _task, shutdown = self._shutdown_run(in_clone=True)
+        shutdown.assert_not_called()
+
+    def test_shutdown_always_also_after_a_clean_run_not_all_done(self):
+        """跑失败也关: the run ending is enough, as for 关闭游戏."""
+
+        def not_done(task):
+            task._all_done_today = lambda *_args: False
+
+        task, shutdown = self._shutdown_run(second_result=True, before_run=not_done)
+        shutdown.assert_called_once_with(SHUTDOWN_COUNTDOWN_SECONDS)
+        self.assertIn("自动关机", task.info.get("状态"))
+
+    def test_shutdown_always_also_when_the_tool_hits_an_error(self):
+        def breaks(task):
+            def fail(_mode):
+                raise RuntimeError("boom")
+
+            task._run_children = fail
+
+        with (
+            mock.patch(
+                "src.tasks.DailyBatchTask._schedule_system_shutdown", return_value=True
+            ) as shutdown,
+            self.assertRaises(RuntimeError),
+        ):
+            task, _resets = self.make_task(
+                {},
+                (),
+                {"启用": True, "完成日常后自动关机": True, CLOSE_GAME_WHEN_KEY: CLOSE_WHEN_ALWAYS},
+            )
+            breaks(task)
+            DailyBatchTask.run(task)
+        shutdown.assert_called_once_with(SHUTDOWN_COUNTDOWN_SECONDS)
+
+    def test_shutdown_after_the_game_keeps_crashing(self):
+        """游戏一直闪退、不再重开：这次跑就结束了，跑失败也关照样关机。"""
+
+        def crashes(task):
+            def crashed(*_args):
+                task._game_crashed = True
+                return True
+
+            task._game_closed = crashed
+            task._may_resume = lambda: False
+
+        _task, shutdown = self._shutdown_run(before_run=crashes)
+        shutdown.assert_called_once_with(SHUTDOWN_COUNTDOWN_SECONDS)
+
     def test_schedule_system_shutdown_uses_system32_and_reports_exit_code(self):
         from src.tasks.DailyBatchTask import _schedule_system_shutdown
 
@@ -1871,12 +2019,14 @@ class CrashRestartTest(unittest.TestCase):
 
 
 class JunkAfterGachaFlagTest(unittest.TestCase):
-    """Leo 2026-10-11: 爛装强化分解 right after a finished 免费抽抽乐 looks at
-    the yellow 「!」 items first; otherwise it goes straight to the filter."""
+    """Leo 2026-10-11: 爛装强化分解 after a finished 免费抽抽乐 (earlier in the
+    same run; since 12-03 快速狩猎's 一键进行 does it) looks at the yellow
+    「!」 items first; otherwise it goes straight to the filter."""
 
     def _run(self, gacha_on=True, gacha_ok=True):
-        from src.tasks.FreeGachaTask import FreeGachaTask
         from src.tasks.JunkGearTask import AFTER_GACHA_KEY, JunkGearTask
+        from src.tasks.PVPTask import PVPTask
+        from src.tasks.QuickHuntTask import QuickHuntTask
 
         seen = []
 
@@ -1894,14 +2044,24 @@ class JunkAfterGachaFlagTest(unittest.TestCase):
                 seen.append((self.name, self.config.get(AFTER_GACHA_KEY)))
                 return self.result
 
-        tasks = {FreeGachaTask: Child("免费抽抽乐", gacha_ok), JunkGearTask: Child("爛装", True)}
+        tasks = {
+            QuickHuntTask: Child("快速狩猎", gacha_ok),
+            PVPTask: Child("镜中之战", True),
+            JunkGearTask: Child("爛装", True),
+        }
         task = object.__new__(DailyBatchTask)
+        # 2026-12-03: the 每日结算 card (抽抽乐 in it) runs first and the
+        # battles come before 爛装, so 抽抽乐 is no longer right before it.
         task.child_tasks = (
-            DailyBatchChild("免费抽抽乐", FreeGachaTask),
+            DailyBatchChild("快速狩猎", QuickHuntTask),
+            DailyBatchChild("自动PVP", PVPTask),
             DailyBatchChild("爛装强化分解", JunkGearTask),
         )
         task.config = {
-            "启用": True, "免费抽抽乐": gacha_on, "爛装强化分解": True, "失败后继续": True
+            "启用": True, "快速狩猎": gacha_on, "自动PVP": True, "爛装强化分解": True,
+            "失败后继续": True,
+            # 每日结算 is one switch: the card off is every item off.
+            "领取任务奖励": gacha_on,
         }
         task.info = {}
         task.info_set = lambda key, value: None
@@ -1923,7 +2083,7 @@ class JunkAfterGachaFlagTest(unittest.TestCase):
             DailyBatchTask.run(task, RUN_MODE_ALL)
         return dict(seen)
 
-    def test_right_after_a_finished_gacha(self):
+    def test_after_a_finished_gacha_earlier_in_the_run(self):
         self.assertIs(True, self._run()["爛装"])
 
     def test_gacha_not_ticked(self):

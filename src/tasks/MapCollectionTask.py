@@ -95,7 +95,7 @@ class MapCollectionTask(MapAutomationTaskBase):
         self.name = "每周跑图"
         self.description = (
             "按周进度跑剧情卡带；每天最多7张，每张安全区吸收1次，"
-            "战斗区域1、2各执行吸收、召集、压制。"
+            "战斗区域1、2各先压制，再吸收、召集。"
         )
         self.icon = FluentIcon.GLOBE
         # Shown and part of 一键完成日常 (user, 2026-09-28): it runs every day
@@ -161,6 +161,22 @@ class MapCollectionTask(MapAutomationTaskBase):
     def run(self):
         return self._run_collection()
 
+    def leave_field_battle(self, label: str, boxes=None) -> str:
+        """Run away (BaseBD2Task.leave_field_battle), then 压制 at once (Leo
+        2026-12-01 「跑图撞完怪退出后应该直接压制，不然会一直卡在进战斗然后退出」).
+
+        Here, not at each caller: the presses, the look before every map
+        step, the walk to a circle, the walk's waits and the way home all
+        come through this one call, and each earlier fix (2026-10-22 redo 压制
+        first, PR #574, #643) reached only some of them.  A battle that had
+        already ended (its 「离开」 pressed) left no monster: no 压制."""
+        left = super().leave_field_battle(label, boxes)
+        if left == "left" and not getattr(self, "field_battle_ended_by_result", False):
+            after_flee = getattr(self, "_after_flee", None)
+            if callable(after_flee):
+                after_flee(label)
+        return left
+
     def _run_collection(self):
 
         vision = Vision(self)
@@ -168,6 +184,9 @@ class MapCollectionTask(MapAutomationTaskBase):
         progress = ProgressStore()
         progress.load()
         collector = Collector(self, vision, navigator, progress)
+        # Every run-away of this run presses 压制 straight after
+        # (leave_field_battle below); the route test presses no skill.
+        self._after_flee = getattr(collector, "suppress_after_flee", None)
         return self._run_phases(
             navigator,
             (("地图采集", None, collector.run),),

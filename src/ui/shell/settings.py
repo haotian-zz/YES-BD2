@@ -10,17 +10,17 @@ from collections.abc import Callable
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QWidget
-from qfluentwidgets import ComboBox
 
-from src.ui.shell import actions, data, theme
+from src.ui.shell import actions, data
 from src.ui.shell.page import Page
 from src.ui.shell.widgets import (
     Button,
-    OptionSwitch,
     Card,
     IconLabel,
     IconTile,
-    Segmented,
+    KeyCap,
+    OptionSwitch,
+    Select,
     Separator,
     Text,
     Toggle,
@@ -30,9 +30,8 @@ from src.ui.shell.widgets import (
     tf,
     vbox,
 )
-from src.utils import game_sound, game_status_bar, run_notify, wait_settings
+from src.utils import game_sound, game_status_bar, run_notify, tray_mode, wait_settings
 
-THEME_LABELS = {"light": "淡紫", "dark": "深色", "auto": "跟随系统"}
 # Each language in its own words.  The project's texts are written in
 # Simplified Chinese (Traditional is converted); English, Japanese and Korean
 # translate the framework's words and whatever the catalogs cover so far.
@@ -136,6 +135,58 @@ def set_move_mode(mode: str) -> None:
         pvp.config[MOVE_KEY] = mode
 
 
+# 游戏版本 (Leo 2026-12-03 「讓用戶選擇」): with 原版 and 独立客户端 both installed
+# under the Starter, the player picks which one the tool opens.  Shown only
+# when more than one copy is installed.
+def game_versions() -> list:
+    from src.game_path import installed_games
+
+    try:
+        return installed_games()
+    except Exception:
+        return []
+
+
+def game_version(installs: list) -> str:
+    from src.game_path import get_launch_game_id
+
+    try:
+        current = get_launch_game_id()
+    except Exception:
+        current = ""
+    ids = [install.game_id for install in installs]
+    return current if current in ids else (ids[0] if ids else "")
+
+
+def set_game_version(game_id: str) -> None:
+    from src.game_path import set_chosen_game_id
+
+    try:
+        set_chosen_game_id(game_id)
+    except OSError:
+        pass
+
+
+def version_button_text() -> str:
+    """原版 / 独立客户端 the tool opens, 「选择」 before any copy is known."""
+    from src.game_path import GAME_VERSION_LABELS, chosen_game_id
+
+    try:
+        chosen = chosen_game_id()
+    except Exception:
+        chosen = ""
+    if chosen in GAME_VERSION_LABELS:
+        return GAME_VERSION_LABELS[chosen]
+    installs = game_versions()
+    current = game_version(installs)
+    return GAME_VERSION_LABELS.get(current, "选择")
+
+
+# Hairlines between settings rows start under the text, past the icon
+# (oink-ui Group, 2026-11-09): row margin 2 + icon 32 + gap 12.
+ROW_INDENT = 46
+
+
 class HubRow(QWidget):
     """Icon, title, one line under it, and a control or an arrow on the right."""
 
@@ -150,7 +201,8 @@ class HubRow(QWidget):
     ):
         super().__init__(parent)
         self._on_click = on_click
-        layout = hbox(self, (2, 8, 2, 8), 12)
+        layout = hbox(self, (2, 10, 2, 10), 12)
+        self.setMinimumHeight(56)
         tile = IconTile(icon_name, 32, 17)
         if on_click is not None and control is None:
             tile.follow_hover(self)
@@ -186,15 +238,8 @@ class SettingsPage(Page):
         self._window = window
 
         look = self._section("外观")
-        self.theme_switch = Segmented(list(THEME_LABELS), theme.theme_mode(), labels=THEME_LABELS)
-        self.theme_switch.changed.connect(theme.set_theme_mode)
-        look.addWidget(
-            HubRow(
-                "sun-moon", "颜色", "淡紫、深色，或跟着 Windows 的设定", control=self.theme_switch
-            )
-        )
-        look.addWidget(Separator())
-        self.language_switch = ComboBox()
+        # 淡紫 / 深色 moved to the sidebar (Leo 2026-11-10 「移出來 放左邊側邊攔」).
+        self.language_switch = Select()  # oink-ui Select (2026-11-09)
         for mode, label in LANGUAGE_LABELS.items():
             # Native names stay as written; only 跟随系统 follows the UI language.
             self.language_switch.addItem(t(label) if mode == "auto" else label, userData=mode)
@@ -205,6 +250,18 @@ class SettingsPage(Page):
             "languages", "语言", "换了之后重新打开工具才会生效", control=self.language_switch
         )
         look.addWidget(self.language_row)
+        look.addWidget(Separator(indent=ROW_INDENT))
+        # Player 2026-12-04 (relayed by Leo): off unless the player turns it on.
+        self.tray_toggle = Toggle(tray_mode.enabled())
+        self.tray_toggle.toggled.connect(self._set_tray)
+        look.addWidget(
+            HubRow(
+                "minus",
+                "最小化到托盘",
+                "最小化时收进右下角托盘、不占任务栏，点一下图标就打开；桌面分身窗口也一样，分身照样继续跑",
+                control=self.tray_toggle,
+            )
+        )
 
         notify = self._section("通知")
         self.notify_toggle = Toggle(system_notification_on())
@@ -217,12 +274,27 @@ class SettingsPage(Page):
                 control=self.notify_toggle,
             )
         )
-        notify.addWidget(Separator())
+        notify.addWidget(Separator(indent=ROW_INDENT))
         self._build_wechat(notify)
 
         self._build_hotkeys()
 
         game = self._section("游戏")
+        # Always here (Leo 2026-12-03): opens the 原版 / 独立客户端 card, which
+        # finds each copy's folder and lets the player point at another.
+        self.version_switch = None
+        self.version_button = Button(
+            version_button_text(), "secondary", "gamepad-2", on_click=self._pick_version
+        )
+        game.addWidget(
+            HubRow(
+                "gamepad-2",
+                "游戏版本",
+                "原版或独立客户端：选工具要打开哪一个、游戏装在哪里；已经开着的就直接用",
+                control=self.version_button,
+            )
+        )
+        game.addWidget(Separator(indent=ROW_INDENT))
         login = data.task_by_class_name("AutoLoginTask")
         self.login_toggle = None
         if login is not None:
@@ -236,7 +308,7 @@ class SettingsPage(Page):
                     control=self.login_toggle,
                 )
             )
-            game.addWidget(Separator())
+            game.addWidget(Separator(indent=ROW_INDENT))
         self.move_switch = OptionSwitch(*_move_options(), move_mode(), labels=MOVE_LABELS)
         self.move_switch.changed.connect(set_move_mode)
         game.addWidget(
@@ -247,7 +319,7 @@ class SettingsPage(Page):
                 control=self.move_switch,
             )
         )
-        game.addWidget(Separator())
+        game.addWidget(Separator(indent=ROW_INDENT))
         # Leo 2026-10-09: the player chooses; off unless ticked here.
         self.mute_toggle = Toggle(game_sound.enabled())
         self.mute_toggle.toggled.connect(game_sound.set_enabled)
@@ -259,7 +331,7 @@ class SettingsPage(Page):
                 control=self.mute_toggle,
             )
         )
-        game.addWidget(Separator())
+        game.addWidget(Separator(indent=ROW_INDENT))
         # YES-BD2 #60 (Leo 2026-10-28): off unless the player turns it on;
         # read every half second, so turning it off mid-run hides it at once.
         self.status_bar_toggle = Toggle(game_status_bar.enabled())
@@ -271,7 +343,7 @@ class SettingsPage(Page):
             control=self.status_bar_toggle,
         )
         game.addWidget(self.status_bar_row)
-        game.addWidget(Separator())
+        game.addWidget(Separator(indent=ROW_INDENT))
         # YES-BD2 #56 (2026-10-26): the player sets how long opening the game
         # and logging in may take, and how often to try again.
         self.wait_row = HubRow(
@@ -281,7 +353,7 @@ class SettingsPage(Page):
             control=Button("设定", "secondary", size="sm", on_click=self._set_waits),
         )
         game.addWidget(self.wait_row)
-        game.addWidget(Separator())
+        game.addWidget(Separator(indent=ROW_INDENT))
         home_task = data.task_by_name("回到主页")
         if home_task is not None:
             self.home_button = Button(
@@ -315,7 +387,7 @@ class SettingsPage(Page):
                 on_click=actions.open_logs,
             )
         )
-        tools.addWidget(Separator())
+        tools.addWidget(Separator(indent=ROW_INDENT))
         tools.addWidget(
             HubRow(
                 "image",
@@ -382,7 +454,7 @@ class SettingsPage(Page):
         return True
 
     def _build_hotkeys(self) -> None:
-        """暂停、停止、魔兽录制三个键（Leo 2026-10-09，F6~F12，不能重复；
+        """暂停、停止两个键（Leo 2026-10-09，F6~F12，不能重复；
         2026-10-20 可选「无」关掉）。"""
         from src.ui.shell import hotkeys
 
@@ -390,21 +462,16 @@ class SettingsPage(Page):
         subs = {
             hotkeys.PAUSE: "跑的时候按一下暂停，再按一下继续",
             hotkeys.STOP: "跑的时候按一下停止",
-            hotkeys.RECORD: "魔兽追踪者录制时，每回合排好后按这个键",
         }
-        icons = {hotkeys.PAUSE: "pause", hotkeys.STOP: "square", hotkeys.RECORD: "circle-dot"}
-        self.hotkey_boxes: dict[str, ComboBox] = {}
+        icons = {hotkeys.PAUSE: "pause", hotkeys.STOP: "square"}
+        self.hotkey_boxes: dict[str, KeyCap] = {}
         current = hotkeys.keys()
         for index, action in enumerate(hotkeys.ACTIONS):
             if index:
-                column.addWidget(Separator())
-            box = ComboBox()
-            box.addItems([hotkeys.display(key) for key in hotkeys.OPTIONS])
-            box.setCurrentText(hotkeys.display(current[action]))
-            box.setFixedWidth(96)
-            box.currentTextChanged.connect(
-                lambda text, action=action: self._hotkey_picked(action, hotkeys.from_display(text))
-            )
+                column.addWidget(Separator(indent=ROW_INDENT))
+            # A key cap with a menu (oink-ui Kbd, Leo 2026-11-09).
+            box = KeyCap(hotkeys.OPTIONS, current[action])
+            box.changed.connect(lambda key, action=action: self._hotkey_picked(action, key))
             self.hotkey_boxes[action] = box
             row = HubRow(icons[action], hotkeys.LABELS[action], subs[action], control=box)
             column.addWidget(row)
@@ -421,11 +488,7 @@ class SettingsPage(Page):
 
         current = hotkeys.keys()
         for action, box in getattr(self, "hotkey_boxes", {}).items():
-            shown = hotkeys.display(current[action])
-            if box.currentText() != shown:
-                box.blockSignals(True)
-                box.setCurrentText(shown)
-                box.blockSignals(False)
+            box.set_value(current[action])
 
     def _build_clone(self) -> None:
         """Only 还原 lives here; 桌面分身 itself starts from 首页 (Leo, 2026-10-03)."""
@@ -521,6 +584,13 @@ class SettingsPage(Page):
             login=wait_settings.get(wait_settings.LOGIN_HOME_WAIT),
         )
 
+    @staticmethod
+    def _set_tray(on: bool) -> None:
+        from src.ui.shell import tray
+
+        tray_mode.set_enabled(on)
+        tray.apply_now()
+
     def _set_login(self, on: bool) -> None:
         login = data.task_by_class_name("AutoLoginTask")
         if login is None:
@@ -532,13 +602,21 @@ class SettingsPage(Page):
         else:
             login.disable()
 
+    def _pick_version(self) -> None:
+        from src.ui.shell import game_version_picker
+
+        game_version_picker.ask(
+            self.window(), lambda _saved: self.version_button.setText(t(version_button_text()))
+        )
+
     def refresh(self) -> None:
-        self.theme_switch.set_value(theme.theme_mode())
         self._show_language()
         self.notify_toggle.set_checked_quietly(system_notification_on())
         self.mute_toggle.set_checked_quietly(game_sound.enabled())
+        self.tray_toggle.set_checked_quietly(tray_mode.enabled())
         self.status_bar_toggle.set_checked_quietly(game_status_bar.enabled())
         self.move_switch.set_value(move_mode(), quiet=True)
+        self.version_button.setText(t(version_button_text()))
         self.wait_row.set_sub(self._waits_text())
         self.wechat_toggle.set_checked_quietly(self._wechat_on())
         self._show_wechat()
@@ -547,5 +625,5 @@ class SettingsPage(Page):
             self.login_toggle.set_checked_quietly(bool(getattr(login, "enabled", False)))
         if self.home_button is not None:
             self.home_button.setEnabled(actions.can_start())
-        self._show_hotkeys()  # the 魔兽追踪者 page can change the record key
+        self._show_hotkeys()
         self._refresh_clone()

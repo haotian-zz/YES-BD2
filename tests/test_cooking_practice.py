@@ -58,7 +58,7 @@ def _trader(config, outcomes):
     trader._status = lambda *_a: None
     trader._selected_cooking_recipes = lambda: tuple(outcomes)
     trader._enter_cooking_list = lambda: True
-    trader._cook_one_recipe = lambda recipe: outcomes[recipe]
+    trader._cook_one_recipe = lambda recipe, **_k: outcomes[recipe]
     trader._leave_cooking_to_q_sp6 = lambda: True
     trader._restore_skill_group = lambda **_k: None
     trader.practiced = []

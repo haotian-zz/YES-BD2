@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import functools
 import json
+import threading
 import time
 
 from ok import Logger
@@ -26,7 +27,7 @@ from PySide6.QtCore import QObject, QTimer
 from src.ui.shell import data
 from src.ui.shell.safe import guarded
 from src.ui.shell.widgets import shell_buttons, t, tf
-from src.utils import clone_desktop
+from src.utils import clone_desktop, player_call
 
 logger = Logger.get_logger(__name__)
 
@@ -41,9 +42,11 @@ class _Launch(QObject):
         self.timer = QTimer(self)
         self.timer.timeout.connect(guarded("clone launch check", self._poll, self.timer.stop))
         self.window = None
+        self.scheduled = False
 
-    def start(self, window) -> None:
+    def start(self, window, scheduled: bool = False) -> None:
         self.window = window
+        self.scheduled = scheduled
         self.started_at = time.monotonic()
         self.timer.start(1000)
 
@@ -57,6 +60,7 @@ class _Launch(QObject):
             if waited > WAIT_SECONDS or (waited > 30 and not clone_desktop.viewer_running()):
                 self.timer.stop()
                 clone_desktop.clear_job()
+                self._scheduled_failed("桌面分身没有打开")
             return
         self.timer.stop()
         if result.startswith(("started", "running")):
@@ -66,6 +70,16 @@ class _Launch(QObject):
         else:
             clone_desktop.clear_job()
             message(self.window, launch_failure_text(result), error=True)
+            self._scheduled_failed(launch_failure_text(result))
+
+    def _scheduled_failed(self, why: str) -> None:
+        """定时启动 sent it: the 跑完通知 says why nothing ran, now."""
+        if not self.scheduled:
+            return
+        self.scheduled = False
+        from src.ui.shell import schedule_ui
+
+        schedule_ui.clone_failed(why)
 
 
 def launch_failure_text(result: str) -> str:
@@ -111,8 +125,9 @@ def ready_to_go() -> bool:
     )
 
 
-def ask_and_start(window, task, run_mode: str | None = None) -> bool:
-    """Leo (2026-10-03, 10:37): remind first, then 前往 goes into the clone."""
+def ask_and_start(window, task, run_mode: str | None = None, stages: list[int] | None = None) -> bool:
+    """Leo (2026-10-03, 10:37): remind first, then 前往 goes into the clone.
+    ``stages``: 塔洛斯's ticked stages, kept when a fix here opens the clone."""
     from qfluentwidgets import MessageBox
 
     if task is None or data.busy():
@@ -196,7 +211,7 @@ def ask_and_start(window, task, run_mode: str | None = None) -> bool:
             return False
     if hello and not clone_desktop.turn_off_hello_only():
         return False
-    return open_clone(window, task, run_mode)
+    return open_clone(window, task, run_mode, stages=stages)
 
 
 def busy_in_clone() -> bool:
@@ -215,7 +230,44 @@ def busy_in_clone() -> bool:
     )
 
 
-def hand_to_clone(window, task, run_mode: str | None = None) -> bool:
+# Why an automatic start (打开就自动跑 / 定时启动) cannot go to the 桌面分身
+# by itself; it then runs on the desktop as before (the run is the goal).
+AUTO_NOT_SET_UP = "桌面分身还没设定好"
+AUTO_NO_SAVED_SIGN_IN = "桌面分身没有记住登录，没人在电脑前打不了密码"
+AUTO_NOT_ADMIN = "工具没有以管理员身份打开，打开分身要按 Windows 确认"
+
+
+def auto_problem(scheduled: bool) -> str | None:
+    """None when an automatic start can open the 桌面分身 with nobody at the
+    PC; else why not, in player words.
+
+    定时启动 often comes with nobody there: a Windows sign-in box or a
+    Windows confirmation would wait for ever, so those must not be needed.
+    """
+    if not available() or not ready_to_go():
+        return AUTO_NOT_SET_UP
+    if scheduled and not clone_desktop.saved_sign_in():
+        return AUTO_NO_SAVED_SIGN_IN
+    if scheduled and not clone_desktop.is_admin():
+        return AUTO_NOT_ADMIN
+    return None
+
+
+def auto_start(window, task, run_mode: str | None, scheduled: dict | None = None) -> bool:
+    """打开就自动跑 / 定时启动 chose 在桌面分身跑: open it (or hand the run to
+    the tool already open there).  ``scheduled``: the slot's own items and
+    settings, for the tool in the clone (another process)."""
+    auto = {"scheduled": scheduled}
+    logger.info(
+        f"clone: automatic start of {getattr(task, 'name', task)} in the 桌面分身"
+        f"{' (定时启动)' if scheduled is not None else ''}"
+    )
+    return open_clone(window, task, run_mode, auto)
+
+
+def hand_to_clone(
+    window, task, run_mode: str | None = None, auto: dict | None = None, stages: list[int] | None = None
+) -> bool:
     """Outside: the tool is open in the clone and free, so it runs ``task``.
 
     Leo 2026-10-07: 继续 after a run in the clone stopped should go on there,
@@ -226,7 +278,7 @@ def hand_to_clone(window, task, run_mode: str | None = None) -> bool:
         return False
     if clone_outdated():
         return False
-    _request_job(window, task, run_mode)
+    _request_job(window, task, run_mode, auto, stages)
     logger.info(f"clone: handed {task.name} (mode {run_mode or '-'}) to the tool in the clone")
     if window is not None:
         message(window, "交给桌面分身里的工具跑，进度在这里看")
@@ -301,13 +353,20 @@ def clone_outdated() -> bool:
     return bool(mine) and theirs != mine
 
 
-def _request_job(window, task, run_mode: str | None) -> None:
+def _request_job(
+    window, task, run_mode: str | None, auto: dict | None = None, stages: list[int] | None = None
+) -> None:
     """No window is 打开就自动跑 on the desktop: the clone must not take it
-    for a press, which skips the wait after a failure (#153)."""
-    if window is None:
-        clone_desktop.request_job(str(task.name), run_mode, by_player=False)
+    for a press, which skips the wait after a failure (#153).  ``auto``:
+    打开就自动跑 / 定时启动 sent it (see :func:`auto_start`)."""
+    extra = {} if stages is None else {"stages": list(stages)}
+    if window is None or auto is not None:
+        scheduled = (auto or {}).get("scheduled")
+        if scheduled is not None:
+            extra["scheduled"] = scheduled
+        clone_desktop.request_job(str(task.name), run_mode, by_player=False, **extra)
     else:
-        clone_desktop.request_job(str(task.name), run_mode)
+        clone_desktop.request_job(str(task.name), run_mode, **extra)
 
 
 def restart_outdated_clone(window, task, run_mode: str | None = None) -> bool:
@@ -325,8 +384,13 @@ def _end_outdated_clone(window) -> bool:
     return False
 
 
-def open_clone(window, task=None, run_mode: str | None = None) -> bool:
-    """Open the clone and start the tool in it; with ``task``, it runs that task."""
+def open_clone(
+    window, task=None, run_mode: str | None = None, auto: dict | None = None, stages: list[int] | None = None
+) -> bool:
+    """Open the clone and start the tool in it; with ``task``, it runs that task.
+
+    ``auto``: 打开就自动跑 / 定时启动 sent it, nobody pressed (:func:`auto_start`).
+    ``stages``: 塔洛斯's ticked stages, for the run in the clone."""
     global _launch
     if not clone_desktop.ready():
         message(window, "桌面分身还没设定好，请先到「设置」按「第一次设定」", error=True)
@@ -336,16 +400,22 @@ def open_clone(window, task=None, run_mode: str | None = None) -> bool:
     if (
         task is not None
         and clone_desktop.viewer_running()
-        and hand_to_clone(window, task, run_mode)
+        and hand_to_clone(window, task, run_mode, auto, stages)
     ):
         # Already open with the tool in it: opening the viewer again only
         # showed 「桌面分身已經開著了」 (Leo 2026-10-07).
         return True
     if task is not None:
-        _request_job(window, task, run_mode)
+        _request_job(window, task, run_mode, auto, stages)
     else:
         clone_desktop.clear_job()
-    if not clone_desktop.open_viewer():
+    opened = clone_desktop.open_viewer()
+    if clone_desktop.open_paused:
+        logger.info(
+            "clone: startup programs paused for the sign-in "
+            f"{clone_desktop.open_paused}" + ("" if opened else ", put back (not opened)")
+        )
+    if not opened:
         clone_desktop.clear_job()
         if clone_desktop.open_failure.get("why") == "declined":
             message(window, "没有打开分身（Windows 的确认按了「否」）", error=True)
@@ -361,8 +431,32 @@ def open_clone(window, task=None, run_mode: str | None = None) -> bool:
         return False
     if _launch is None:
         _launch = _Launch()
-    _launch.start(window)
+    _launch.start(window, scheduled=(auto or {}).get("scheduled") is not None)
     return True
+
+
+_startup_pause_timer: QTimer | None = None
+
+
+def watch_paused_startup(parent) -> None:
+    """Outside and in the clone: put the startup programs paused for the
+    clone's sign-in back once it is over, also after a tool that closed
+    halfway (Leo 2026-11-25: the clone's Steam made the desktop's quit)."""
+    global _startup_pause_timer
+    if _startup_pause_timer is not None:
+        return
+    guarded("clone startup pause", _restore_paused_startup)()
+    _startup_pause_timer = QTimer(parent)
+    _startup_pause_timer.timeout.connect(
+        guarded("clone startup pause", _restore_paused_startup)
+    )
+    _startup_pause_timer.start(5000)
+
+
+def _restore_paused_startup() -> None:
+    restored = clone_desktop.restore_paused_startup_when_done()
+    if restored:
+        logger.info(f"clone: startup programs put back after the sign-in {restored}")
 
 
 _job_timer: QTimer | None = None
@@ -383,6 +477,7 @@ def run_pending_job_soon() -> None:
     QTimer.singleShot(1500, guarded("clone minimise", _get_out_of_the_way))
     QTimer.singleShot(5000, guarded("clone minimise", _get_out_of_the_way))
     # The tool outside shows this run and sends pause/stop (Leo, 2026-10-03 13:17).
+    _hook_notices()
     _publish_timer = QTimer()
     _publish_timer.timeout.connect(guarded("clone publish", _publish))
     _publish_timer.start(1000)
@@ -477,6 +572,8 @@ def _run_pending_job() -> None:
             return
         run_mode = job.get("run_mode")
         by_player = job.get("by_player", True) is not False
+        _take_stages(task, job.get("stages"))
+        _take_scheduled(job.get("scheduled"))
         _reload_settings()
         log_in_this_run()
         actions.rearm_login_for_closed_game()
@@ -510,6 +607,38 @@ def _run_pending_job() -> None:
     )
     # A press on the desktop, unless 打开就自动跑 there handed it over.
     actions.start(task, None, run_mode, by_player=by_player)
+
+
+def _take_stages(task, stages) -> None:
+    """塔洛斯 started from its page outside: the stages ticked there (Leo
+    2026-11-19 「這個也要能在桌面分身跑」).  None: the stages not cleared."""
+    if not hasattr(task, "chosen_stages"):
+        return
+    if isinstance(stages, list) and all(isinstance(stage, int) for stage in stages) and stages:
+        task.chosen_stages = sorted(stages)
+    else:
+        task.chosen_stages = None
+
+
+def _take_scheduled(scheduled) -> None:
+    """定时启动 sent this job from outside: its own items, settings and
+    做完关闭游戏 / 做完关机 apply to the run here, as on the desktop."""
+    if not isinstance(scheduled, dict):
+        return
+    from src.utils import scheduled_start
+
+    tasks = scheduled.get("tasks")
+    settings = scheduled.get("settings")
+    scheduled_start.mark_run_pending(
+        True,
+        tasks=list(tasks) if isinstance(tasks, list) else None,
+        settings=settings if isinstance(settings, dict) else None,
+    )
+    try:
+        scheduled_start.queued = max(0, int(scheduled.get("queued") or 0))
+    except (TypeError, ValueError):
+        scheduled_start.queued = 0
+    logger.info("clone job: started by 定时启动")
 
 
 def _check_started_job() -> bool:
@@ -652,6 +781,11 @@ def _make_game_fullscreen() -> None:
     except Exception as exc:
         logger.debug(f"clone: bring game to front failed: {exc}")
     time.sleep(0.3)
+    if win32gui.GetForegroundWindow() != hwnd:
+        # Keys go to whatever is in front: never Alt+Enter another window.
+        # The next look tries again (FULLSCREEN_TRIES).
+        logger.info("clone: game not in front, Alt+Enter not sent")
+        return
     keybd_event = ctypes.windll.user32.keybd_event
     keybd_event(win32con.VK_MENU, 0, 0, 0)
     keybd_event(win32con.VK_RETURN, 0, 0, 0)
@@ -668,9 +802,29 @@ def _close_play_games_error() -> None:
     if time.time() - _play_games_check["at"] < 5 or _game_window() is None:
         return
     _play_games_check["at"] = time.time()
+    was_waiting = clone_desktop.play_games_waiting
     closed = clone_desktop.close_play_games_launcher()
     if closed:
         logger.info(f"clone: closed Google Play Games launcher (SE102) {closed}")
+    if clone_desktop.play_games_waiting and not was_waiting:
+        logger.info("clone: Google Play Games is still starting the game, left open for now")
+
+
+_remote_tool_check = {"at": 0.0}
+
+
+def _close_remote_tools() -> None:
+    """In the clone, close remote-control programs started there, so a remote
+    view of this PC stays on the real desktop (player via Leo 2026-12-04)."""
+    if time.time() - _remote_tool_check["at"] < 5:
+        return
+    _remote_tool_check["at"] = time.time()
+    closed = clone_desktop.close_remote_tools()
+    if closed:
+        logger.info(
+            f"clone: closed remote-control programs started in the clone {closed},"
+            " so remote control stays on the real desktop"
+        )
 
 
 def _publish() -> None:
@@ -683,6 +837,10 @@ def _publish() -> None:
         _close_play_games_error()
     except Exception as exc:
         logger.debug(f"clone Play Games check failed: {exc}")
+    try:
+        _close_remote_tools()
+    except Exception as exc:
+        logger.debug(f"clone remote-control check failed: {exc}")
     try:
         _apply_control()
         status = run_status()
@@ -758,6 +916,56 @@ def _publish_live() -> None:
         _write_live_picture()
 
 
+# ------------------------------------------------------- notices from the clone
+#
+# A run's notification (「要你自己做」, 卡住了, 战斗输了…) is a Windows toast in
+# the session that shows it: in the clone that is the clone's own desktop,
+# which nobody looks at (player 2026-12-03 「桌面分身推剧情卡住了需要手操不会推送
+# 通知」).  The tool in the clone keeps its last few in the status it
+# publishes; the tool outside shows each new one once, as its own.
+
+NOTICE_KEEP_SECONDS = 300.0
+NOTICE_MAX = 5
+_notices: list[dict] = []
+_notices_lock = threading.Lock()
+_notices_hooked = {"on": False}
+
+
+def remember_notice(message, title=None, error=False, tray=False, *_rest) -> None:
+    """In the clone: a notification the run sent (ok's communicate.notification).
+
+    Only the tray ones: those are the ones a task sends with notify=True; the
+    small in-window notes (开始/暂停成功) stay in the clone."""
+    if not tray or not str(message or "").strip():
+        return
+    with _notices_lock:
+        now = time.time()
+        if _notices and now <= _notices[-1]["at"]:
+            now = _notices[-1]["at"] + 0.001  # each one its own time, the key outside
+        _notices.append(
+            {"at": now, "message": str(message), "title": str(title or ""), "error": bool(error)}
+        )
+        del _notices[:-NOTICE_MAX]
+
+
+def recent_notices(now: float | None = None) -> list[dict]:
+    now = time.time() if now is None else now
+    with _notices_lock:
+        return [dict(n) for n in _notices if now - n["at"] < NOTICE_KEEP_SECONDS]
+
+
+def _hook_notices() -> None:
+    if _notices_hooked["on"]:
+        return
+    try:
+        from ok.core.events import communicate
+
+        communicate.notification.connect(remember_notice)
+        _notices_hooked["on"] = True
+    except Exception as exc:
+        logger.warning(f"clone: notices not hooked ({exc})")
+
+
 def run_status() -> dict:
     from src.tasks import run_report
     from src.tasks.BaseBD2Task import task_info_snapshot
@@ -807,9 +1015,13 @@ def run_status() -> dict:
         "report": report,
         "task": str(getattr(current, "name", "") or ""),
         "paused": bool(getattr(current, "paused", False)),
+        # 推剧情 waits for the player without a pause (their step, a lost
+        # battle): the tool outside keeps its 「需要你」 card up meanwhile.
+        "waiting": bool(getattr(current, "waiting_for_player", False)),
         "started": getattr(current, "start_time", 0) or None,
         "stage": stage,
         "log": str(info.get("Log") or "").strip(),
+        "notices": recent_notices(),
     }
 
 
@@ -944,6 +1156,61 @@ def active_run() -> tuple[dict | None, object]:
     return report, task
 
 
+_notice_watch: dict = {"timer": None, "since": None}
+NOTICE_CHECK_MS = 1000
+
+
+def new_notices(status: dict | None, since: float) -> list[dict]:
+    """The clone's notices after ``since``, oldest first."""
+    found = []
+    for notice in (status or {}).get("notices") or []:
+        try:
+            at = float(notice.get("at", 0))
+        except (AttributeError, TypeError, ValueError):
+            continue
+        if at > since and str(notice.get("message") or "").strip():
+            found.append(notice)
+    return sorted(found, key=lambda notice: float(notice["at"]))
+
+
+def relay_notices(window) -> int:
+    """Outside: show the clone's new notices here (toast + note), each once.
+
+    Notices from before this tool started watching are not shown again."""
+    if clone_desktop.in_clone():
+        return 0
+    since = _notice_watch["since"]
+    if since is None:
+        since = _notice_watch["since"] = time.time()
+    shown = 0
+    for notice in new_notices(clone_desktop.read_status(FRESH_SECONDS), since):
+        _notice_watch["since"] = max(_notice_watch["since"], float(notice["at"]))
+        text = str(notice["message"])
+        logger.info(f"clone: notice from the 桌面分身 shown here: {text}")
+        call = player_call.is_call(notice.get("title"))
+        if window is not None:
+            title = f"{t('桌面分身')} · {t(player_call.CALL_TITLE)}" if call else notice.get("title") or t("桌面分身")
+            window.show_notification(text, title, error=bool(notice.get("error")), tray=True)
+        if call:
+            # The run in the clone waits for the player: sound + card here.
+            from src.ui.shell import player_call_card
+
+            player_call_card.call_from_clone(text)
+        shown += 1
+    return shown
+
+
+def watch_clone_notices(window) -> None:
+    """Outside: every second, show what the run in the clone notified."""
+    if clone_desktop.in_clone() or _notice_watch["timer"] is not None:
+        return
+    _notice_watch["since"] = time.time()
+    timer = QTimer(window)
+    timer.timeout.connect(guarded("clone notices", lambda: relay_notices(window)))
+    timer.start(NOTICE_CHECK_MS)
+    _notice_watch["timer"] = timer
+
+
 def remote_control(command: str) -> None:
     clone_desktop.send_control(command)
 
@@ -1000,6 +1267,10 @@ def log_in_this_run() -> None:
 
 
 def message(window, text: str, error: bool = False) -> None:
+    if window is None:
+        # An automatic start: no window to show it in, the log keeps it.
+        (logger.warning if error else logger.info)(f"clone: {text}")
+        return
     from qfluentwidgets import InfoBar, InfoBarPosition
 
     show = InfoBar.warning if error else InfoBar.success

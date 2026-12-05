@@ -21,12 +21,16 @@ run is paused the in-game status bar can pick another stage (stage_picker).
 
 from __future__ import annotations
 
+import json
 import re
+from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
 
 import cv2
 import numpy as np
+from ok import Config
+from ok.util.file import get_relative_path
 from qfluentwidgets import FluentIcon
 
 from src.tasks.claim_page import ClaimButton
@@ -54,8 +58,19 @@ TITLE_KEYWORDS = ("塔洛斯战术教材", "塔洛斯戰術教材", "战术教�
 TILE_X = (1221, 1445, 1670)
 TILE_Y = (313, 537, 762)
 TILE_HALF = 70
+# Tile centres for each grid the list has been seen with: columns ->
+# (x of each column, y of each row, half a tile).  2026-11-19: sixteen
+# stages on a 4x4 list, tiles ~201 px apart (round pictures found with
+# HoughCircles on a 1080p guide video frame of the whole game window).
+TILE_LAYOUTS: dict[int, tuple[tuple[int, ...], tuple[int, ...], int]] = {
+    3: (TILE_X, TILE_Y, TILE_HALF),
+    4: ((1142, 1343, 1545, 1746), (235, 438, 639, 840), 63),
+}
+# 「活动 还剩27天」 under the title (2K PC 10-28, guide video 11-19).
+PERIOD_ROI = (230, 72, 330, 38)
 CLEARED_X = Path(__file__).resolve().parent / "talos" / "data" / "cleared_x.png"
 CLEARED_MIN, NOT_CLEARED_MAX = 0.7, 0.55
+LIST_GRID_MIN, LIST_GRID_OTHER_MAX = 0.6, 0.3  # share of a grid's tiles with a round picture
 MARKS_SETTLE = 1.2  # the ✕ fades in after the list shows
 
 # The stage's popup (2K PC 2026-10-28): 「关卡N 普通」 top left, 战斗 bottom
@@ -80,9 +95,10 @@ MISSION_ROI = (150, 970, 220, 70)
 MISSION_POINT = (262, 1005)
 MISSION_KEYWORDS = ("任务", "任務")
 # 任务 popup (2K clone 2026-10-28): 「塔洛斯战术教材任务」, 全部获得 at 960,801.
-MISSION_CLAIM = ClaimButton((780, 765, 360, 72), ("全部获得", "全部獲得", "全部領取", "全部获取"))
+MISSION_CLAIM = ClaimButton((780, 765, 360, 72), ("全部获得", "全部獲得", "全部领取", "全部領取", "全部获取"))
 
 STAGE_TRIES = 2  # a stage that stops is opened once more, then skipped
+NO_LIST = "回不到关卡列表"
 PLANNING_WAIT = 45.0  # 战斗 → the planning screen (a load)
 # The game's own auto battle (4K PC clone 2026-10-28, stage 7): with it on,
 # 战斗 goes straight into a fight the game plays by itself, no planning
@@ -94,6 +110,13 @@ AUTO_BATTLE_STOP_POINT = (1757, 999)
 AUTO_BATTLE_WORDS = ("自动战斗中", "自動戰鬥中", "结束自动战斗", "結束自動戰鬥")
 AUTO_BATTLE_STOP_WORDS = ("结束自动战斗", "結束自動戰鬥")
 OPEN_TRIES = 2  # a stage the game fought by itself is left and opened once more
+AUTO_BATTLE_SECOND_LOOK = 0.5  # auto battle words must be read on two looks this far apart
+# The period whose records the player was last told about (stages.season()).
+# A player who had the tool before is walked to the 塔洛斯教材 page once when
+# the shipped records change period (Leo 2026-11-19 「更新後提醒一下更新了塔洛斯」
+# 「提醒用戶」; src/ui/shell/new_setting_notice.py); a fresh install is not.
+SEASON_NOTICE_KEY = "_塔洛斯轴更新提示"
+EARLIER_TASK_FILE = "MapTradeTask"  # a task loaded after this one, there since long before
 
 
 class StageSwitch(Exception):
@@ -111,7 +134,7 @@ class TalosTask(_ClaimTaskBase):
         super().__init__(*args, **kwargs)
         self.name = LABEL
         self.description = (
-            "主页 → 塔洛斯战术教材 → 没打过的关卡照内建的轴自动打（第 1~9 关）"
+            f"主页 → 塔洛斯战术教材 → 没打过的关卡照内建的轴自动打（第 1~{stages.STAGE_COUNT} 关）"
             " → 任务全部获得。出错的关会退出、再打一次，还不行就跳过打下一关。"
         )
         self.icon = FluentIcon.GAME
@@ -131,6 +154,31 @@ class TalosTask(_ClaimTaskBase):
         # The stages this run was asked for (None: the ones not cleared), so a
         # run again after the player used the game plays what is left of them.
         self._plan: list[int] | None = None
+        self.default_config[SEASON_NOTICE_KEY] = stages.season()
+
+    def load_config(self):
+        path = Path(get_relative_path(Config.config_folder, f"{self.__class__.__name__}.json"))
+        try:
+            saved = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, TypeError, ValueError):
+            saved = {}
+        saved = saved if isinstance(saved, dict) else {}
+        # A player of a version before 塔洛斯 (v0.4.0) has no TalosTask.json
+        # but has 跑商's, which src/config.py loads after this task (on a
+        # fresh install it is not there yet).
+        older = Path(get_relative_path(Config.config_folder, f"{EARLIER_TASK_FILE}.json")).is_file()
+        super().load_config()
+        if (saved or older) and SEASON_NOTICE_KEY not in saved:
+            # Settings from before this notice: the player has not been told.
+            self.config[SEASON_NOTICE_KEY] = ""
+
+    def season_news(self) -> bool:
+        """The shipped records are for another period than the one the
+        player was last told about."""
+        return bool(stages.season()) and self.config.get(SEASON_NOTICE_KEY) != stages.season()
+
+    def season_told(self) -> None:
+        self.config[SEASON_NOTICE_KEY] = stages.season()
 
     # -- the run ------------------------------------------------------------------
 
@@ -141,14 +189,18 @@ class TalosTask(_ClaimTaskBase):
         picked, self._resume_pick = self._resume_pick, None
         self._plan = list(chosen) if chosen is not None else None
         self.stage_picker.chosen = None  # a pick left by a stopped run is not this run's
-        missing = stages.missing_records()
-        if missing:
-            self._note_why(f"工具里少了第 {missing} 关的轴（请更新工具）")
+        if not stages.STAGE_COUNT:
+            self._note_why("工具里没有塔洛斯的轴（请更新工具）")
             return self._claim_fail("准备")
         path = accounts.path(stages.PROGRESS_FILE)
         progress = stages.Progress.load(path, stages.edition())
         if not self._open_page_from_home(LABEL, self._entry_point, TITLE_KEYWORDS):
             return self._claim_fail(f"打开{LABEL}")
+        other = self._other_period(progress)
+        progress.save(path)
+        if other:
+            self._leave_to_home(LABEL, TITLE_KEYWORDS)
+            return self._report_not_updated(other)
         marks = self._read_marks()
         progress.merge_screen(marks)
         progress.save(path)
@@ -156,10 +208,16 @@ class TalosTask(_ClaimTaskBase):
         queue = sorted(set(chosen)) if chosen is not None else stages.to_play(progress.cleared)
         if picked is not None:
             queue = stages.next_order(picked, progress.cleared)
+        # 攻略网站 had no chart for these yet (Leo 11-19: skip them, say why)
+        no_record = [stage for stage in queue if stage in stages.missing_records()]
+        queue = [stage for stage in queue if stage not in no_record]
+        if no_record:
+            self.log_info(f"{LABEL}：第 {no_record} 关还没有轴（攻略网站还没出），先跳过")
         self.log_info(
             f"{LABEL}：已打过 {sorted(progress.cleared) or '无'}，这次要打 {queue or '无'}"
         )
         self._results = {}
+        lost_list = False
         while queue:
             stage = queue.pop(0)
             try:
@@ -176,16 +234,27 @@ class TalosTask(_ClaimTaskBase):
             else:
                 progress.failed[stage] = self._results.get(stage, "没打下来")
             progress.save(path)
-        claimed = self._claim_missions()
+            if self._results.get(stage) == NO_LIST and queue:
+                # Every later stage starts from the list too: looking for it
+                # again stage by stage only repeats the same way out (YES-BD2
+                # #90: stages 5-10, ~2 minutes each, until the player stopped).
+                self.log_warning(f"{LABEL}：回不到关卡列表，后面的第 {queue} 关这次先不打")
+                for rest in queue:
+                    self._results[rest] = "前面回不到关卡列表，没打"
+                queue = []
+                lost_list = True
+        claimed = False if lost_list else self._claim_missions()
         self._leave_to_home(LABEL, TITLE_KEYWORDS)  # the next task starts from 主页
-        return self._report(progress.cleared, claimed)
+        return self._report(progress.cleared, claimed, no_record)
 
-    def _report(self, cleared: set[int], claimed: bool | None) -> bool:
+    def _report(self, cleared: set[int], claimed: bool | None, no_record: list[int] = ()) -> bool:
         failed = {stage: why for stage, why in self._results.items() if why != "won"}
         done = sorted(cleared)
         parts = [f"已通关 {len(done)}/{stages.STAGE_COUNT}：{done or '无'}"]
         for stage, why in sorted(failed.items()):
             parts.append(f"第 {stage} 关没打下来（{why}）")
+        if no_record:
+            parts.append(f"第 {list(no_record)} 关还没有轴（攻略网站还没出），跳过")
         if claimed is True:
             parts.append("任务奖励已全部领取")
         elif claimed is False:
@@ -200,6 +269,43 @@ class TalosTask(_ClaimTaskBase):
             return self._claim_fail("打关")
         return True
 
+    def _report_not_updated(self, why: str) -> bool:
+        """Leo 2026-11-19 「如果週期沒對上 就先跳出 跟用戶說攻略尚未更新」: not a
+        failure of the tool, nothing kept; the next run looks again."""
+        message = f"攻略尚未更新：{why}，这次先不打"
+        self.info_set("结果", message)
+        self.log_info(f"{LABEL}：{message}", notify=True)
+        return True
+
+    # -- a new period -------------------------------------------------------------
+
+    def _other_period(self, progress: stages.Progress) -> str:
+        """Why the list on screen is another period than the records ("" when
+        it is the records' period).  The period's end read with these records
+        is kept in ``progress`` (one of the cues next time)."""
+        frame = self.capture_frame()
+        columns = list_columns(frame)
+        text = self._boxes_text(self._reference_boxes(frame, PERIOD_ROI, "活动剩余天数"))
+        today = game_date()
+        end = stages.period_end(text, today)
+        why = stages.period_change(
+            count=stages.STAGE_COUNT,
+            columns=columns,
+            end=end,
+            made=stages.records_made(),
+            seen_end=progress.period_end,
+            today=today,
+        )
+        grid = f"{columns}x{columns}" if columns else "认不出"
+        self.log_info(
+            f"{LABEL}：关卡格 {grid}，「{text or '没读到剩余天数'}」→ 这期到 {end or '不知道'}"
+            f"，工具里的轴 {stages.STAGE_COUNT} 关（{stages.records_made() or '日期不明'}）"
+            + (f"；换期了：{why}" if why else "")
+        )
+        if not why and end is not None and progress.period_end is None:
+            progress.period_end = end
+        return why
+
     # -- one stage ----------------------------------------------------------------
 
     def _play_stage(self, stage: int) -> bool:
@@ -210,7 +316,7 @@ class TalosTask(_ClaimTaskBase):
             again = "（再打一次）" if attempt > 1 else ""
             self.log_info(f"{LABEL}：第 {stage} 关开始{again}")
             if not self._to_list():
-                why = "回不到关卡列表"
+                why = NO_LIST
                 break
             if not self._open_stage(stage):
                 why = self._take_why() or "关卡打不开"
@@ -254,7 +360,9 @@ class TalosTask(_ClaimTaskBase):
         except ScreenReadError as error:
             return False, f"自动技能：{error}"
         try:
-            outcome = replay_fight(screen, record, pushes=True, log=self._fight_log)
+            # Leo 2026-11-20 「有移動的人物再檢查就好」: before BATTLE only the
+            # units the tool dragged are held again, not every unit.
+            outcome = replay_fight(screen, record, pushes=False, log=self._fight_log)
         except ScreenReadError as error:
             return False, str(error)
         if outcome.finished and screen.end_word == "victory":
@@ -309,7 +417,7 @@ class TalosTask(_ClaimTaskBase):
     def _popup_visible(self, frame=None, stage: int | None = None) -> bool:
         frame = self.capture_frame() if frame is None else frame
         text = self._text_in(frame, POPUP_TITLE_ROI, "关卡标题")
-        found = re.search(r"关卡\s*(\d)", text.replace("關", "关"))
+        found = re.search(r"关卡\s*(\d+)", text.replace("關", "关"))
         if found is None:
             return False
         return stage is None or int(found.group(1)) == stage
@@ -324,6 +432,11 @@ class TalosTask(_ClaimTaskBase):
                 self._click_reference(*POPUP_CLOSE_POINT, after_sleep=1.0)  # 不用确认：下面再看
                 continue
             if self._press_back_on_result(frame):  # 不用确认：循环三次，再 Esc，再回主页重进
+                continue
+            if self._fight_screen(frame):
+                # Still in the last stage's fight: back, Esc and the way home
+                # do nothing there, its own way out is ‖ → 离开 → 确认.
+                self._leave_by_pause()
                 continue
             self.tap_escape(after_sleep=1.5)
         if self._wait_for_title(LABEL, TITLE_KEYWORDS, timeout=STUCK_SECONDS, quiet=True):
@@ -356,7 +469,7 @@ class TalosTask(_ClaimTaskBase):
             fight = self._enter_stage(stage)
             if fight is not True:
                 return False
-            if not self._auto_battle_visible():
+            if not self._auto_battle_sure(stage):
                 return True
             self._stop_auto_battle(stage)
             self._leave_fight("游戏自己在自动战斗")
@@ -369,7 +482,7 @@ class TalosTask(_ClaimTaskBase):
     def _enter_stage(self, stage: int) -> bool:
         """Stage popup → 战斗 → the fight (planning screen, or the game's own auto battle)."""
         self.check_switch()
-        x, y = TILE_X[(stage - 1) % 3], TILE_Y[(stage - 1) // 3]
+        x, y = tile_point(stage)
         if not self.press_and_confirm(
             f"第 {stage} 关",
             lambda: self._click_reference(x, y, after_sleep=1.0),
@@ -404,12 +517,49 @@ class TalosTask(_ClaimTaskBase):
     def _fight_shown(self, frame) -> bool:
         return fight_vision.planning_visible(frame) or self._auto_battle_visible(frame)
 
-    def _auto_battle_visible(self, frame=None) -> bool:
-        frame = self.capture_frame() if frame is None else frame
+    def _auto_battle_read(self, frame) -> str:
+        """The auto battle words read on ``frame``, or "" (none, or the
+        planning screen: it never shows while the game fights by itself)."""
+        if fight_vision.planning_visible(frame):
+            return ""
         text = self._text_in(frame, AUTO_BATTLE_ROI, "自动战斗中") + self._text_in(
             frame, AUTO_BATTLE_STOP_ROI, "结束自动战斗"
         )
-        return keyword_match_count(text, AUTO_BATTLE_WORDS, fuzzy_ratio=0.8) >= 1
+        return text if keyword_match_count(text, AUTO_BATTLE_WORDS, fuzzy_ratio=0.8) >= 1 else ""
+
+    def _auto_battle_visible(self, frame=None) -> bool:
+        return bool(self._auto_battle_read(self.capture_frame() if frame is None else frame))
+
+    def _auto_battle_sure(self, stage: int) -> bool:
+        """The game fights by itself: its words on two looks a moment apart.
+
+        Leo's 4K 2026-11-19 22:11:45 (繁中, stage 1): one look took the start of
+        a normal fight (BATTLE READY, then TURN 1 planning) for auto battle, and
+        the stage was left for nothing.  What was read was not logged and the
+        frame not kept, so the cause is not known; both are kept now."""
+        first = self._auto_battle_read(self.capture_frame())
+        if not first:
+            return False
+        self.sleep(AUTO_BATTLE_SECOND_LOOK)
+        frame = self.capture_frame()
+        second = self._auto_battle_read(frame)
+        if not second:
+            self.log_info(f"{LABEL}：第 {stage} 关读到「{first}」像自动战斗，再看一次不是，照常打")
+            return False
+        self.log_info(f"{LABEL}：第 {stage} 关读到「{first}」「{second}」：游戏在自动战斗")
+        self._keep_picture(frame, "talos_auto_battle")
+        return True
+
+    def _keep_picture(self, frame, kind: str) -> None:
+        """Keep ``frame`` with the report pictures (7 days), to see what was read."""
+        try:
+            from src.tasks import run_report
+
+            path = run_report.save_picture(frame[:, :, :3], kind)
+        except Exception:
+            path = None
+        if path:
+            self.log_info(f"{LABEL}：已保存当时画面：{path}")
 
     def _stop_auto_battle(self, stage: int) -> None:
         """End the game's auto battle (it stays off for the next fights); the
@@ -510,35 +660,79 @@ class TalosTask(_ClaimTaskBase):
         self.log_info(f"{LABEL}：暂停时你动了游戏，先按右上角暂停 → 离开退出这关")
         self._leave_fight("暂停时你动了游戏")
 
-    def _pause_visible(self) -> bool:
-        text = self._text_in(self.capture_frame(), PAUSE_TITLE_ROI, "暂停")
+    def leave_own_fight(self) -> str:
+        """recovery.py's first look on each try: still in a 塔洛斯 fight?
+
+        There the top right holds ‖ (暂停) where the house sits on other
+        pages, and the 暂停 menu's 点击继续 reads as a popup to close: the way
+        home pressed the one, closed the menu with the other, round and round
+        (YES-BD2 #90, player 2560x1440 2026-11-20 11:07-11:18, stages 5-10).
+        "none": not a fight; "left": out by ‖ → 离开 → 确认 (on the list);
+        "stuck": in a fight and that way out did not work."""
+        frame = self.capture_frame()
+        if not self._fight_screen(frame) and not self._leave_dialog_visible(frame):
+            return "none"
+        self.log_info(f"恢复主页：还在{LABEL}的战斗里（右上角是暂停，不是主页），按暂停 → 离开退出这关")
+        self._fighting = None
+        return "left" if self._leave_by_pause() else "stuck"
+
+    def _fight_screen(self, frame=None) -> bool:
+        """A fight's planning screen (BATTLE bottom right) or its 暂停 menu."""
+        frame = self.capture_frame() if frame is None else frame
+        return fight_vision.planning_visible(frame) or self._pause_visible(frame)
+
+    def _pause_visible(self, frame=None) -> bool:
+        frame = self.capture_frame() if frame is None else frame
+        text = self._text_in(frame, PAUSE_TITLE_ROI, "暂停")
         return keyword_match_count(text, PAUSE_KEYWORDS, fuzzy_ratio=0.8) >= 1
 
-    def _leave_dialog_visible(self) -> bool:
-        text = self._text_in(self.capture_frame(), LEAVE_DIALOG_ROI, "离开确认")
+    def _leave_dialog_visible(self, frame=None) -> bool:
+        frame = self.capture_frame() if frame is None else frame
+        text = self._text_in(frame, LEAVE_DIALOG_ROI, "离开确认")
         return keyword_match_count(text, LEAVE_QUESTION_KEYWORDS, fuzzy_ratio=0.8) >= 1
 
-    def _leave_by_pause(self) -> bool:
-        if not self._pause_visible():
-            self._click_reference(*PAUSE_POINT, after_sleep=1.0)  # 不用确认：下面等暂停画面
-            if not self._wait_for(self._pause_visible, timeout=4.0):
-                self.log_info(f"{LABEL}：按了右上角暂停，没出现暂停画面")
+    def _open_pause(self) -> bool:
+        """‖ top right until the 暂停 menu shows (``PAUSE_PRESSES`` at most).
+
+        One press is not always taken: YES-BD2 #90 stage 5 stopped while
+        choosing a card's skill, ‖ showed no menu, and the run gave up on
+        the stage after one press and an Esc; the same spot pressed later
+        (by the way home) did open the menu.  Pressed again only while the
+        fight is still there (not on the list, no 离开 question up)."""
+        for press in range(1, PAUSE_PRESSES + 1):
+            self._click_reference(*PAUSE_POINT, after_sleep=1.0)  # 不用确认：下面等暂停画面，没出现最多再按两次
+            if self._wait_for(self._pause_visible, timeout=4.0):
+                return True
+            self.log_info(f"{LABEL}：按了右上角暂停，没出现暂停画面（第 {press} 次）")
+            frame = self.capture_frame()
+            if self._list_visible(frame) or self._leave_dialog_visible(frame):
                 return False
+        return False
+
+    def _leave_by_pause(self) -> bool:
+        if self._leave_dialog_visible():
+            # The question is already up (an earlier 离开 press): answer it.
+            return self._confirm_leave()
+        if not self._pause_visible() and not self._open_pause():
+            return self._leave_dialog_visible() and self._confirm_leave()
         self._press_text("离开", PAUSE_LEAVE_ROI, LEAVE_WORDS, PAUSE_LEAVE_POINT)  # 不用确认：暂停画面还在会再按一次
         if not self._wait_for(self._leave_dialog_visible, timeout=4.0):
             if not self._pause_visible():
-                self.log_info(f"{LABEL}：按了离开，没出现「是否中断」")
+                self.log_info(f"{LABEL}：按了离开，没出现离开确认框（是否中断/确定要停止当前战斗）")
                 return False
             self.log_info(f"{LABEL}：按了离开还在暂停画面，再按一次")
             self._press_text("离开", PAUSE_LEAVE_ROI, LEAVE_WORDS, PAUSE_LEAVE_POINT)  # 不用确认：只补这一次
             if not self._wait_for(self._leave_dialog_visible, timeout=4.0):
-                self.log_info(f"{LABEL}：按了两次离开，没出现「是否中断」")
+                self.log_info(f"{LABEL}：按了两次离开，没出现离开确认框（是否中断/确定要停止当前战斗）")
                 return False
+        return self._confirm_leave()
+
+    def _confirm_leave(self) -> bool:
         self._press_text("确认", LEAVE_DIALOG_ROI, CONFIRM_WORDS, LEAVE_CONFIRM_POINT)  # 不用确认：「是否中断」还在会再按一次
         if self._wait_for(self._list_visible, timeout=PLANNING_WAIT):
             return True
         if self._leave_dialog_visible():
-            self.log_info(f"{LABEL}：按了确认「是否中断」还在，再按一次")
+            self.log_info(f"{LABEL}：按了确认，离开确认框还在，再按一次")
             self._press_text("确认", LEAVE_DIALOG_ROI, CONFIRM_WORDS, LEAVE_CONFIRM_POINT)  # 不用确认：只补这一次
             if self._wait_for(self._list_visible, timeout=PLANNING_WAIT):
                 return True
@@ -583,14 +777,21 @@ class TalosTask(_ClaimTaskBase):
 
 # Leaving a fight (2K PC 2026-10-28): ‖ top right, the 暂停 screen's 离开
 # (beside 重新挑战 and 点击继续), then 「是否中断当前进行中的战斗？」 取消 / 确认.
+# The 繁中 client asks 「確定要停止當前戰鬥嗎？」 under the title 離開 (Leo's 4K
+# 2026-11-19 22:11): not known, the leave was taken for failed and the run
+# went round the 暂停 menu (「一直暫停 然後循環」).
 PAUSE_POINT = (1791, 53)
+PAUSE_PRESSES = 3  # ‖ not taken at once (YES-BD2 #90): pressed again, at most this often
 PAUSE_TITLE_ROI = (840, 190, 240, 70)
 PAUSE_KEYWORDS = ("暂停", "暫停")
 PAUSE_LEAVE_ROI = (690, 975, 220, 60)
 PAUSE_LEAVE_POINT = (797, 1005)
 LEAVE_WORDS = ("离开", "離開")
 LEAVE_DIALOG_ROI = (700, 430, 520, 220)
-LEAVE_QUESTION_KEYWORDS = ("是否中断", "是否中斷", "进行中的战斗", "進行中的戰鬥")
+LEAVE_QUESTION_KEYWORDS = (
+    "是否中断", "是否中斷", "进行中的战斗", "進行中的戰鬥",  # 简中
+    "停止当前战斗", "停止當前戰鬥",  # 繁中
+)
 LEAVE_CONFIRM_POINT = (1044, 611)
 CONFIRM_WORDS = ("确认", "確認")
 # 主页's way in: the event banner on the right (to be measured).
@@ -616,15 +817,68 @@ def word_centre(box, words: tuple[str, ...]) -> float | None:
     return None
 
 
+def _layout(count: int | None) -> tuple[tuple[int, ...], tuple[int, ...], int]:
+    count = stages.STAGE_COUNT if count is None else count
+    columns = stages.grid_columns(count)
+    if columns not in TILE_LAYOUTS:
+        raise ValueError(f"{count} stages: no tile layout for a {columns}x{columns} list")
+    return TILE_LAYOUTS[columns]
+
+
+def game_date() -> date:
+    """Today in game days (the day turns at 08:00 Taiwan time)."""
+    return (datetime.now(timezone(timedelta(hours=8))) - timedelta(hours=8)).date()
+
+
+def list_columns(frame: np.ndarray) -> int | None:
+    """How many tiles a row of the stage list has (3 or 4), from where the
+    round stage pictures are; None when no grid fits clearly.  On the
+    fixtures the right grid has 94-100 % of its tiles found, the other 0 %."""
+    reference = cv2.resize(frame[:, :, :3], (1920, 1080), interpolation=cv2.INTER_AREA)
+    gray = cv2.medianBlur(cv2.cvtColor(reference, cv2.COLOR_BGR2GRAY), 5)
+    found = cv2.HoughCircles(
+        gray, cv2.HOUGH_GRADIENT, dp=1.2, minDist=90, param1=100, param2=40, minRadius=40, maxRadius=85
+    )
+    circles = [] if found is None else found[0]
+    scores = {}
+    for columns, (xs, ys, half) in TILE_LAYOUTS.items():
+        near = half * 0.4
+        hits = sum(
+            any(abs(cx - x) < near and abs(cy - y) < near for cx, cy, _ in circles) for y in ys for x in xs
+        )
+        scores[columns] = hits / (len(xs) * len(ys))
+    best = max(scores, key=scores.get)
+    others = [score for columns, score in scores.items() if columns != best]
+    if scores[best] >= LIST_GRID_MIN and all(score <= LIST_GRID_OTHER_MAX for score in others):
+        return best
+    return None
+
+
+def tile_point(stage: int, count: int | None = None) -> tuple[int, int]:
+    """Centre of stage's tile on the list (1920x1080 reference), row by row."""
+    xs, ys, _ = _layout(count)
+    columns = len(xs)
+    return xs[(stage - 1) % columns], ys[(stage - 1) // columns]
+
+
+def tile_half(count: int | None = None) -> int:
+    return _layout(count)[2]
+
+
 @lru_cache(maxsize=1)
 def _cleared_x() -> np.ndarray:
     return cv2.imdecode(np.fromfile(CLEARED_X, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
 
 
-def cleared_tile(tile: np.ndarray) -> bool | None:
-    """A tile (reference px, TILE_HALF each way) crossed out with the big ✕;
-    None when it can't tell."""
+def cleared_tile(tile: np.ndarray, half: int = TILE_HALF) -> bool | None:
+    """A tile (reference px, ``half`` each way) crossed out with the big ✕;
+    None when it can't tell.  The ✕ was cut from a 3x3 list's tile; a list
+    with smaller tiles (4x4) draws it smaller by the same share."""
     template = _cleared_x()
+    if half != TILE_HALF:
+        scale = half / TILE_HALF
+        size = (max(8, round(template.shape[1] * scale)), max(8, round(template.shape[0] * scale)))
+        template = cv2.resize(template, size, interpolation=cv2.INTER_AREA)
     if tile.shape[0] < template.shape[0] or tile.shape[1] < template.shape[1]:
         return None
     gray = cv2.cvtColor(tile, cv2.COLOR_BGR2GRAY) if tile.ndim == 3 else tile
@@ -645,15 +899,17 @@ def merge_marks(*reads: dict[int, bool]) -> dict[int, bool]:
     return marks
 
 
-def tile_marks(frame: np.ndarray) -> dict[int, bool]:
+def tile_marks(frame: np.ndarray, count: int | None = None) -> dict[int, bool]:
     """Stage -> cleared, read from each tile of the list (unsure ones left out)."""
+    count = stages.STAGE_COUNT if count is None else count
     reference = cv2.resize(frame[:, :, :3], (1920, 1080), interpolation=cv2.INTER_AREA)
     marks = {}
-    for index in range(stages.STAGE_COUNT):
-        x, y = TILE_X[index % 3], TILE_Y[index // 3]
-        seen = cleared_tile(reference[y - TILE_HALF : y + TILE_HALF, x - TILE_HALF : x + TILE_HALF])
+    half = tile_half(count)
+    for stage in range(1, count + 1):
+        x, y = tile_point(stage, count)
+        seen = cleared_tile(reference[y - half : y + half, x - half : x + half], half)
         if seen is not None:
-            marks[index + 1] = seen
+            marks[stage] = seen
     return marks
 
 

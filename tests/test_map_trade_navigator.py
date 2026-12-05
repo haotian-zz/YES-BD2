@@ -349,31 +349,6 @@ class NavigatorTest(unittest.TestCase):
         )
         return navigator, clicks, infos
 
-    def test_lost_direct_teleport_press_is_pressed_once_more(self):
-        # bd2 会话 2026-11-04: 禁地矿山's circle was pressed, 移动魔法阵 stayed.
-        navigator, clicks, infos = self._direct_teleport_navigator(
-            [MapPageMode.DIRECT_TELEPORT, MapPageMode.DIRECT_TELEPORT]
-        )
-        teleport = MatchResult(0.99, (905, 551), (40, 40), 0.95, 0.93)
-        self.assertTrue(
-            navigator._click_teleport_map_destination(
-                teleport, (1080, 1920, 3), page_mode=MapPageMode.DIRECT_TELEPORT
-            )
-        )
-        self.assertEqual([teleport.center, teleport.center], clicks)
-        self.assertEqual(1, len(infos))
-
-    def test_direct_teleport_that_left_the_page_is_not_pressed_again(self):
-        navigator, clicks, infos = self._direct_teleport_navigator([MapPageMode.UNKNOWN])
-        teleport = MatchResult(0.99, (905, 551), (40, 40), 0.95, 0.93)
-        self.assertTrue(
-            navigator._click_teleport_map_destination(
-                teleport, (1080, 1920, 3), page_mode=MapPageMode.DIRECT_TELEPORT
-            )
-        )
-        self.assertEqual([teleport.center], clicks)
-        self.assertEqual([], infos)
-
     def test_sandbox_large_map_is_rejected_before_area_controls_are_scanned(self):
         frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
         vision = SimpleNamespace(
@@ -780,20 +755,6 @@ class NavigatorTest(unittest.TestCase):
         navigator.current_collection_target = lambda _card: card.targets[0].key
         return card, navigator
 
-    def test_restart_closes_a_teleport_page_left_open_first(self):
-        # bd2 会话 2026-11-10 第10章: both presses on 官邸地下 were lost and
-        # 移动魔法阵 stayed open; the hand, the area map and the ≡ menu all
-        # failed under it.
-        calls = []
-        card, navigator = self._restart_navigator(MapPageMode.DIRECT_TELEPORT, calls)
-
-        result = navigator.prepare_collection_main_area(card.card_id, via_hunting_ground=True)
-
-        self.assertTrue(result.success, result.message)
-        self.assertIn("传送页还开着", calls[0][1])
-        self.assertEqual(("close", (MapPageMode.DIRECT_TELEPORT,)), calls[1])
-        self.assertEqual([("minimap",), ("hand",)], calls[2:])
-
     def test_restart_from_the_field_closes_nothing(self):
         calls = []
         card, navigator = self._restart_navigator(MapPageMode.UNKNOWN, calls)
@@ -910,6 +871,7 @@ class NavigatorTest(unittest.TestCase):
         )
         walks = iter((failed, walked))
         navigator.open_teleport_map_from_sandbox = lambda: failed
+        navigator._walk_to_circle_in_view = lambda: None  # no circle in view
         navigator._walk_to_sandbox_teleport_interaction = lambda: next(walks)
         navigator._travel_to_hunting_ground = lambda: "艾琳"
         navigator._click_sandbox_teleport_interaction = lambda *a, **k: False
@@ -988,6 +950,7 @@ class NavigatorTest(unittest.TestCase):
         navigator.open_teleport_map_from_sandbox = lambda: NavigationResult(
             False, ScreenState.SANDBOX, NOT_BY_CIRCLE_MESSAGE
         )
+        navigator._walk_to_circle_in_view = lambda: None  # no circle in view
         navigator._walk_to_sandbox_teleport_interaction = lambda: NavigationResult(
             False, ScreenState.SANDBOX, "地图上没找到传送门"
         )
@@ -1306,9 +1269,18 @@ class NavigatorTest(unittest.TestCase):
             card.targets[1].key,
             teleports=(),
         )
+        # The page is closed and the area map asked (the character's own
+        # marker hides the circle of the map it stands on): elsewhere, so
+        # the missing circle is still a failure.
+        closed = []
+        navigator._close_confirmed_map_page = lambda modes, **_k: (
+            closed.append(modes) or NavigationResult(True, ScreenState.SANDBOX, "")
+        )
+        navigator.current_collection_target = lambda _card: card.targets[0].key
         result = navigator._click_collection_destination(card, card.targets[1], missing)
         self.assertFalse(result.success)
-        self.assertIn("未识别到", result.message)
+        self.assertIn("疑似未开齐地图传送阵", result.message)
+        self.assertEqual(1, len(closed))
 
         selected = []
         navigator._click_teleport_map_destination = (
@@ -1920,6 +1892,7 @@ class ReturnHomeFromBattleTest(unittest.TestCase):
         navigator._discount_close_dialog_shown = lambda: False
         navigator._cancel_auto_move_dialog = lambda: None
         navigator._merchant_menu_shown = lambda: False
+        navigator._shop_state_at_once = lambda: None
         screens = iter(states)
         navigator.classify = lambda *_a, **_k: next(screens)
         return navigator, fled
@@ -2001,6 +1974,73 @@ class CollectionPageSeekTest(unittest.TestCase):
         result = navigator._seek_collection_page(card, pages[0], card.targets[2])
         self.assertIsInstance(result, NavigationResult)
         self.assertFalse(result.success)
+
+    def test_list_that_comes_round_stops_once_every_page_was_seen(self):
+        # Player v0.3.9 2026-11-10: 「卡在传送阵页面一直左右切」 for an hour.
+        # A page list that wraps never ends, so each seek flipped 12 pages
+        # right, 12 left and 12 more forced (36) before it gave up.
+        card = CARD_BY_ID["Q_sp1"]
+        pages = [self.ctx("战斗 熊洞"), self.ctx("战斗 草药田"), self.ctx("安全 旅馆")]
+        navigator = Navigator(SimpleNamespace(), SimpleNamespace())
+        position = [0]
+        moves = []
+
+        def move(_card, _context, direction, force=False):
+            moves.append((direction, force))
+            position[0] = (position[0] + (1 if direction == "right" else -1)) % len(pages)
+            return pages[position[0]]
+
+        navigator._move_area_map = move
+        result = navigator._seek_collection_page(card, pages[0], card.targets[0])
+
+        self.assertIsInstance(result, NavigationResult)
+        self.assertFalse(result.success)
+        self.assertLessEqual(len(moves), len(pages) + 1)
+        self.assertNotIn(True, [force for _direction, force in moves])
+
+    def test_one_name_misread_as_an_earlier_page_does_not_end_the_seek(self):
+        # 恶梦之城2 read as 恶梦之城1 once: one repeated name is not the list
+        # come round, and the target two pages on is still reached.
+        card, by_key, pages = self._q_ep2_pages()
+        main = CollectionMapRole.MAIN_AREA.value
+        misread = self.ctx("战斗Ⅰ 恶梦之城1", None, left=True, right=True)
+        navigator = Navigator(SimpleNamespace(), SimpleNamespace())
+        position = [0]
+
+        def move(_card, _context, direction, force=False):
+            step = 1 if direction == "right" else -1
+            if not 0 <= position[0] + step < len(pages):
+                return None
+            position[0] += step
+            return misread if position[0] == 1 else pages[position[0]]
+
+        navigator._move_area_map = move
+        result = navigator._seek_collection_page(card, pages[0], by_key[main])
+        self.assertIsInstance(result, AreaMapContext)
+        self.assertEqual(main, result.resolved_target_key)
+
+    def test_list_with_ends_still_tries_both_sides_and_the_forced_pass(self):
+        card = CARD_BY_ID["Q_sp1"]
+        pages = [self.ctx("战斗 熊洞"), self.ctx("战斗 草药田"), self.ctx("安全 旅馆")]
+        navigator = Navigator(SimpleNamespace(), SimpleNamespace())
+        position = [1]
+        moves = []
+
+        def move(_card, _context, direction, force=False):
+            moves.append((direction, force))
+            step = 1 if direction == "right" else -1
+            if not 0 <= position[0] + step < len(pages):
+                return None
+            position[0] += step
+            return pages[position[0]]
+
+        navigator._move_area_map = move
+        result = navigator._seek_collection_page(card, pages[1], card.targets[0])
+
+        self.assertFalse(result.success)
+        self.assertIn(("left", False), moves)
+        self.assertIn(("right", False), moves)
+        self.assertTrue(any(force for _direction, force in moves))
 
     def _q_ep2_pages(self):
         """Nightmare Winter's teleport pages, left to right: the safe zone

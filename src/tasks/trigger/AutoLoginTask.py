@@ -10,7 +10,15 @@ from qfluentwidgets import FluentIcon
 
 from src.tasks.BaseBD2Task import BaseBD2Task
 from src.tasks.map_trade.models import MatchResult, TemplateSpec
-from src.utils import game_process, maintenance_notice, scheduled_start, task_vision, wait_settings
+from src.utils import (
+    game_no_picture,
+    game_process,
+    maintenance_notice,
+    scheduled_start,
+    task_vision,
+    title_screen,
+    wait_settings,
+)
 from src.utils.calibration import FHD_1080
 from src.utils.game_day import GAME_TZ
 from src.utils.game_process import game_running
@@ -31,6 +39,7 @@ from src.utils.image_utils import (
     crop_relative,
 )
 from src.utils.ocr_utils import normalize_ocr_text
+from src.utils.wait_limits import HeldFor
 from src.utils import ocr_size
 
 REFERENCE_WIDTH = FHD_1080.width
@@ -75,9 +84,41 @@ PRELOGIN_QUIET_RECOVERY_SECONDS = 180.0
 # open, and the next time the player opened the game, hours later, the
 # login released it and 一键日常 started by itself (YES-BD2 #70, 2026-11-04).
 GAME_GONE_EXTRA_SECONDS = 60
+# Leo's 4K 桌面分身 2026-11-20: the game ran but drew nothing (picture size
+# 0, flat colours flashing), so no login page or 主页 ever showed and
+# 一键日常 waited 21 minutes (game_no_picture.py).  Once proven, the game is
+# closed and opened again, this many times for one waiting run; still no
+# picture after that cancels the run with the reason.
+NO_PICTURE_REOPENS_MAX = 1
+NO_PICTURE_REOPEN_NOTE = (
+    "游戏画不出画面（{proof}，已 {s} 秒），一键日常/周常在等登录，"
+    "关掉游戏重开一次。"
+)
+NO_PICTURE_GIVE_UP_NOTE = (
+    "一键日常/周常已取消：游戏重开后还是画不出画面（{proof}）。"
+    "请关掉游戏自己重开，看得到画面后再按开始。"
+)
 GAME_GONE_NOTE = (
     "一键日常/周常已取消：在等游戏登录时，游戏关掉了，{m} 分钟都没再打开。"
     "下次打开游戏不会自己开始跑，要跑请再按开始。"
+)
+# YES-BD2 #75 (2026-11-09): the title up without its TOUCH TO START words
+# (a player: after a slow load the title goes into a standby that hides them
+# for good).  Once the spinner's 「啟動遊戲中」 is gone and the words are still
+# missing this long (the 10 s stuck limit), the blank upper middle is tapped:
+# any tap on the title logs in (live 2K 2026-11-09).  At most this many
+# taps, this far apart; then the player is told and the look goes on.
+TITLE_WAKE_AFTER_SECONDS = 10.0
+TITLE_WAKE_TAP_GAP_SECONDS = 10.0
+TITLE_WAKE_TAPS_MAX = 3
+# The title gone this soon after a wake tap: that tap started the login.
+# Gone means unseen this long (longer than the miss grace): a few misread
+# looks are not a login.
+TITLE_LEFT_AFTER_TAP_SECONDS = 30.0
+TITLE_GONE_AFTER_TAP_SECONDS = 5.0
+TITLE_WAKE_FAILED_MESSAGE = (
+    "游戏开机画面一直没有出现「TOUCH TO START」（可能进了待机），"
+    "工具点了 {n} 次画面上方空白处也没进去。请自己点一下游戏画面，点完工具会接着登录。"
 )
 # Two looks at the 公告事项 saying 维护 before the game is closed.
 MAINTENANCE_HITS_NEEDED = 2
@@ -133,6 +174,7 @@ class AutoLoginTask(BaseBD2Task):
         "公告清理点击 X 百分比",
         "公告清理点击 Y 百分比",
         "画面颜色",
+        "画面",
         "匹配错误",
         "Log",
         "Warning",
@@ -193,6 +235,10 @@ class AutoLoginTask(BaseBD2Task):
         self._no_login_signal_since: float | None = None
         self._login_clicks = 0
         self._touch_still_hits = 0
+        self._title_held = HeldFor()
+        self._wake_taps = 0
+        self._wake_tapped_at: float | None = None
+        self._wake_failed_warned = False
         self._finished = False
         self._game_gone_since: float | None = None
         self._missing_template_names: set[str] = set()
@@ -202,6 +248,8 @@ class AutoLoginTask(BaseBD2Task):
         self._terms_warned = False
         self._maintenance_hits = 0
         self._maintenance_warned = False
+        self._no_picture = game_no_picture.NoPictureWatch()
+        self._no_picture_reopens = 0
 
     def on_create(self):
         self._enabled = bool(self.config.get("_enabled", True))
@@ -249,6 +297,12 @@ class AutoLoginTask(BaseBD2Task):
         if game_running() is not False:  # running, or cannot tell
             self._game_gone_since = None
             return False
+        watch = getattr(self, "_no_picture", None)
+        if watch is not None:
+            # A gone game drew nothing for that process only: the next
+            # opening gets its own full time before it is closed again
+            # (Codex P2 on #609).
+            watch.reset()
         if self._state != "waiting":
             # Closed mid-login: the next opening logs in from the start.
             self._reset_login_state()
@@ -309,6 +363,9 @@ class AutoLoginTask(BaseBD2Task):
                 self._set_action("游戏窗口尚未就绪，等待脚本自动启动游戏。")
             return False
 
+        if self._game_draws_nothing(frame):
+            return False
+
         if self._state in PRELOGIN_STATES:
             confirmed, _button, _spec, _ratio, _gacha_text = (
                 self._home_confirmation_signals(frame)
@@ -334,6 +391,8 @@ class AutoLoginTask(BaseBD2Task):
                 if self._login_clicked_at is not None:
                     self._login_clicked_at = monotonic()
                 return False
+            if self._wordless_title_back(frame, boxes):
+                return False
 
         if self._state == "clearing":
             # clearing 帧不经过 _wait_loading_then_home 的超时检查，必须
@@ -347,6 +406,76 @@ class AutoLoginTask(BaseBD2Task):
             return self._wait_loading_then_home(frame)
 
         return self._wait_browndustx_then_login(frame)
+
+    def mark_logged_in(self) -> None:
+        self._no_picture_reopens = 0
+        super().mark_logged_in()
+
+    def _game_draws_nothing(self, frame) -> bool:
+        """The game runs but draws nothing while a run waits for this login
+        (game_no_picture.py): open it again once, then give the run up.
+        True when this look was handled so.
+
+        Only with 一键日常/周常 waiting: the tool owns the game then.  A
+        player who just has 自动登录 on keeps their game untouched.
+        """
+        watch = getattr(self, "_no_picture", None)
+        if watch is None:
+            watch = self._no_picture = game_no_picture.NoPictureWatch()
+        if not self._gated_batch_waiting():
+            watch.reset()
+            return False
+        if watch.look(frame):
+            return self._reopen_game_without_picture(watch)
+        if watch.since is not None:
+            self.info_set("画面", f"{watch.proof}（{watch.held_for():.0f} 秒）")
+        return False
+
+    def _reopen_game_without_picture(self, watch) -> bool:
+        """Proven: close the game and open it again, or give the run up."""
+        proof, held = watch.proof, watch.held_for()
+        watch.reset()
+        self.info_set("画面", f"游戏画不出画面：{proof}")
+        if int(getattr(self, "_no_picture_reopens", 0) or 0) >= NO_PICTURE_REOPENS_MAX:
+            self._no_picture_reopens = 0
+            if self._cancel_login_gated_batches():
+                scheduled_start.mark_run_pending(False)
+            self._set_stage("游戏画不出画面")
+            self._set_action("重开后还是画不出画面，已取消这次执行。")
+            self.log_warning(
+                f"自动登录：{NO_PICTURE_GIVE_UP_NOTE.format(proof=proof)}", notify=True
+            )
+            return True
+        self._no_picture_reopens = int(getattr(self, "_no_picture_reopens", 0) or 0) + 1
+        self.log_warning(
+            f"自动登录：{NO_PICTURE_REOPEN_NOTE.format(proof=proof, s=round(held))}",
+            notify=True,
+        )
+        if not game_process.close_game():
+            self._no_picture_reopens = 0
+            if self._cancel_login_gated_batches():
+                scheduled_start.mark_run_pending(False)
+            self._set_stage("游戏画不出画面")
+            self._set_action("游戏关不掉，已取消这次执行。")
+            self.log_warning(
+                "自动登录：一键日常/周常已取消：游戏画不出画面，按 Alt+F4 也关不掉。"
+                "请自己关掉游戏重开，看得到画面后再按开始。",
+                notify=True,
+            )
+            return True
+        self._reset_login_state("游戏画不出画面，已关掉重开，等待登录页。")
+        self._set_stage("游戏画不出画面，重开中")
+        self._open_game_again()
+        return True
+
+    def _open_game_again(self) -> None:
+        """Open the game the way a start does when it is closed."""
+        try:
+            from ok import og
+
+            og.app.start_controller.start(None)
+        except Exception as exc:
+            self.log_error("自动登录：重新打开游戏失败。", exc)
 
     def finish_in_game(self) -> bool:
         """Mark login done when the game is already inside (brought home by
@@ -419,6 +548,9 @@ class AutoLoginTask(BaseBD2Task):
             self.info_set("更新下载", "-")
             self.info_set("下载进度", "-")
             self._click_login_after_touch(touch_to_start)  # 不用确认：登录轮询里画面还在会再点（_touch_to_start_still_shown）
+            return False
+
+        if self._title_without_touch(frame, boxes):
             return False
 
         if self._is_browndustx_present(browndustx):
@@ -778,6 +910,110 @@ class AutoLoginTask(BaseBD2Task):
         self.operate_click(x, y, after_sleep=after_sleep)
         return True
 
+    def _title_held_for(self) -> HeldFor:
+        held = getattr(self, "_title_held", None)
+        if held is None:
+            held = self._title_held = HeldFor()
+        return held
+
+    def _title_without_touch(self, frame, boxes: list) -> bool:
+        """The title up without TOUCH TO START: wait, then tap it awake (#75).
+
+        True while this look was about the title (nothing else to do now).
+        One misread look does not start the wait over (#528 live 4K: only
+        99 of 148 looks read both corner lines; the tap came after 2 min 20 s
+        instead of 10 s): the title counts as up until unseen MISS_GRACE_SECONDS.
+        """
+        now = monotonic()
+        held = self._title_held_for()
+        shown = title_screen.shown(boxes, frame.shape)
+        if shown and title_screen.still_starting(boxes):
+            # 「启动游戏中」 read: still starting, the count begins after it.
+            held.reset()
+            self._no_login_signal_since = None
+            self._set_stage("游戏启动中")
+            self._set_action("开机画面还在「启动游戏中」，等它载入完。")
+            return True
+        waited = held.look(shown, now)
+        if not held.showing(now):
+            tapped_at = getattr(self, "_wake_tapped_at", None)
+            gone_for = now - (held.last_seen or now)
+            if (
+                tapped_at is not None
+                and now - tapped_at <= TITLE_LEFT_AFTER_TAP_SECONDS
+                and gone_for >= TITLE_GONE_AFTER_TAP_SECONDS
+            ):
+                # The tap itself started the login (live 2K: black screen,
+                # loading logo, home): wait as after a login press.
+                self._wake_tapped_at = None
+                self.log_info(
+                    f"自动登录：点了开机画面后，开机画面已 {gone_for:.0f} 秒没出现，"
+                    "开始等待加载和主页。"
+                )
+                self._enter_login_wait()
+                return True
+            return False
+        # The title is up (or was a moment ago): the game is not already in.
+        self._no_login_signal_since = None
+        self.info_set("TOUCH TO START", "开机画面没有这几个字")
+        if waited < TITLE_WAKE_AFTER_SECONDS:
+            self._set_stage("等待登录页")
+            self._set_action(
+                f"开机画面已载入，但没看到 TOUCH TO START，再看 {waited:.0f}/"
+                f"{TITLE_WAKE_AFTER_SECONDS:.0f} 秒。"
+            )
+            return True
+        taps = getattr(self, "_wake_taps", 0)
+        if taps >= TITLE_WAKE_TAPS_MAX:
+            if not getattr(self, "_wake_failed_warned", False):
+                self._wake_failed_warned = True
+                self.log_warning(
+                    f"自动登录：{TITLE_WAKE_FAILED_MESSAGE.format(n=taps)}", notify=True
+                )
+            self._set_stage("等待登录页")
+            self._set_action(TITLE_WAKE_FAILED_MESSAGE.format(n=taps))
+            return True
+        tapped_at = getattr(self, "_wake_tapped_at", None)
+        if tapped_at is not None and now - tapped_at < TITLE_WAKE_TAP_GAP_SECONDS:
+            return True
+        self._wake_taps = taps + 1
+        self._wake_tapped_at = now
+        self._set_stage("叫醒开机画面")
+        self._set_action(
+            f"开机画面 {waited:.0f} 秒没出现 TOUCH TO START（可能进了待机），"
+            f"点画面上方空白处（第 {taps + 1}/{TITLE_WAKE_TAPS_MAX} 次）。"
+        )
+        self.log_info(
+            "自动登录：开机画面没有 TOUCH TO START、也不在「启动游戏中」，"
+            f"已等 {waited:.0f} 秒，点上方空白处叫醒（第 {taps + 1} 次）。"
+        )
+        self._sleep_after_recognition()
+        # Checked by the next look: the words back → the usual login press;
+        # the title gone → wait for loading; still wordless → again in 10 s.
+        self.operate_click(  # 不用确认：下一次看画面会判断
+            title_screen.WAKE_TAP_X, title_screen.WAKE_TAP_Y, after_sleep=1.0
+        )
+        return True
+
+    def _wordless_title_back(self, frame, boxes: list) -> bool:
+        """After a login press, the title without its words still up for
+        MISS_GRACE_SECONDS: the press (or tap) did not log in, so back to the
+        title's wake taps instead of waiting minutes for a home that never
+        comes.  The title with TOUCH TO START is _touch_to_start_still_shown's.
+        """
+        now = monotonic()
+        held = self._title_held_for()
+        wordless = title_screen.shown(boxes, frame.shape) and not (
+            title_screen.touch_text_read(boxes) or title_screen.still_starting(boxes)
+        )
+        if held.look(wordless, now) < held.grace:
+            return False
+        self.log_info("自动登录：点了以后开机画面还在、也没有 TOUCH TO START，回到叫醒开机画面。")
+        self._state = "waiting"
+        self._login_clicked_at = None
+        self._waiting_home_since = None
+        return True
+
     def _click_login_after_touch(self, touch_to_start: MatchResult, *, retry: bool = False) -> None:
         self._login_clicks = getattr(self, "_login_clicks", 0) + 1 if retry else 1
         self._touch_still_hits = 0
@@ -790,6 +1026,11 @@ class AutoLoginTask(BaseBD2Task):
             self._percent_config("登录按钮点击 Y 百分比"),
             after_sleep=2.0,
         )
+        self._enter_login_wait()
+
+    def _enter_login_wait(self) -> None:
+        """The login was pressed: wait for the loading and then home."""
+        self._title_held_for().reset()
         self._state = "waiting_loading"
         self._home_bright_since = None
         self._login_clicked_at = monotonic()
@@ -1099,23 +1340,33 @@ class AutoLoginTask(BaseBD2Task):
             # total wait budget must still end the clearing.
             self._login_clicked_at = now
         self._clear_clicks = getattr(self, "_clear_clicks", 0) + 1
-        # A dialog with its own button (镜中之战 恭喜晋级 … 确认, live 4K
-        # 2026-10-14) ignores the clear spot: 29 clicks until Leo closed it.
-        if self.close_known_popup("自动登录"):
-            self._last_clear_click_at = monotonic()
-            return
+        # Every few rounds, before any press: already inside the game but not
+        # on 主页 goes home the recovery way (a popup press that kept
+        # answering used to keep this from ever being tried).
         if self._clear_clicks % CLEAR_CLICKS_BEFORE_RECOVERY == 0 and self._finish_by_recovery():
             return
         self._set_stage("清理公告")
-        clear_x = self._percent_config("公告清理点击 X 百分比")
-        clear_y = self._percent_config("公告清理点击 Y 百分比")
-        self._set_action(f"主页三项信号未齐全，点击公告清理位置，ratio={ratio:.3f}。")
-        self.log_info(
-            "自动登录：主页三项信号未齐全，点击公告清理位置，"
-            f"ratio={ratio:.3f}, x={clear_x:.2%}, y={clear_y:.2%}"
-        )
-        self._sleep_after_recognition()
-        self.operate_click(clear_x, clear_y, after_sleep=0.2)
+
+        def tap_clear_spot() -> None:
+            clear_x = self._percent_config("公告清理点击 X 百分比")
+            clear_y = self._percent_config("公告清理点击 Y 百分比")
+            self._set_action(f"主页三项信号未齐全，点击公告清理位置，ratio={ratio:.3f}。")
+            self.log_info(
+                "自动登录：主页三项信号未齐全，点击公告清理位置，"
+                f"ratio={ratio:.3f}, x={clear_x:.2%}, y={clear_y:.2%}"
+            )
+            self._sleep_after_recognition()
+            self.operate_click(clear_x, clear_y, after_sleep=0.2)
+
+        # A dialog with its own button (镜中之战 恭喜晋级 … 确认, live 4K
+        # 2026-10-14) ignores the clear spot: 29 clicks until Leo closed it.
+        # The other way round too: a popup press that does not close it is
+        # followed by the clear spot (player reports 2026-11-23, v0.4.12:
+        # 「清理公告」 forever, the spot beside the notice never clicked).
+        if self.close_popup_or_tap_blank("自动登录", tap_clear_spot) == "popup":
+            self._set_action("画面被弹窗挡住，已按弹窗自己的关法，下一次没关掉就点旁边空白处。")
+            self._last_clear_click_at = monotonic()
+            return
         self._last_clear_click_at = now
 
     def _finish_by_recovery(self) -> bool:
@@ -1289,6 +1540,10 @@ class AutoLoginTask(BaseBD2Task):
         self._last_confirm_click_at = 0.0
         self._last_download_click_at = 0.0
         self._no_login_signal_since = None
+        self._title_held_for().reset()
+        self._wake_taps = 0
+        self._wake_tapped_at = None
+        self._wake_failed_warned = False
         self._finished = False
         self._set_stage("等待登录页")
         self._set_action(action)

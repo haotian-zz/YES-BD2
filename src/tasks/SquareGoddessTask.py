@@ -23,7 +23,6 @@ from src.utils import day_record, task_vision
 from src.utils.calibration import FHD_1080, HD_720
 from src.utils.cartridge_quick_switch import (
     CHARACTER_CATEGORY_LABEL,
-    EVENT_CATEGORY_LABEL,
     FIXED_CARTRIDGE_SLOT_PRE_CLICK_DELAY_SECONDS,
     GAMEPLAY_CATEGORY_HIGHLIGHT_MIN_RATIO,
     LIFE_GAMEPLAY_CATEGORY_HIGHLIGHT_REGION,
@@ -33,7 +32,8 @@ from src.utils.cartridge_quick_switch import (
     QUICK_SWITCH_SEARCH_REGIONS,
     QUICK_SWITCH_STABLE_FRAMES,
     SHOPKEEPER_CATEGORY_LABEL,
-    category_highlight_ratio,
+    STORY_CATEGORY_LABEL,
+    lit_tab_ratio,
 )
 from src.utils.fantasia_square import (
     FANTASIA_SQUARE_TEMPLATE,
@@ -116,11 +116,12 @@ GODDESS_WALK_BANNER = "移动中"
 # for this long (Leo 2026-10-14 「頂多等8秒到10秒」: was 20 s of banner,
 # moving or not; a walk that keeps going is the game working).
 GODDESS_WALK_STUCK_SECONDS = STUCK_SECONDS
+# 12-03 the 活动游戏卡 tab went away; 剧情游戏卡 takes its place here.
 QUICK_SWITCH_PAGE_PATTERNS = (
     SHOPKEEPER_CATEGORY_LABEL,
+    STORY_CATEGORY_LABEL,
     CHARACTER_CATEGORY_LABEL,
     LIFE_GAMEPLAY_CATEGORY_LABEL,
-    EVENT_CATEGORY_LABEL,
 )
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 TEMPLATE_DIR = PROJECT_ROOT / "recognition-assets" / "template-assets"
@@ -583,11 +584,25 @@ class SquareGoddessTask(BaseBD2Task):
                     # popup...): never stuck (Leo 2026-10-11 「不可以說認不到辨識
                     # 不到就卡住 你可以用快捷鍵」).  The game's own H key goes to
                     # 主页; a click could land on home's menu icon instead.
-                    self.log_info(
-                        "广场女神像：没认出主页，也没认出广场按钮，"
-                        f"第{completed_home_clicks}次改按快捷键 H 回主页。"
-                    )
-                    self.tap_key(SQUARE_HOME_KEY, after_sleep=1.0)
+                    from src.tasks.map_trade.home_house import find_house
+                    from src.tasks.map_trade.vision import Vision
+
+                    vision = Vision(self)
+                    house = find_house(vision, frame)
+                    if house is not None:
+                        # The house (or its 「H」 badge) reads: a mouse press
+                        # needs no front (#518, 定时启动 H never sent).
+                        self.log_info(
+                            "广场女神像：没认出主页，但认到右上角主页按钮，"
+                            f"第{completed_home_clicks}次用鼠标点它。"
+                        )
+                        vision.click_client(house.center, frame.shape, after_sleep=1.0)  # 不用确认：外层循环接着看主页
+                    else:
+                        self.log_info(
+                            "广场女神像：没认出主页，也没认出广场按钮，"
+                            f"第{completed_home_clicks}次改按快捷键 H 回主页。"
+                        )
+                        self.tap_key(SQUARE_HOME_KEY, after_sleep=1.0)
                 next_home_retry_at = monotonic() + retry_interval
                 continue
             if wait is not None and wait.over(frame, monotonic(), loading=is_loading_dark(frame)):
@@ -660,7 +675,7 @@ class SquareGoddessTask(BaseBD2Task):
             text = self._ocr_text(
                 frame, name="生活玩法游戏卡带", roi=LIFE_GAMEPLAY_CATEGORY_OCR_ROI
             )
-            ratio = category_highlight_ratio(frame, LIFE_GAMEPLAY_CATEGORY_HIGHLIGHT_REGION)
+            ratio = lit_tab_ratio(frame, LIFE_GAMEPLAY_CATEGORY_HIGHLIGHT_REGION)
             if not self._matches_any(text, [LIFE_GAMEPLAY_CATEGORY_LABEL]):
                 return False
             if (ratio >= threshold) != highlighted:
@@ -682,7 +697,7 @@ class SquareGoddessTask(BaseBD2Task):
                 roi=LIFE_GAMEPLAY_CATEGORY_OCR_ROI,
             )
             last_text = text or last_text
-            last_highlight_ratio = category_highlight_ratio(
+            last_highlight_ratio = lit_tab_ratio(
                 frame,
                 LIFE_GAMEPLAY_CATEGORY_HIGHLIGHT_REGION,
             )

@@ -56,6 +56,7 @@ from src.tasks.map_trade.navigator_constants import (
     CONSUMABLE_BAG_FULL_MESSAGE,
     FIRST_CARD_DIALOG_REGION,
     FIRST_CARD_PAID_DIALOG_MESSAGE,
+    STORY_CATEGORY_HIGHLIGHT_REGION,
 )
 from src.tasks.map_trade.progress import (
     UTC_PLUS_8,
@@ -148,6 +149,11 @@ class CollectionCardTest(unittest.TestCase):
             click_client=lambda point, shape, after_sleep=0: client_clicks.append(
                 (point, shape, after_sleep)
             ),
+            # The story tab is the lit one in the badge picture.
+            bright_neutral_ratio=lambda _frame, region: (
+                0.1 if region == STORY_CATEGORY_HIGHLIGHT_REGION else 0.0
+            ),
+            simplify=lambda value: value,
         )
         navigator = Navigator(task, vision)
         navigator.classify = lambda: ScreenState.HOME
@@ -432,12 +438,12 @@ class CollectionCardTest(unittest.TestCase):
             ],
             scrolls,
         )
-        self.assertEqual((43 / 1920, 974 / 1080), QUICK_SWITCH_SCROLL_POINT)
+        self.assertEqual((43 / 1920, 934 / 1080), QUICK_SWITCH_SCROLL_POINT)
         self.assertEqual(
             [((QUICK_SWITCH_SCROLL_FOCUS_POINT), {"after_sleep": 0.0})],
             clicks,
         )
-        self.assertEqual((43 / 1920, 974 / 1080), QUICK_SWITCH_SCROLL_FOCUS_POINT)
+        self.assertEqual((43 / 1920, 934 / 1080), QUICK_SWITCH_SCROLL_FOCUS_POINT)
         self.assertEqual(1, QUICK_SWITCH_SCROLL_UP_AMOUNT)
 
     def test_collection_card_scroll_stops_on_badge_ambiguity(self):
@@ -535,7 +541,7 @@ class CollectionCardTest(unittest.TestCase):
             ],
             scrolls,
         )
-        self.assertEqual((43 / 1920, 974 / 1080), PROBE_QUICK_SWITCH_SCROLL_POINT)
+        self.assertEqual((43 / 1920, 934 / 1080), PROBE_QUICK_SWITCH_SCROLL_POINT)
         self.assertEqual(1, PROBE_QUICK_SWITCH_SCROLL_AMOUNT)
         self.assertEqual(5, PROBE_QUICK_SWITCH_SCROLL_COUNT)
         self.assertEqual(0.1, PROBE_QUICK_SWITCH_SCROLL_INTERVAL_SECONDS)

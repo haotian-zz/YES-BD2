@@ -19,13 +19,15 @@ does it once for every task; this module is that one place (Leo 2026-10-12,
   settings panel no task ever opens (战场角色设置), which only a stray press
   opens and whose 取消 changes nothing;
 - a tap on the info line of an overlay that has no button (赛季奖励);
-- Esc for the game's 公告 list, whose ✕ has no text;
+- a tap on the blank spot beside the game's 公告 list, whose ✕ has no text
+  (Leo 2026-11-23 「公告基本都長一樣的 你可以不要一直esc嗎」「應該也要有點旁邊
+  的操作吧」「交叉來回也可以」); a tap first, Esc in turn while it stays;
 - a tap on the dark backdrop left of a paid pass's 签到 panel (no ✕, no
   关闭; the only button on it is 购买, never pressed);
 - 「离开」 on a field battle's result (VICTORY / DEFEAT), where Esc does
   nothing (src/utils/field_battle);
-- 「点击继续」 on the battle's 暂停 menu, never its 「关闭」, which is the
-  技能过场动画 setting;
+- 「点击继续」 (繁中 「繼續」) on the battle's 暂停 menu, never its 「关闭」,
+  which is the 技能过场动画 (繁中 技能詮釋動畫) setting;
 - 「确认」 on a server notice that carries an error code and has no other
   button (「当前并非赛季。，error:100019」 over a 镜中之战 battle when the
   season settles, player report 2026-11-01 23:00; 「与伺服器连接中断。重新开始
@@ -75,11 +77,16 @@ TAP_ANYWHERE_LINES = ("奖励已发放至背包", "奖励已通过邮件发放")
 TAP_ANYWHERE_TITLES = ("赛季奖励",)
 # The game's notice list (公告事项) that opens by itself on 主页 after a
 # maintenance: rows tagged 公告/更新/活动… each with a date, closed only by
-# its ✕ icon, which has no text; Esc closes it (live 2K 2026-10-22).
+# its ✕ icon, which has no text; Esc closes it (live 2K 2026-10-22).  The
+# press is the blank spot beside it, like every login notice (Leo 2026-11-23:
+# Esc on every look kept players on 「清理公告」 for good); Esc only takes turns
+# with the tap while it stays (BaseBD2Task.close_notice_list).
 NOTICE_LIST_TAGS = ("公告", "更新", "活动", "维护", "公告事项", "重要")
 NOTICE_LIST_DATE = re.compile(r"20\d\d年\d{1,2}月\d{1,2}日")
 NOTICE_LIST_MIN_ROWS = 2
 ESC_LABEL = "Esc"
+NOTICE_BLANK_KEY = "notice_blank"
+NOTICE_BLANK_LABEL = "公告旁边空白处"
 # A paid pass's daily 签到 panel over 主页 at the first login of the day
 # (「午夜装扮之选通行证」, live 4K 2026-10-22): three day cards, 「签到成功」,
 # 「购买后可获得额外奖励！」 and a 「购买 JP¥1,140」 button, but no ✕ or 关闭.
@@ -102,11 +109,14 @@ STRAY_PANEL_TITLES = ("战场角色设置",)
 # 关闭, the volumes.  That 「关闭」 is a setting, not a close button: the way
 # home pressed it 11 times in a 塔洛斯 fight (Leo's 4K 2026-10-28 16:02, 「判斷
 # 完全不對」).  Only 「点击继续」 is pressed there; it closes the menu and changes
-# nothing.
+# nothing.  The 繁中 menu (Leo's 4K 2026-11-19 22:11) says only 「繼續」 and
+# names the setting 「技能詮釋動畫」, so it was not known and its 「關閉」 was
+# pressed again, 15 times: the lone word counts as the whole box only.
 BATTLE_MENU_CONTINUE = ("点击继续", "點擊繼續")
+BATTLE_MENU_CONTINUE_ALONE = ("继续", "繼續")
 BATTLE_MENU_WORDS = (
     "离开", "離開", "逃跑", "重新挑战", "重新挑戰",
-    "技能过场动画", "技能過場動畫", "整体音量", "整體音量",
+    "技能过场动画", "技能過場動畫", "技能诠释动画", "技能詮釋動畫", "整体音量", "整體音量",
 )
 # A server notice: a line carrying 「error:<code>」 (seen: 「当前并非赛季。，
 # error:100019」, player report v0.2.26 2026-11-01 23:00, 1080p) and a lone
@@ -209,7 +219,8 @@ class _Spot:
 class PopupPress:
     label: str
     box: object
-    # A key instead of a click (the notice list's ✕ has no text to find).
+    # Not an OCR box: NOTICE_BLANK_KEY = the blank spot beside the notice
+    # list (its ✕ has no text to find), tapped by close_notice_list.
     key: str = ""
     # 取消 on a panel no task opens (STRAY_PANEL_TITLES): allowed mid-task.
     stray: bool = False
@@ -240,7 +251,10 @@ def battle_menu_continue(boxes):
     not on screen (two cues: 点击继续 and a button or setting of the menu)."""
     named = _named(boxes)
     words = tuple(normalize_ocr_text(word) for word in BATTLE_MENU_CONTINUE)
-    box = next((box for name, box in named if any(word in name for word in words)), None)
+    alone = tuple(normalize_ocr_text(word) for word in BATTLE_MENU_CONTINUE_ALONE)
+    box = next(
+        (box for name, box in named if any(word in name for word in words) or name in alone), None
+    )
     if box is None:
         return None
     text = "".join(name for name, _box in named)
@@ -353,7 +367,9 @@ def pick(boxes, *, allow_cancel: bool = False) -> PopupPress | None:
         return PopupPress(PASS_SIGNIN_LABEL, spot)
     box = field_battle.leave_button(boxes)
     if box is not None:
-        return PopupPress(field_battle.LEAVE_TEXTS[0], box)
+        name = str(getattr(box, "name", ""))
+        label = "返回" if "返回" in name else field_battle.LEAVE_TEXTS[0]
+        return PopupPress(label, box)
     if is_notice_list(boxes):
-        return PopupPress(ESC_LABEL, None, key=ESC_LABEL)
+        return PopupPress(NOTICE_BLANK_LABEL, None, key=NOTICE_BLANK_KEY)
     return None

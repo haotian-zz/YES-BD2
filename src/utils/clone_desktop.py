@@ -28,6 +28,15 @@ DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "bd2-auto" /
 VIEWER = DATA_DIR / "CloneDesktop.exe"
 # Written by the viewer: "started", "running PID" or "failed WHY".
 LAUNCH_RESULT = DATA_DIR / "launch-result.txt"
+# The tool in the clone asks the viewer outside to end the clone (做完关闭分身,
+# Leo 2026-11-08): the viewer does what its own X does, 「直接關掉」 ("end") or
+# 「搬回桌面」 ("move": sign out, then open the game on the player's desktop).
+END_REQUEST = DATA_DIR / "end-request.txt"
+# The tool's language for the viewer's own words (CloneDesktop.cs
+# languagePath): written in 繁中, shown in 简中 when the tool is in 简中.
+VIEWER_LANGUAGE = DATA_DIR / "language.txt"
+END_JUST_CLOSE = "end"
+END_MOVE_TO_DESKTOP = "move"
 # Written by setup.ps1 at the first setup, deleted by 还原.
 SETUP_STATE = DATA_DIR / "setup-state.json"
 # One task handed from a start button outside to the tool started in the clone.
@@ -447,6 +456,73 @@ def end_clone(timeout: float = LOGOFF_WAIT_SECONDS) -> bool:
     return False
 
 
+# The viewer looks every 2 s; a little over two looks plus the sign-out start.
+END_REQUEST_WAIT_SECONDS = 10.0
+
+
+def _viewer_processes() -> list:
+    try:
+        import psutil
+
+        return [
+            process
+            for process in psutil.process_iter(["name"])
+            if (process.info.get("name") or "").lower() == "clonedesktop.exe"
+        ]
+    except Exception:
+        return []
+
+
+def end_from_inside(how: str = END_JUST_CLOSE, wait: float = END_REQUEST_WAIT_SECONDS) -> bool:
+    """From the tool in the clone: end the 桌面分身, the game and this tool with it.
+
+    First way: leave END_REQUEST (``how``: END_JUST_CLOSE or END_MOVE_TO_DESKTOP)
+    for the viewer outside, which does what its X does (this process ends
+    there).  Only the viewer can open the game on the player's desktop.  Second way, when the viewer
+    did not take it (an older viewer, or it is busy): close the viewer, else
+    it would sign in to a new clone, and sign this session out.  False when
+    neither worked; the clone is then left open and nothing else is touched.
+    """
+    if not in_clone():
+        return False
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        END_REQUEST.write_text(how, encoding="utf-8")
+        asked = True
+    except OSError:
+        asked = False
+    deadline = time.monotonic() + wait  # 自己等：分身窗口在外面拿走要求，不是游戏画面
+    while asked and time.monotonic() < deadline:
+        if not END_REQUEST.exists():
+            # Taken: the viewer is signing the clone out, this process with it.
+            time.sleep(LOGOFF_WAIT_SECONDS)
+            return True
+        time.sleep(0.5)
+    for process in _viewer_processes():
+        try:
+            process.terminate()
+            process.wait(5)
+        except Exception:
+            pass
+    if _viewer_processes():
+        # Signing out with the viewer still open only opens a new, empty clone.
+        try:
+            END_REQUEST.unlink()
+        except OSError:
+            pass
+        return False
+    try:
+        subprocess.run(
+            ["logoff"],
+            capture_output=True,
+            timeout=LOGOFF_WAIT_SECONDS,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return True
+
+
 def run_setup(undo: bool = False) -> None:
     """Open a console window running setup.ps1; it asks for Administrator itself."""
     command = [
@@ -527,6 +603,26 @@ def update_viewer() -> None:
             pass
 
 
+def write_viewer_language() -> None:
+    """Tell the viewer the tool's language (zh_CN, zh_TW, ...): a 简中 player
+    could not read its 繁中 sign-in errors (player 2026-12-03).  A file, not
+    an argument, so an older viewer that was not rebuilt still starts."""
+    try:
+        from src.ui.quest_theme import _app_locale_name
+
+        name = _app_locale_name()
+    except Exception:
+        name = ""
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        if name:
+            VIEWER_LANGUAGE.write_text(name, encoding="utf-8")
+        else:
+            VIEWER_LANGUAGE.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def open_viewer(launch_tool: bool = True) -> bool:
     """Open the clone desktop; after sign-in the viewer starts this tool in it.
 
@@ -535,12 +631,26 @@ def open_viewer(launch_tool: bool = True) -> bool:
     elevated opens the viewer through one Windows confirmation and the viewer
     starts the tool elevated.  False when the user said no to it.
     """
-    try:
-        LAUNCH_RESULT.unlink()
-    except OSError:
-        pass
+    for stale in (LAUNCH_RESULT, END_REQUEST):
+        try:
+            stale.unlink()
+        except OSError:
+            pass
     update_viewer()
+    write_viewer_language()
+    try:
+        from src.utils import tray_mode
+
+        # 设置「最小化到托盘」 (CloneDesktop.cs trayPath).
+        tray_mode.sync_viewer()
+    except Exception:
+        pass
     write_startup_list()
+    try:
+        open_paused[:] = pause_startup_programs()
+    except Exception:
+        # A helper: it never keeps the clone from opening.
+        open_paused[:] = []
     args = []
     account = None if saved_sign_in() else sign_in_account()
     if account:
@@ -562,6 +672,7 @@ def open_viewer(launch_tool: bool = True) -> bool:
         except OSError:
             # Missing, or an antivirus refused to start it.
             open_failure["why"] = "blocked"
+            restore_paused_startup()
             return False
         return True
     shell_execute = ctypes.windll.shell32.ShellExecuteW
@@ -573,11 +684,14 @@ def open_viewer(launch_tool: bool = True) -> bool:
         return True
     # 5 (access denied) is the user's 「否」; anything else kept it from starting.
     open_failure["why"] = "declined" if result == 5 else "blocked"
+    restore_paused_startup()
     return False
 
 
 # Why the last open_viewer() returned False: "declined" or "blocked".
 open_failure = {"why": ""}
+# The startup programs the last open_viewer() paused, for the log.
+open_paused: list[str] = []
 
 
 def launch_result() -> str | None:
@@ -634,13 +748,26 @@ def turn_off_hello_only(wait: float = 20.0) -> bool:
     return bool(wait_for(lambda: not hello_only(), wait, sleep=time.sleep, poll=0.5))
 
 
-def request_job(task: str, run_mode: str | None = None, by_player: bool = True) -> None:
+def request_job(
+    task: str,
+    run_mode: str | None = None,
+    by_player: bool = True,
+    scheduled: dict | None = None,
+    stages: list[int] | None = None,
+) -> None:
     """``by_player`` False: 打开就自动跑 handed it over, not a press (a job
-    file without the key is a press, as before)."""
+    file without the key is a press, as before).  ``scheduled``: 定时启动
+    started it; the slot's own items and settings go with it, since the
+    tool in the clone is another process.  ``stages``: the 塔洛斯 stages
+    ticked on the page (left out: the stages not cleared)."""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     job = {"task": task, "run_mode": run_mode, "at": time.time()}
+    if stages is not None:
+        job["stages"] = [int(stage) for stage in stages]
     if not by_player:
         job["by_player"] = False
+    if scheduled is not None:
+        job["scheduled"] = scheduled
     JOB_FILE.write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
 
 
@@ -917,7 +1044,372 @@ def close_startup_programs() -> list[str]:
     return closed
 
 
+# While the clone signs in, the startup programs are paused (Leo 2026-11-25).
+# Closing them once they show up in the clone is too late for some: Steam
+# allows one copy per PC, and the moment Windows started `steam.exe -silent`
+# in the clone, the Steam on the real desktop quit ("user initiated logoff").
+# 4K PC, 10-07 to 11-22: 28 of 28 clone sign-ins with Steam logged in on the
+# desktop, LogOff in the same second as (or 1-2 s before) the sweep closed
+# the clone's copy.  So the clone must never start them: Windows' own
+# 「開機自啟 停用」 switch (Task Manager > Startup apps, the StartupApproved
+# values) is set for each startup program the sweep would close, only for
+# the sign-in, and put back as it was afterwards.  The desktop the player
+# is on has signed in long ago, so it does not notice.
+STARTUP_PAUSE_FILE = DATA_DIR / "startup-paused.json"
+_APPROVED = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved"
+# Put back this long after the clone signed in: the sweep in the clone looks
+# for late starters for 5 minutes too (SoundSwitch started 125 s after
+# sign-in, live 2026-10-04).
+RESTORE_AFTER_SIGN_IN_SECONDS = 300
+# The viewer never opened (or closed): nothing to wait for.
+RESTORE_NO_VIEWER_SECONDS = 30
+# Sign-in can wait 10 minutes for a password; never longer than this in all.
+PAUSE_MAX_SECONDS = 600 + RESTORE_AFTER_SIGN_IN_SECONDS + 60
+
+
+def _shortcut_target(link: Path) -> str | None:
+    try:
+        import win32com.client
+
+        target = win32com.client.Dispatch("WScript.Shell").CreateShortcut(str(link))
+        return str(target.TargetPath) or None
+    except Exception:
+        return None
+
+
+def _startup_entries() -> list[tuple[str, str, str, str]]:
+    """(hive, StartupApproved subkey, value name, program) of each startup
+    program Windows runs at sign-in, the way Task Manager's Startup apps
+    lists them.  hive is "HKCU" or "HKLM"."""
+    entries: list[tuple[str, str, str, str]] = []
+    try:
+        import winreg
+    except ImportError:
+        return entries
+    runs = (
+        ("HKCU", r"Software\Microsoft\Windows\CurrentVersion\Run", "Run"),
+        ("HKLM", r"Software\Microsoft\Windows\CurrentVersion\Run", "Run"),
+        ("HKLM", r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run", "Run32"),
+    )
+    for hive, key_path, approved in runs:
+        root = winreg.HKEY_CURRENT_USER if hive == "HKCU" else winreg.HKEY_LOCAL_MACHINE
+        try:
+            with winreg.OpenKey(root, key_path) as key:
+                index = 0
+                while True:
+                    try:
+                        name, value, _kind = winreg.EnumValue(key, index)
+                    except Exception:
+                        break
+                    index += 1
+                    exe = _exe_of_command(str(value))
+                    if name and exe:
+                        entries.append((hive, approved, name, exe))
+        except Exception:
+            continue
+    folders = (
+        ("HKCU", Path(os.environ.get("APPDATA", "")) / r"Microsoft\Windows\Start Menu\Programs\Startup"),
+        ("HKLM", Path(os.environ.get("PROGRAMDATA", "")) / r"Microsoft\Windows\Start Menu\Programs\Startup"),
+    )
+    for hive, folder in folders:
+        for link in sorted(folder.glob("*.lnk")) if folder.is_dir() else ():
+            target = _shortcut_target(link)
+            if target:
+                entries.append((hive, "StartupFolder", link.name, target))
+    return entries
+
+
+def _approved_root(winreg, hive: str):
+    return winreg.HKEY_CURRENT_USER if hive == "HKCU" else winreg.HKEY_LOCAL_MACHINE
+
+
+def _read_approved(winreg, hive: str, approved: str, name: str) -> bytes | None:
+    """The StartupApproved value, None when there is none (= on)."""
+    try:
+        with winreg.OpenKey(_approved_root(winreg, hive), _APPROVED + "\\" + approved) as key:
+            value, _kind = winreg.QueryValueEx(key, name)
+    except OSError:
+        return None
+    return bytes(value) if isinstance(value, (bytes, bytearray)) else None
+
+
+def _write_approved(winreg, hive: str, approved: str, name: str, value: bytes | None) -> bool:
+    """Write (or with None remove) the value; False when Windows refused
+    (all-users entries need Administrator)."""
+    try:
+        with winreg.CreateKeyEx(
+            _approved_root(winreg, hive),
+            _APPROVED + "\\" + approved,
+            0,
+            winreg.KEY_SET_VALUE | winreg.KEY_QUERY_VALUE,
+        ) as key:
+            if value is None:
+                try:
+                    winreg.DeleteValue(key, name)
+                except FileNotFoundError:
+                    pass
+            else:
+                winreg.SetValueEx(key, name, 0, winreg.REG_BINARY, value)
+    except OSError:
+        return False
+    return True
+
+
+def startup_on(value: bytes | None) -> bool:
+    """Windows starts it: no value, or an even first byte (02/06 = on,
+    03/07 = turned off in Task Manager)."""
+    return not value or value[0] % 2 == 0
+
+
+def _paused_off_value() -> bytes:
+    # 03 = off, then when it was turned off (FILETIME), as Task Manager writes it.
+    filetime = int((time.time() + 11644473600) * 10_000_000)
+    return bytes([3, 0, 0, 0]) + filetime.to_bytes(8, "little")
+
+
+def _read_pause() -> dict | None:
+    try:
+        data = json.loads(STARTUP_PAUSE_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) and isinstance(data.get("entries"), list) else None
+
+
+def _save_pause(data: dict) -> None:
+    if not data.get("entries"):
+        try:
+            STARTUP_PAUSE_FILE.unlink()
+        except OSError:
+            pass
+        return
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    write_atomic(STARTUP_PAUSE_FILE, json.dumps(data, ensure_ascii=False).encode("utf-8"))
+
+
+def pause_startup_programs() -> list[str]:
+    """Before the clone signs in: turn off, for this sign-in only, each startup
+    program the sweep would close in the clone.  Names of the ones paused.
+
+    What is to be put back is written down before each change, so a tool
+    that closes halfway puts it back on its next start.  Ones the player
+    already turned off are left alone.
+    """
+    restore_paused_startup()
+    try:
+        import winreg
+    except ImportError:
+        return []
+    data = {"at": time.time(), "entries": []}
+    paused = []
+    for hive, approved, name, exe in _startup_entries():
+        if not _closable(os.path.normcase(exe)):
+            continue
+        old = _read_approved(winreg, hive, approved, name)
+        if not startup_on(old):
+            continue
+        new = _paused_off_value()
+        entry = {
+            "hive": hive,
+            "key": approved,
+            "name": name,
+            "old": None if old is None else old.hex(),
+            "new": new.hex(),
+        }
+        data["entries"].append(entry)
+        _save_pause(data)
+        if _write_approved(winreg, hive, approved, name, new):
+            paused.append(name)
+        else:
+            data["entries"].remove(entry)
+            _save_pause(data)
+    return paused
+
+
+def restore_paused_startup() -> list[str]:
+    """Put each paused startup program back as it was.  One the player changed
+    in the meantime (e.g. in Task Manager) is theirs and stays as they set it.
+    Names of the ones put back."""
+    data = _read_pause()
+    if data is None:
+        _save_pause({})
+        return []
+    try:
+        import winreg
+    except ImportError:
+        return []
+    restored, left = [], []
+    for entry in data["entries"]:
+        try:
+            hive, approved, name = entry["hive"], entry["key"], entry["name"]
+            new = bytes.fromhex(entry["new"])
+            old = None if entry.get("old") is None else bytes.fromhex(entry["old"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if _read_approved(winreg, hive, approved, name) != new:
+            continue
+        if _write_approved(winreg, hive, approved, name, old):
+            restored.append(name)
+        else:
+            left.append(entry)
+    data["entries"] = left
+    _save_pause(data)
+    return restored
+
+
+def startup_pause_done(now: float | None = None) -> bool:
+    """The paused startup programs can go back: 5 minutes after the clone
+    signed in (the viewer writes launch-result.txt then), when the viewer is
+    not open, or after the longest sign-in wait."""
+    data = _read_pause()
+    if data is None:
+        return STARTUP_PAUSE_FILE.exists()
+    now = time.time() if now is None else now
+    try:
+        paused_at = float(data.get("at") or 0)
+    except (TypeError, ValueError):
+        paused_at = 0.0
+    waited = now - paused_at
+    if waited >= PAUSE_MAX_SECONDS or waited < 0:
+        return True
+    try:
+        signed_in = LAUNCH_RESULT.stat().st_mtime
+    except OSError:
+        signed_in = None
+    if signed_in is not None and signed_in >= paused_at - 1:
+        if now - signed_in >= RESTORE_AFTER_SIGN_IN_SECONDS:
+            return True
+    return waited >= RESTORE_NO_VIEWER_SECONDS and not viewer_running()
+
+
+def restore_paused_startup_when_done() -> list[str]:
+    """Each few seconds, outside and in the clone: put the startup programs
+    back once the clone's sign-in is over (and after a tool that closed)."""
+    if not STARTUP_PAUSE_FILE.exists() or not startup_pause_done():
+        return []
+    return restore_paused_startup()
+
+
+# Remote-control programs (player via Leo 2026-12-04: 「A电脑开着桌面分身，用B
+# 电脑远控A电脑，远控画面是A电脑的桌面分身」).  The clone is a second signed-in
+# session of the same user (2K probe 2026-12-04: console = session 1,
+# clone = session 12, both Active, the clone an RDP-protocol session), and a
+# remote-control program can only show a desktop it has a process on.  When
+# its service also starts its desktop helper in the clone (a new sign-in of
+# the same user), the remote view can follow the clone.  Its copy in the
+# clone is closed for as long as the clone is open, so the one on the real
+# desktop is the only one left; the real desktop's copy is never touched.
+# Matched on the program's file name or on a folder in its path.
+REMOTE_TOOL_NAMES = {
+    "todesk.exe",
+    "todesk_session.exe",
+    "sunloginclient.exe",
+    "sunloginremote.exe",
+    "awesun.exe",
+    "uuremote.exe",
+    "gameviewer.exe",
+    "rustdesk.exe",
+    "anydesk.exe",
+    "teamviewer.exe",
+    "teamviewer_desktop.exe",
+    "tv_w32.exe",
+    "tv_x64.exe",
+    "parsecd.exe",
+    "sunshine.exe",
+    "raylink.exe",
+    "remoting_desktop.exe",
+    "remoting_host.exe",
+    "srserver.exe",
+}
+# UU远程 (NetEase; the player's, Leo 2026-12-04) is GameViewer inside:
+# Netease\GameViewer\bin\GameViewer.exe, GameViewerServer.exe,
+# GameViewerHealthd.exe, GameViewerLauncher.exe (service UUHostService).
+# The player can install it anywhere, so the name alone counts too.
+REMOTE_TOOL_PREFIXES = ("gameviewer", "todesk", "sunlogin", "awesun", "teamviewer")
+REMOTE_TOOL_FOLDERS = (
+    "todesk",
+    "sunlogin",
+    "awesun",
+    "向日葵",
+    "uuremote",
+    "uu远程",
+    "gameviewer",
+    "rustdesk",
+    "anydesk",
+    "teamviewer",
+    "parsec",
+    "raylink",
+    "chrome remote desktop",
+    "splashtop",
+)
+
+
+def remote_tool(exe: str) -> bool:
+    """The program is a remote-control program's (its name or its folder)."""
+    path = os.path.normcase(exe or "").lower().replace("/", "\\")
+    parts = [part for part in path.split("\\") if part]
+    if not parts:
+        return False
+    if parts[-1] in REMOTE_TOOL_NAMES or parts[-1].startswith(REMOTE_TOOL_PREFIXES):
+        return True
+    return any(word in part for part in parts[:-1] for word in REMOTE_TOOL_FOLDERS)
+
+
+def close_remote_tools() -> list[str]:
+    """In the clone, close the remote-control programs running in this clone
+    session; names of the ones closed.  Programs in any other session (the
+    real desktop) and the tool, the game and Windows' own are never closed."""
+    if not in_clone():
+        return []
+    try:
+        import psutil
+    except ImportError:
+        return []
+    windows_dir = os.path.normcase(os.environ.get("SystemRoot", r"C:\Windows"))
+    own = _session_of(os.getpid())
+    if own is None:
+        return []
+    closed = []
+    for process in psutil.process_iter(["pid", "name", "exe"]):
+        try:
+            exe = process.info.get("exe")
+            name = (process.info.get("name") or "").lower()
+            if not exe or name in KEEP_NAMES:
+                continue
+            normal = os.path.normcase(exe)
+            if normal.startswith(windows_dir) or not remote_tool(normal):
+                continue
+            if _session_of(process.info["pid"]) != own:
+                continue
+            process.terminate()
+            closed.append(name or os.path.basename(normal))
+        except Exception:
+            continue
+    return closed
+
+
 PLAY_GAMES_SERVICE = os.path.normcase(r"Google\Play Games\current\service\Service.exe")
+
+
+# True when the last look left Play Games open because it still had the
+# starter or the game under it (for the clone's log).
+play_games_waiting = False
+
+
+def _game_and_starter_names() -> set[str]:
+    from src.game_path import get_game_exe_names, get_launcher_exe_names
+
+    return {name.lower() for name in get_game_exe_names() + get_launcher_exe_names()}
+
+
+def _starting_the_game(children, names: set[str]) -> bool:
+    """Play Games still has the game's starter or the game under it."""
+    for child in children:
+        try:
+            if (child.name() or "").lower() in names:
+                return True
+        except Exception:
+            continue
+    return False
 
 
 def close_play_games_launcher() -> list[int]:
@@ -928,13 +1420,24 @@ def close_play_games_launcher() -> list[int]:
     remote sessions, so it shows error SE102 over the game.  BD2 itself is
     started by the system-wide Play Games service and keeps running.  Only
     this clone session's copy is closed; the one on the real desktop stays.
+
+    Live 2026-11-17 (4K, Leo): the Neowiz starter can hand the start to Play
+    Games, whose Service.exe then runs Browndust2Starter.exe as its child,
+    and the starter runs the game.  Closing Service.exe with everything
+    under it then closed the game too (twice, each followed by a 3-minute
+    wait).  While the starter or the game is still under Play Games it is
+    left alone; it is closed on a later look, once the starter is done.
+    The game and the starter are never closed here.
     """
+    global play_games_waiting
     if not in_clone():
         return []
     try:
         import psutil
     except ImportError:
         return []
+    keep = _game_and_starter_names()
+    waiting = False
     own = ctypes.c_ulong(0)
     ctypes.windll.kernel32.ProcessIdToSessionId(os.getpid(), ctypes.byref(own))
     closed = []
@@ -950,7 +1453,11 @@ def close_play_games_launcher() -> list[int]:
                 continue
             if session.value != own.value:
                 continue
-            for child in process.children(recursive=True):
+            children = process.children(recursive=True)
+            if _starting_the_game(children, keep):
+                waiting = True
+                continue
+            for child in children:
                 try:
                     child.terminate()
                 except Exception:
@@ -959,4 +1466,5 @@ def close_play_games_launcher() -> list[int]:
             closed.append(process.info["pid"])
         except Exception:
             continue
+    play_games_waiting = waiting
     return closed

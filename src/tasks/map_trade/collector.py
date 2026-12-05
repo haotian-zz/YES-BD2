@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from collections import deque
 from copy import deepcopy
 from dataclasses import replace
@@ -15,6 +16,8 @@ from src.tasks.map_trade.card_status import (
 from src.tasks.map_trade.navigator_sandbox import NO_WAY_TO_TOWN_NOTE
 from src.tasks.map_trade.collector_constants import (
     ABSORB_ACTION,
+    ABSORB_FULL_ACTIONS,
+    AFTER_SUPPRESS_ACTIONS,
     BATTLE_ACTIONS,
     SKILL_FAILURE_EVIDENCE_LIMIT,
     SKILL_FAILURE_TEXT_LIMIT,
@@ -28,12 +31,18 @@ from src.tasks.map_trade.models import (
     COLLECTABLE_CARDS,
     LAST_MAP_THEN_TOWN_CARD_IDS,
     NO_ACTIVE_TELEPORT_NOTE,
+    TOWN_THEN_LAST_CARD_IDS,
     CollectionActionState,
     CollectionMapRole,
     CollectionResult,
 )
 from src.tasks.map_trade.navigator import Navigator
 from src.tasks.map_trade.navigator_constants import CONSUMABLE_BAG_FULL_MESSAGE
+from src.tasks.map_trade.navigator_constants import (
+    CARD_MENU_HOME_FAILED_PREFIX,
+    QUICK_SWITCH_OPEN_FAILED_MESSAGE,
+)
+from src.tasks.map_trade.navigator_sandbox import CIRCLES_NOT_OPEN
 from src.tasks.map_trade.progress import ProgressStore
 from src.tasks.map_trade.skill_group_keeper import SkillGroupKeeper, stopping
 from src.tasks.map_trade.skill_layout import SkillLayoutWrong
@@ -43,12 +52,20 @@ from src.utils.press_confirm import SLOW_PC_GRACE_SECONDS, wait_for
 
 # "卡带单步重试次数"未配置时的默认值。
 CARD_RETRY_DEFAULT = 2
+# This many different cards skipped one after another with no map done in
+# between: whatever stops them (the screen covered, the game changed) most
+# likely stops the next ones too.  Every later card is still tried (Leo
+# 2026-10-12 「應該就繼續下張卡帶或圖 不應該整個停」), but only once: the
+# second try straight after a failed card is left out until a map is done
+# again (player v0.3.9 2026-11-10: chapters 8-19 failed one by one, each
+# tried twice, and the run was still going after an hour).
+CARDS_FAILED_IN_A_ROW_NO_RETRY = 3
 # A map whose press was cut by a field battle is done again after running
 # away, this many times at most, 压制 first to clear the monsters.
 BATTLE_REDOS_MAX = 2
-AFTER_ESCAPE_ACTIONS = (SUPPRESS_ACTION,) + tuple(
-    action for action in BATTLE_ACTIONS if action is not SUPPRESS_ACTION
-)
+# Leo 2026-10-22 「逃跑完 就優先按壓制 再按其他的」; since 2026-12-05 every
+# battle area goes 压制 first (BATTLE_ACTIONS), after a run-away too.
+AFTER_ESCAPE_ACTIONS = BATTLE_ACTIONS
 
 
 def chapter_filter(text) -> set[int | str] | None:
@@ -134,8 +151,21 @@ class Collector(SkillExecutionMixin):
         # card_id -> why a card was skipped (player report 2026-10-17: the
         # summary said only 「这次跳过」 and the stage left over from before).
         self._skip_reasons: dict[str, str] = {}
+        # Cards skipped since a map was last done (CARDS_FAILED_IN_A_ROW_NO_RETRY).
+        self._failed_in_a_row: list[str] = []
+        # Cards whose same map failed again after the 艾琳 restart: no retry.
+        self._no_retry_cards: set[str] = set()
+        self._done_at_last_skip: int | None = None
         # The skill bar is read once a run (a player may have moved skills).
         self._skill_layout_checked = False
+        # Skills whose slot was judged (only those a menu asks for: no 压制
+        # in a village, where it is dark; player 2026-12-05).
+        self._skill_layout_judged: set[str] = set()
+        # Skills looked for in the other skill groups this run, and those
+        # found in none (collector_skills._seek_in_other_groups).
+        self._skills_sought_in_groups: set[str] = set()
+        self._skills_in_no_group: set[str] = set()
+        self._present_in_group: set[str] = set()
         try:
             return self._with_skipped_cards(self._run_collection())
         except SkillLayoutWrong as exc:
@@ -184,6 +214,7 @@ class Collector(SkillExecutionMixin):
         )
         allowed = chapter_filter(self.task.config.get("跑图章节", ""))
         self._badges_unfinished: set[str] = set()
+        self._badge_only: list[str] = []
         for card in self._cards_with_one_retry():
             if allowed is not None and card.filter_key not in allowed:
                 continue
@@ -196,6 +227,16 @@ class Collector(SkillExecutionMixin):
 
             state = self.progress.state
             completed = state.completed_targets(card.card_id)
+            # Done only by its badges, read on an earlier game day: read them
+            # once more (players 2026-11-16 / 11-23: a Monday-morning read of
+            # last week's badges kept every card skipped all week).
+            look_again = self.progress.badge_read_to_redo(card.card_id)
+            if look_again:
+                completed = set()
+                if self._badge_card_from_other_account(card):
+                    account_check.raise_flag(state.weekly_key)
+                    self.task.log_warning(f"地图采集：{account_check.MESSAGE}")
+                    return CollectionResult(False, message=account_check.MESSAGE)
             if len(completed) >= len(card.targets):
                 # Three maps done this week = the card is done; its badges are
                 # not read (Leo 2026-10-21 「假設我第五章 安全區 戰鬥1 戰鬥2 都
@@ -247,8 +288,7 @@ class Collector(SkillExecutionMixin):
             if selected is None or not selected.success:
                 stopped = self._skip_card(
                     card,
-                    f"进不去（{selected.message if selected else '-'}），"
-                    "可能还没有这张卡带或章节还没开",
+                    self._card_entry_failure_reason(selected),
                     completed_this_run,
                 )
                 if stopped is not None:
@@ -257,12 +297,28 @@ class Collector(SkillExecutionMixin):
             if selected.outcome == CollectionCardSelectionOutcome.ENTERED:
                 self._last_field_card_id = card.card_id
             if selected.outcome == CollectionCardSelectionOutcome.VISUALLY_COMPLETE:
+                if look_again:
+                    self._status(
+                        "卡带完成度",
+                        f"{card.card_id}隔天再看图示仍是完成，记为本周完成",
+                    )
+                    self.progress.keep_badge_card(card.card_id)
+                    continue
                 self._status(
                     "卡带完成度",
-                    f"{card.card_id}进入前确认吸取与压制均已完成，记为本周完成",
+                    f"{card.card_id}进入前图示显示吸取与压制均已完成，先记为完成，"
+                    "之后的游戏日会再看一次图示",
                 )
-                self.progress.mark_card_complete_from_badge(card.card_id)
+                self.progress.mark_card_complete_from_badge(card.card_id, look_again=True)
+                self._badge_only.append(card.card_id)
                 continue
+            if look_again:
+                # The badges no longer say done: the earlier read was last
+                # week's picture.  Forget it and collect the card now.
+                self.task.log_warning(
+                    f"地图采集：{card.label}之前看图示记成完成，今天图示显示还没完成，现在跑。"
+                )
+                self.progress.reset_card(card.card_id)
 
             # Route (user 2026-09-28): on the last map (e.g. chapter 6's 第5层)
             # go backwards (第5层 -> walk 第6层 -> 第1层); anywhere else start
@@ -306,22 +362,52 @@ class Collector(SkillExecutionMixin):
                 current = card.targets[0]
             observed_depleted = False
             restarted = False
+            restart_failed_at = None
+            self.navigator.covered_circle_menu_route = False
             search_confirmed = False
             before_search: list[str] = []
             # Maps finished in this pass: a restart walks through them again
             # without pressing anything there.
             done_here: set[str] = set()
             battled_here: dict[str, int] = {}
+            fled_before_step = 0
             index = 0
             while index < len(order):
                 target = order[index]
                 role = CollectionMapRole(target.key)
                 arrived = self._go_to_collection_target(card, current, target)
+                if (
+                    arrived is not None
+                    and getattr(arrived, "fled_battle", False)
+                    and fled_before_step < BATTLE_REDOS_MAX
+                ):
+                    # A monster met before leaving this map (player summary
+                    # v0.3.20 2026-11-17, 第14章): run from, then clear the
+                    # map it stands on, 压制 first (Leo 2026-11-18 「撞怪後
+                    # 逃跑 然後清怪」), then go on as planned.
+                    fled_before_step += 1
+                    here_key = self.navigator.current_collection_target(card)
+                    here = next((t for t in card.targets if t.key == here_key), None)
+                    if here is not None and CollectionMapRole(here.key) is not CollectionMapRole.MAIN_AREA:
+                        battled_here[here.key] = battled_here.get(here.key, 0) + 1
+                        done_here.discard(here.key)
+                        current = here
+                        order.insert(index, here)
+                        self._status("采集进度", f"{card.card_id} 撞到怪逃跑后先清怪：{here.title}")
+                    elif here is not None:
+                        current = here
+                    continue
                 if arrived is not None and not arrived.success:
                     if CONSUMABLE_BAG_FULL_MESSAGE in arrived.message:
                         return self._bag_full_stop(card, target, completed_this_run)
                     # Never activated: the same page waits after a restart.
                     if restarted or NO_ACTIVE_TELEPORT_NOTE in arrived.message:
+                        if target.key == restart_failed_at:
+                            # The same map failed again after going back by
+                            # 艾琳: the card's retry would meet it a third
+                            # time (Leo 2026-11-11 「傳艾琳後 又認不出就不要輪迴」;
+                            # 第16章 went round for ~4 min).
+                            self.__dict__.setdefault("_no_retry_cards", set()).add(card.card_id)
                         stopped = self._skip_card(
                             card,
                             f"前往{target.title}失败（{arrived.message}）",
@@ -331,6 +417,7 @@ class Collector(SkillExecutionMixin):
                             return stopped
                         break
                     restarted = True
+                    restart_failed_at = target.key
                     self._status(
                         "采集进度",
                         f"前往{target.title}失败（{arrived.message}），经狩猎场或艾琳回主城重来",
@@ -347,6 +434,13 @@ class Collector(SkillExecutionMixin):
                         break
                     current = card.targets[0]
                     order = list(card.targets)
+                    if card.card_id in TOWN_THEN_LAST_CARD_IDS and len(order) > 2:
+                        # Leo 2026-11-11 (第16章), only on this pass after 艾琳:
+                        # an area map that still shows no circle is left by
+                        # ≡ 旅馆 and the inn's own circle, then 「從戰鬥二倒回來
+                        # 比較順」: town -> last -> back -> town.
+                        order = [order[0], *reversed(order[1:]), order[0]]
+                        self.navigator.covered_circle_menu_route = True
                     index = 0
                     continue
                 current = target
@@ -356,6 +450,37 @@ class Collector(SkillExecutionMixin):
                 used_up = self._absorb_used_up(card_id=card.card_id, map_role=role)
                 if used_up is not None:
                     return self._skill_failure(card.card_id, role.label, used_up, completed_this_run)
+                suppressed = None
+                absorb_full = self._absorb_count_full()
+                if role is not CollectionMapRole.MAIN_AREA and not absorb_full:
+                    # Leo 2026-12-05 「壓制要是最先的 可以減少遇到怪的機率」:
+                    # 压制 before 探查/吸收/召集 on every battle area.
+                    suppressed = self._suppress_first(card.card_id, role)
+                    if not suppressed.completed:
+                        left = self._leave_battle(card, role)
+                        if left == "left" and battled_here.get(target.key, 0) < BATTLE_REDOS_MAX:
+                            battled_here[target.key] = battled_here.get(target.key, 0) + 1
+                            continue
+                        if left not in ("left", "none"):
+                            stopped = self._skip_card(
+                                card, f"{role.label}压制时撞到怪进了战斗，{left}", completed_this_run
+                            )
+                            if stopped is not None:
+                                return stopped
+                            break
+                        if suppressed.depleted:
+                            return self._skill_failure(
+                                card.card_id, role.label, suppressed, completed_this_run
+                            )
+                        if left == "left":
+                            # Ran away twice already: the map is reported and
+                            # the route goes on, as after the other presses.
+                            self._note_map_problem(card, role.label, suppressed)
+                            index += 1
+                            continue
+                        # 压制 not proven: 探查/吸收/召集 still go by their own
+                        # icons (Leo 2026-10-15 「就算沒資源能吸收 也要按壓制」,
+                        # the same the other way round); the map is reported.
                 searched = self._ensure_search(map_role=role)
                 if isinstance(searched, SearchCountdownSession):
                     search_confirmed = True
@@ -386,13 +511,27 @@ class Collector(SkillExecutionMixin):
                         return stopped
                     break
                 self._status("采集进度", f"{card.card_id} {role.label}：{target.title}")
-                actions = (
-                    (ABSORB_ACTION,) if role is CollectionMapRole.MAIN_AREA else BATTLE_ACTIONS
-                )
-                if target.key in battled_here and role is not CollectionMapRole.MAIN_AREA:
-                    # Leo 2026-10-22 「逃跑完 就優先按壓制 再按其他的」「先把怪清掉」.
-                    actions = AFTER_ESCAPE_ACTIONS
+                # 压制 went first (above); a run-away's redo starts with it too
+                # (Leo 2026-10-22 「逃跑完 就優先按壓制 再按其他的」).
+                if role is CollectionMapRole.MAIN_AREA:
+                    actions = (ABSORB_ACTION,)
+                elif absorb_full:
+                    actions = ABSORB_FULL_ACTIONS
+                else:
+                    actions = AFTER_SUPPRESS_ACTIONS
                 result = self._use_actions(actions, card_id=card.card_id, map_role=role)
+                if result.completed and suppressed is not None:
+                    if not suppressed.completed:
+                        # 吸收/召集 done, 压制 not proven: not recorded done.
+                        self._note_map_problem(card, role.label, suppressed)
+                        index += 1
+                        continue
+                    # One map's presses, as when they went in one batch.
+                    result = replace(
+                        result,
+                        depleted=result.depleted or suppressed.depleted,
+                        pending_actions=suppressed.pending_actions + result.pending_actions,
+                    )
                 if not result.completed:
                     # A monster touched the character (live 2K 2026-10-22,
                     # 第14章 战斗区域2): run away and do this map again (Leo
@@ -579,7 +718,37 @@ class Collector(SkillExecutionMixin):
                 )
                 + (f"；第{skipped}章等待专用流程" if skipped else "")
                 + (f"；末图有{pending}条动作次数待后续明亮帧对账" if pending else "")
+                + self._badge_only_note()
             ),
+        )
+
+    def _badge_card_from_other_account(self, card) -> bool:
+        """A card read done from its badges after the week's first day now
+        shows both badges open: one account's card never opens again within
+        the week, so the records are another account's (GitHub issue #4; a
+        review of #619: with every recorded card read from badges, the
+        account check had nothing left to compare).  Read before entering,
+        no skill pressed.  A Monday read opening later is the game's late
+        reset (players 2026-11-16 / 11-23) and is collected as usual."""
+        if not self.progress.badge_read_after_first_day(card.card_id):
+            return False
+        for _read in range(account_check.READS_PER_CARD):
+            seen = account_check.untouched(
+                self.navigator.inspect_collection_card_completion(card.card_id)
+            )
+            if seen is not True:
+                return False
+        return True
+
+    def _badge_only_note(self) -> str:
+        """Cards taken as done from their badges alone this run, said so the
+        player knows they are looked at again (players 2026-11-16 / 11-23)."""
+        cards = getattr(self, "_badge_only", [])
+        if not cards:
+            return ""
+        return (
+            f"；{len(cards)}张卡带游戏图示显示本周已完成，没有进去跑，"
+            "之后的游戏日会再看一次图示，还没完成就会跑"
         )
 
     def _used_up_today(self) -> str:
@@ -680,16 +849,45 @@ class Collector(SkillExecutionMixin):
             yield card
             if card.card_id in retried or not self._card_left_unfinished(card):
                 continue
+            in_a_row = len(getattr(self, "_failed_in_a_row", ()))
+            if in_a_row >= CARDS_FAILED_IN_A_ROW_NO_RETRY and card.card_id in self._failed_in_a_row:
+                self._status(
+                    "采集进度", f"已经连续{in_a_row}张卡带没跑成，{card.card_id}不再马上重跑，先试下一张"
+                )
+                self.task.log_warning(
+                    f"地图采集：已经连续{in_a_row}张卡带没跑成，{card.label}不再马上重跑，先试下一张。"
+                )
+                continue
             retried.add(card.card_id)
             self._status("采集进度", f"{card.card_id}没有完成，照游戏画面再跑一次")
             self.task.log_warning(f"地图采集：{card.label}没有完成，再跑一次。")
             self._forget_card_problems(card)
             yield card
 
+    @staticmethod
+    def _card_entry_failure_reason(selected) -> str:
+        """Why a card was not entered, in the player's words.
+
+        「进不去」 means the card itself (not owned, chapter not open): it is
+        not counted as a failure and not run again.  When the card menu never
+        opened, the tool's way in failed (a popup over the recent cartridge,
+        live 4K 2026-12-05): said as it is, counted, and the card is run again
+        at the end like any other failure."""
+        message = selected.message if selected is not None else "-"
+        if message == QUICK_SWITCH_OPEN_FAILED_MESSAGE:
+            return "打不开卡带选择页（从主页点最近卡带后没看到快速切换），这次没进这张卡带"
+        if message.startswith(CARD_MENU_HOME_FAILED_PREFIX):
+            return f"{message}，这次没进这张卡带"
+        return f"进不去（{message}），可能还没有这张卡带或章节还没开"
+
     def _card_left_unfinished(self, card) -> bool:
         if card.card_id in getattr(self, "_badges_unfinished", set()):
             return True
         if card not in self._skipped_cards:
+            return False
+        if card.card_id in getattr(self, "_no_retry_cards", ()):
+            self._status("采集进度", f"{card.card_id} 回艾琳重来后同一张图还是失败，不再重跑")
+            self.task.log_warning(f"地图采集：{card.label}回艾琳重来后同一张图还是失败，不再重跑，先跑下一张。")
             return False
         reason = self._skip_reasons.get(card.card_id, "")
         # A map never activated waits the same way on the retry.
@@ -747,6 +945,7 @@ class Collector(SkillExecutionMixin):
         follow = getattr(self, "_follow_args", None)
         if follow is None or not self._another_card_follows(card, *follow):
             self._restore_skill_group()
+        self._note_failed_in_a_row(card, reason, completed_this_run)
         returned = self.navigator.return_home()
         if returned.success:
             return None
@@ -757,6 +956,21 @@ class Collector(SkillExecutionMixin):
             completed_submaps=completed_this_run,
             message=f"{card.label}跳过后回不到主页（{returned.message}），停止跑图",
         )
+
+    def _note_failed_in_a_row(self, card, reason: str, completed_this_run: int) -> int:
+        """How many different cards have now been skipped with no map done
+        since the first of them.  A card that cannot be entered (not owned,
+        chapter not open) is the account, not a fault: not counted."""
+        if reason.startswith("进不去"):
+            return len(getattr(self, "_failed_in_a_row", ()))
+        failed = getattr(self, "_failed_in_a_row", None)
+        if failed is None or getattr(self, "_done_at_last_skip", None) != completed_this_run:
+            failed = []
+        if card.card_id not in failed:
+            failed.append(card.card_id)
+        self._failed_in_a_row = failed
+        self._done_at_last_skip = completed_this_run
+        return len(failed)
 
     def _note_skip_screen(self) -> None:
         """The 问题摘要 shows where the first skipped card stopped, not the
@@ -846,6 +1060,11 @@ class Collector(SkillExecutionMixin):
             self._status("采集进度", f"{card.card_id} {role.label}：离开战斗，重做这张图")
         return left
 
+    def _absorb_count_full(self) -> bool:
+        """吸收's count on this map read full (steadily) by _absorb_used_up."""
+        count = getattr(self, "_map_absorb_count", None)
+        return count is not None and count[0] >= count[1]
+
     def _note_map_problem(self, card, stage: str, result: SkillExecutionResult) -> None:
         """A map whose press could not be confirmed: kept for the report,
         the card's route goes on."""
@@ -882,9 +1101,19 @@ class Collector(SkillExecutionMixin):
                 problem = problem.replace("技能操作失败", "技能可能已按上但没能确认")
             notes.append(f"{card.label}{problem}，其余地图照跑，没完成的下次运行再补")
         missing = [card for card in cards if card.card_id not in self._skill_skips]
+        reasons = getattr(self, "_skip_reasons", {})
+        # Circles not yet opened in the player's game lead the note, so the
+        # 状态 line, the 问题摘要 and a batch row (cut short) all start with
+        # it (Leo 2026-11-20 「傳送門沒開 要說」: a player saw only 「跑图部分流程
+        # 未完成」 and found the cause himself).
+        not_open = [
+            card for card in missing if CIRCLES_NOT_OPEN in str(reasons.get(card.card_id, ""))
+        ]
+        if not_open:
+            notes.insert(0, _circles_not_open_note(not_open, reasons))
+            missing = [card for card in missing if card not in not_open]
         if missing:
             names = _card_names(missing)
-            reasons = getattr(self, "_skip_reasons", {})
             # Cards that stopped for the same reason share one entry, so a
             # long run of skips keeps every reason inside the report's line
             # (player 2026-10-19: nine chapters skipped, the reasons of
@@ -910,7 +1139,8 @@ class Collector(SkillExecutionMixin):
         info_set = getattr(self.task, "info_set", None)
         if callable(info_set):
             skipped = _card_names(cards)
-            info_set("当前阶段", f"地图采集：{skipped}跳过，没有完成")
+            lead = f"{CIRCLES_NOT_OPEN}，" if not_open else ""
+            info_set("当前阶段", f"地图采集：{lead}{skipped}跳过，没有完成")
         # Only presses that surely did not happen fail the run; one that
         # most likely took (icon greyed) is reported, not failed.
         failed = any(card.card_id not in unconfirmed for card in cards)
@@ -993,6 +1223,22 @@ class Collector(SkillExecutionMixin):
             self.task.info_set(key, value)
         except AttributeError:
             pass
+
+
+_NOT_OPEN_MAP = re.compile(re.escape(CIRCLES_NOT_OPEN) + r"：(.+?)的传送页上")
+
+
+def _circles_not_open_note(cards, reasons: dict) -> str:
+    """「疑似未开齐地图传送阵：第1章（卢戈森林深处）、第3章（…）的传送页上没有可用
+    的传送阵…」: each card with the map whose circle is not open."""
+    places = []
+    for card in cards:
+        found = _NOT_OPEN_MAP.search(str(reasons.get(card.card_id, "")))
+        places.append(f"{card.label}（{found.group(1)}）" if found else card.label)
+    return (
+        f"{CIRCLES_NOT_OPEN}：{'、'.join(places)}的传送页上没有可用的传送阵，"
+        "请先在游戏里走到那张图开启传送阵；这些卡带这次跳过，没有完成"
+    )
 
 
 def _card_names(cards) -> str:

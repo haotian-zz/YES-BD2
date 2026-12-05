@@ -104,11 +104,17 @@ def name_of(account_id: str, known: list) -> str:
     return display_name(account)
 
 
+def _count_cards(keys) -> int:
+    from src.ui.shell import data
+
+    return data.count_cards(keys)
+
+
 def tag_text(slot: Slot) -> str:
     """The card's small line: its own items and settings, if any."""
     parts = []
     if slot.tasks is not None:
-        parts.append(tf("自选 {n} 项", n=len(slot.tasks)))
+        parts.append(tf("自选 {n} 项", n=_count_cards(slot.tasks)))
     if slot.settings:
         parts.append(t("有自己的设定"))
     return " · ".join(parts)
@@ -767,9 +773,9 @@ class SlotEditor(Floating):
 
     def _show_tasks(self) -> None:
         if self.slot.tasks is None:  # not picked yet: that 帳號's ticks
-            n = len(account_ticks(self.slot.account))
+            n = _count_cards(account_ticks(self.slot.account))
         else:
-            n = len(self.slot.tasks)
+            n = _count_cards(self.slot.tasks)
         text = tf("{n} 项", n=n)
         if self.slot.settings:
             text = f"{text} · {t('有自己的设定')}"
@@ -845,13 +851,13 @@ class ScheduleDialog(Floating):
         head.addWidget(HeroIcon("clock", 44))
         titles = vbox(None, (0, 0, 0, 0), 2)
         titles.addWidget(Text("定时启动", "h2"))
-        titles.addWidget(
-            Text(
-                "时间到自动打开游戏，跑今天还没做的。点空格或右上角 ＋ 新增，点色块修改",
-                "sub",
-                wrap=True,
-            )
-        )
+        about = t("时间到自动打开游戏，跑今天还没做的。点空格或右上角 ＋ 新增，点色块修改")
+        if len(self.known) > 1:
+            # The spacing rule rides on this line: beside four long account
+            # names it was squeezed into a column one or two words wide, and
+            # a line of its own cost the hours their room (2026-11-09).
+            about += " · " + t("同一个账号隔 1 小时，不同账号隔半小时")
+        titles.addWidget(Text(about, "sub", wrap=True))
         head.addLayout(titles, 1)
         self.master = Toggle(self.working.enabled)
         self.master.setToolTip(t("关掉就完全取消，Windows 里也不留"))
@@ -874,10 +880,6 @@ class ScheduleDialog(Floating):
                 legend.addWidget(chip)
                 self.legend.append(chip)
         legend.addStretch(1)
-        if len(self.known) > 1:
-            hint = Text("同一个账号隔 1 小时，不同账号隔半小时", "muted", wrap=True)
-            hint.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-            legend.addWidget(hint, 1)
         # Leo 2026-10-29 「加號挪到右上角」.
         self.add_button = AddButton(self._add_now)
         legend.addWidget(self.add_button, 0, Qt.AlignVCenter)
@@ -894,23 +896,41 @@ class ScheduleDialog(Floating):
         self.wake.setToolTip(t("睡眠中会被叫醒；完全关机的电脑叫不醒"))
         self.close_game = CheckBox("做完关闭游戏", self.working.close_game)
         self.shutdown = CheckBox("做完关机", self.working.shutdown)
-        self.shutdown.setToolTip(t("定时启动跑的那次，全部做完且没有失败时才会做"))
+        # A player asked (2026-11-29): 跑失败也关 shuts the PC down too, so
+        # both boxes follow the one 什么时候关 switch.
+        self.shutdown.setToolTip(t("定时启动跑的那次做完才会做，什么时候关照一键日常的设定"))
         self.close_game.setToolTip(t("定时启动跑的那次做完才会做，什么时候关照一键日常的设定"))
         # 什么时候关 right here too (Leo 2026-11-06 「排程自動日常的時候能不能
         # 也設定失敗的時候也關」): the same setting as 一键日常's window and
-        # 任务设定, shown only while 做完关闭游戏 is ticked.
+        # 任务设定, shown while 做完关闭游戏 or 做完关机 is ticked.
         from src.tasks.DailyBatchTask import CLOSE_WHEN_OPTIONS
 
         self.close_when = OptionSwitch(*CLOSE_WHEN_OPTIONS, _close_when())
-        self.close_when.setVisible(self.working.close_game)
-        self.close_game.toggled.connect(self.close_when.setVisible)
+
+        def show_when(_on=None) -> None:
+            self.close_when.setVisible(
+                self.close_game.isChecked() or self.shutdown.isChecked()
+            )
+
+        show_when()
+        self.close_game.toggled.connect(show_when)
+        self.shutdown.toggled.connect(show_when)
+        # 玩家 2026-11-16, Leo 「開啟程式就跑 和定時跑 都可以選擇」: 定时启动's
+        # own choice, a box like the others here, on PCs that have the 桌面分身.
+        from src.ui.shell import clone_flow
+
+        self.in_clone = CheckBox("在桌面分身跑", self.working.in_clone)
+        self.in_clone.setToolTip(t("定时启动时在桌面分身跑；不勾就在桌面跑"))
+        self.in_clone.setVisible(clone_flow.available())
         options = hbox(None, (0, 2, 0, 0), OPTION_GAP)
+        options.addWidget(self.in_clone)
         options.addWidget(self.wake)
+        options.addWidget(self.close_game)
+        # The switch after both boxes: it is for 关闭游戏 and 关机 alike.
         pair = hbox(None, (0, 0, 0, 0), 10)
-        pair.addWidget(self.close_game, 0, Qt.AlignVCenter)
+        pair.addWidget(self.shutdown, 0, Qt.AlignVCenter)
         pair.addWidget(self.close_when, 0, Qt.AlignVCenter)
         options.addLayout(pair)
-        options.addWidget(self.shutdown)
         options.addStretch(1)
         body.addLayout(options)
         column.addWidget(self.body, 1)
@@ -1026,6 +1046,8 @@ class ScheduleDialog(Floating):
         self.working.wake = self.wake.isChecked()
         self.working.close_game = self.close_game.isChecked()
         self.working.shutdown = self.shutdown.isChecked()
+        if not self.in_clone.isHidden():
+            self.working.in_clone = self.in_clone.isChecked()
         why = store(self.working)
         if why:
             self.message.set_text(why)

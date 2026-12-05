@@ -66,6 +66,58 @@ SHOP_UNFAVORITED_POINTS: dict[str, frozenset[int]] = {
     "E7": frozenset({5}),
 }
 
+# Favourited goods a player may drop once the bag clearly holds more than
+# cooking needs: Leo's trade sheet of 2026-11-19 (「對跑圖+跑商的玩家 購買優化
+# 事項」: 高價的 蘑菇、蝦仁、雞胸肉袋), slots checked on Leo's 繁中 shop
+# screenshots of the same day.  蘑菇 and 雞胸肉袋 on 剧情卡带 13 and 角色卡带 7
+# are already left unfavourited above.
+SHOP_SPARE_FAVORITE_POINTS: dict[str, frozenset[int]] = {
+    "S3": frozenset({3, 7}),  # 淡水虾, 蘑菇
+    "S13": frozenset({3}),  # 淡水虾
+    "S16": frozenset({1}),  # 淡水虾
+    "R1": frozenset({4}),  # 袋装鸡胸肉
+}
+
+# How many goods each cartridge sells, numbered row by row and four to a row
+# like SHOP_FAVORITE_POINTS.  Counted on the same favourites chart the table
+# above follows; the 跑商 page draws its 收藏清单 (which cells to favourite)
+# from the two tables together.
+# Leo 2026-11-14: 活动卡带 2 and 5 sell seven goods (second row has three), not
+# eight: the chart drew a lit eighth cell that is not in the shop.
+SHOP_PRODUCT_COUNTS: dict[str, int] = {
+    "S1": 7,
+    "S2": 8,
+    "S3": 13,
+    "S4": 13,
+    "S5": 8,
+    "S6": 9,
+    "S7": 9,
+    "S8": 13,
+    "S9": 8,
+    "S10": 12,
+    "S11": 10,
+    "S12": 15,
+    "S13": 13,
+    "S14": 12,
+    "S15": 9,
+    "S16": 10,
+    "S17": 10,
+    "S18": 9,
+    "S19": 9,
+    "R1": 7,
+    "R2": 8,
+    "R3": 10,
+    "R4": 8,
+    "R5": 11,
+    "R6": 11,
+    "R7": 7,
+    "E1": 7,
+    "E2": 7,
+    "E3": 10,
+    "E5": 7,
+    "E7": 8,
+}
+
 
 @dataclass(frozen=True)
 class ShopPurchaseReference:
@@ -138,11 +190,14 @@ SHOP_CARTRIDGE_LABELS: dict[str, str] = {
     "R5": "角色游戏卡5 鲁的迷宫",
     "R6": "角色游戏卡6 御剑传",
     "R7": "角色游戏卡7 合约之战",
-    "E1": "活动游戏卡1 夏日骑士",
-    "E2": "活动游戏卡2 恶梦之冬",
-    "E3": "活动游戏卡3 海滨天使",
-    "E5": "活动游戏卡5 记忆边缘",
-    "E7": "活动游戏卡7 戏水女王",
+    # 2026-12-03 game update: the 活动 cartridges are character ones now;
+    # the shop list shows them as 角色游戏卡13-17 right under 角色游戏卡7
+    # (解放版 live frame 12-03).  The ids stay E1..E7 (price list, records).
+    "E1": "角色游戏卡13 夏日骑士",
+    "E2": "角色游戏卡14 恶梦之冬",
+    "E3": "角色游戏卡15 海滨天使",
+    "E5": "角色游戏卡16 记忆边缘",
+    "E7": "角色游戏卡17 戏水女王",
 }
 
 
@@ -231,7 +286,9 @@ SHOP_CARTRIDGE_PAGES: tuple[ShopCartridgePage, ...] = (
             "E3",
             "E5",
         ),
-        confirmation_shop_ids=("E5", "R2"),
+        # R7 rather than E5 (角色游戏卡16 now): the E crops still hold the old
+        # 「活动游戏卡」 label, so E5 was never seen (解放版 live 12-03).
+        confirmation_shop_ids=("R2", "R7"),
     ),
     ShopCartridgePage(
         page_number=4,
@@ -240,6 +297,9 @@ SHOP_CARTRIDGE_PAGES: tuple[ShopCartridgePage, ...] = (
         confirmation_shop_ids=("E7",),
     ),
 )
+
+# 2026-12-03: character cartridges 13-17 are the old 活动 shops (E ids).
+SHOP_CHARACTER_EVENT_IDS: dict[str, str] = {"R13": "E1", "R14": "E2", "R15": "E3", "R16": "E5", "R17": "E7"}
 
 # 商店卡带列表从上到下为剧情→角色→活动递增，与分页表顺序一致；出售会话按
 # 此行号（从 0 起）估算滚动距离，一格滚轮约移动一行。

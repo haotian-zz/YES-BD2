@@ -25,7 +25,7 @@ except ImportError:  # pragma: no cover - CI without OCR
 from src.tasks.map_trade.models import ScreenState
 from src.tasks.map_trade.navigator import Navigator
 from src.tasks.map_trade.vision import Vision
-from src.utils import known_popups
+from src.utils import field_battle, known_popups, title_screen
 
 FIXTURES = Path(__file__).parent / "fixtures"
 MANIFEST = FIXTURES / "pages.json"
@@ -53,12 +53,21 @@ TRADE_STATES = {
     # The 珍藏集 page and the quick-switch bar both show the 剧情游戏卡 tab.
     "card_collection": ScreenState.CARD_MENU,
     "quick_switch_bar": ScreenState.CARD_MENU,
+    # The BROWN DUST II logo after a login tap (live 2K 2026-11-09).
+    "loading": ScreenState.LOADING,
 }
 
 # name -> (check, the pages it says yes on)
 CHECKS = {
     "主页": (lambda nav, frame: nav._home_confirmation_signals(frame)[0], {"home"}),
     "商人菜单": (lambda nav, frame: nav._merchant_menu_in_frame(frame), {"merchant_menu"}),
+    # Going home from the shop presses its back after only this look (and
+    # the merchant menu above): Leo's 2K run 2026-12-04 spent 12 s on the
+    # full classify, twice, before that press.
+    "商店页": (
+        lambda nav, frame: nav._shop_page_in_frame(frame),
+        {"shop", "price_list"},
+    ),
     # His 「洛兹 欢迎光临!」 on the open menu reads as the prompt too, so
     # 「beside him on the field」 is the prompt with the menu closed.
     "商人互动按钮": (
@@ -91,6 +100,14 @@ CHECKS = {
         lambda nav, frame: known_popups.is_battle_menu(nav.task.ocr(frame=frame)),
         {"battle_pause_menu"},
     ),
+    # A won stage battle's 「返回」 (beside 「重新挑战」) is pressed wherever a
+    # popup is closed, the way home too (player summary v0.5.7 2026-12-05,
+    # 繁中: back, H and Esc did nothing there for two minutes).  Never on a
+    # DEFEAT screen.
+    "战斗胜利结算的返回": (
+        lambda nav, frame: _win_back(nav.task.ocr(frame=frame)),
+        {"battle_result_win"},
+    ),
     # Only its lone 确认 is pressed (「当前并非赛季。，error:100019」 over a
     # 镜中之战 battle, player report v0.2.26 2026-11-01 23:00).
     "服务器提示": (
@@ -112,11 +129,109 @@ CHECKS = {
         lambda nav, frame: _channel_dialog(nav, frame),
         {"square_hud_hidden"},
     ),
+    # A notice over 主页 gets its blank spot tapped; a page drawn over the
+    # dimmed 主页 (通行证) reads the same home signs through the dimming but
+    # carries its title at the top left (player 4K v0.4.1 2026-11-19: 10
+    # taps, never the back arrow).  No picture of a notice over 主页 that
+    # reads the home signs yet: it may say yes on none of these.
+    "主页上的公告": (lambda nav, frame: _notice_over_home(nav, frame), set()),
     "抽卡结果页": (
         lambda nav, frame: _gacha_result(nav, frame),
         {"gacha_result"},
     ),
+    # The login's title, also with TOUCH TO START hidden (YES-BD2 #75): its
+    # blank upper middle is tapped only there; recovery hands it to the login.
+    "标题画面": (
+        lambda nav, frame: title_screen.shown(nav.task.ocr(frame=frame), frame.shape),
+        {"title", "title_starting"},
+    ),
+    # While 「啟動遊戲中」 shows nothing is tapped.
+    "启动游戏中": (
+        lambda nav, frame: title_screen.still_starting(nav.task.ocr(frame=frame)),
+        {"title_starting"},
+    ),
+    # 推剧情 presses F2 only on the story's F1/F2/F3 row, now told by its key
+    # caps' letters too (a player 2026-11-09: bright maps were not known).
+    "剧情跳过列": (
+        lambda nav, frame: _story_row(frame),
+        {"story_scene"},
+    ),
+    # 推剧情 keeps pressing Enter on black narration with no F1/F2/F3 row, by
+    # its middle lines (player 2026-12-04 「黑色背景纯文字的画面…卡住不动」).
+    "剧情黑底旁白": (
+        lambda nav, frame: _story_narration(nav, frame),
+        {"story_narration"},
+    ),
+    # 快速狩猎 presses ☰ once more only while no 「XX 设置」 title reads, over
+    # both window heights (player 1080p v0.5.0 2026-12-03: the short
+    # 哥布林遗迹 window was taken for 「没看到」).
+    "快速狩猎设置窗口": (
+        lambda nav, frame: _settle_window(nav, frame),
+        {"settle_hunt_menu"},
+    ),
+    # Its title not read (player v0.5.6 12-04): the window's grey edges with
+    # two 难度 tab words inside.
+    "快速狩猎设置窗口（边框和难度）": (
+        lambda nav, frame: _settle_window(nav, frame, by_tabs=True),
+        {"settle_hunt_menu"},
+    ),
 }
+
+
+def _settle_window(nav, frame, by_tabs=False):
+    from src.tasks import settle_quick_hunt as sqh
+
+    height, width = frame.shape[:2]
+    sx, sy = 1920 / width, 1080 / height
+    x0, y0, w, h = sqh.SETTINGS_TITLE_ROI
+    boxes = []
+    for box in nav.task.ocr(frame=frame):
+        x, y = float(box.x) * sx, float(box.y) * sy
+        if x0 <= x and x + float(box.width) * sx <= x0 + w and y0 <= y and y + float(box.height) * sy <= y0 + h:
+            boxes.append(SimpleNamespace(name=box.name, x=x, y=y, width=box.width * sx, height=box.height * sy))
+    if by_tabs:
+        return sqh.settings_window_by_tabs(frame, boxes) is not None
+    return sqh.settings_title(boxes) is not None
+
+
+def _notice_over_home(nav, frame):
+    from src.utils.home_confirmation import (
+        HOME_LEFT_COLUMN_REQUIRED_HITS,
+        PAGE_TITLE_RELATIVE_ROI,
+        home_temporary_announcement_detected,
+        page_title_shown,
+    )
+    from src.tasks.map_trade.navigator import HOME_DIMMED_P95_THRESHOLD
+
+    _confirmed, left_hits, p95, gacha = nav._home_confirmation_signals(frame)
+    if not home_temporary_announcement_detected(
+        left_hits=left_hits,
+        required_left_hits=HOME_LEFT_COLUMN_REQUIRED_HITS,
+        brightness=p95,
+        brightness_threshold=HOME_DIMMED_P95_THRESHOLD,
+        gacha_ocr_text=gacha,
+    ):
+        return False
+    title = nav.vision.ocr_text(frame, "页面标题", relative_roi=PAGE_TITLE_RELATIVE_ROI)
+    return not page_title_shown(title)
+
+
+def _story_row(frame):
+    from src.tasks.main_story import screen
+
+    return screen.skip_row(screen.to_1080(frame))[0]
+
+
+def _story_narration(nav, frame):
+    from src.tasks.main_story import screen
+
+    # Its two cues as 推剧情 reads them on black: the ◇ or the middle lines.
+    small = screen.to_1080(frame)
+    if not screen.dark(small):
+        return False
+    if screen.picture_seen(small, screen.Kind.DIALOG)[0]:
+        return True
+    return screen.read(small, nav.task.ocr(frame=small)).why.startswith(screen.NARRATION_WHY)
 
 
 def _channel_button(nav, frame):
@@ -144,6 +259,11 @@ def _trader(nav):
     trader = object.__new__(Trader)
     trader.task, trader.vision = nav.task, nav.vision
     return trader
+
+
+def _win_back(boxes) -> bool:
+    button = field_battle.leave_button(boxes)
+    return button is not None and "返回" in str(getattr(button, "name", ""))
 
 
 def navigator_with_real_ocr():

@@ -10,14 +10,13 @@ from ok import BaseTask
 from ok.task.exceptions import FinishedException, TaskDisabledException
 from qfluentwidgets import FluentIcon
 
-from src.tasks import problem_report, run_report, setup_check, weekly_ticks
+from src.tasks import failure_reason, problem_report, run_report, setup_check, weekly_ticks
 from src.tasks.AffinityTalkTask import AffinityTalkTask
 from src.tasks.CraftGearTask import CraftGearTask
 from src.tasks.DailyTask import DailyTask
 from src.tasks.DoomBookTask import DoomBookTask
 from src.tasks.EventBattleTask import EventBattleTask
 from src.tasks.EventRewardTask import EventRewardTask
-from src.tasks.FreeGachaTask import FreeGachaTask
 from src.tasks.GluTalkTask import GluTalkTask
 from src.tasks.GearTasks import DailyRefineTask
 from src.tasks.JunkGearTask import AFTER_GACHA_KEY, JunkGearTask
@@ -27,7 +26,6 @@ from src.tasks.MapTradeTask import MapTradeTask
 from src.tasks.PVPTask import PVPTask
 from src.tasks.QuickHuntTask import QuickHuntTask
 from src.tasks.RedemptionTowerTask import RedemptionTowerTask
-from src.tasks.RestaurantTask import RestaurantStoneTask
 from src.tasks.RewardClaimTasks import (
     AchievementRewardTask,
     ClearPackRewardTask,
@@ -37,13 +35,11 @@ from src.tasks.RewardClaimTasks import (
     VoteRewardTask,
 )
 from src.tasks.run_history import day_start_ts
-from src.tasks.SquareGoddessTask import SquareGoddessTask
 from src.tasks.TalentStarUpTask import TalentStarUpTask
 from src.tasks.task_notifications import (
     log_task_completion,
     suppress_task_completion_notifications,
 )
-from src.tasks.WeeklyTasks import ArcadeBrowseTask, HomePopularityTask
 from src.utils import game_process, game_size, keep_awake, scheduled_start
 from src.utils.press_confirm import wait_for
 
@@ -65,6 +61,28 @@ CLOSE_GAME_WHEN_KEY = "关闭游戏时机"
 CLOSE_WHEN_CLEAN = "全部成功才关"
 CLOSE_WHEN_ALWAYS = "跑失败也关"
 CLOSE_WHEN_OPTIONS = (CLOSE_WHEN_CLEAN, CLOSE_WHEN_ALWAYS)
+# Leo 2026-11-08 「桌面分身完成日常后自动关闭桌面分身」: a run in the 桌面分身
+# ends the clone (game and tool with it) when done; same 什么时候关 choice.
+# Off by default; does nothing for a run on the player's own desktop.
+CLOSE_CLONE_KEY = "完成日常后关闭分身"
+# Leo 2026-11-08 「像玩家直接關閉視窗那樣 關遊戲 或是 在桌面程式端重開」: the
+# same two ways the clone window's X offers.
+CLOSE_CLONE_HOW_KEY = "关闭分身方式"
+# A player asked (2026-11-16, Leo forwarded it): 打开就自动跑日常 can run in
+# the 桌面分身 instead of on the player's own desktop.  Shown on 首页 under the
+# box; 定时启动 has its own choice (scheduled_start.Settings.in_clone).
+AUTO_WHERE_KEY = "打开就跑在哪"
+AUTO_WHERE_HERE = "在桌面跑"
+AUTO_WHERE_CLONE = "在桌面分身跑"
+AUTO_WHERE_OPTIONS = (AUTO_WHERE_HERE, AUTO_WHERE_CLONE)
+# Shown first on the 桌面分身 window's switch: the clone is left open.
+CLOSE_CLONE_KEEP = "不关"
+CLOSE_CLONE_JUST = "关闭游戏"
+CLOSE_CLONE_MOVE = "在桌面重开"
+CLOSE_CLONE_HOW_OPTIONS = (CLOSE_CLONE_JUST, CLOSE_CLONE_MOVE)
+CLOSE_CLONE_NOTE = "跑完了，照设定关闭桌面分身"
+# The 结算 report and the 跑完通知 go out first.
+CLOSE_CLONE_DELAY_SECONDS = 5.0
 # 跑完通知 (设置 page) shown once to players from before it (Leo 2026-10-22
 # 「用戶引導甚麼的 都要做好」); new installs are not asked.
 RUN_NOTIFY_NOTICE_KEY = "_跑完通知新设定提示"
@@ -120,6 +138,11 @@ def _schedule_system_shutdown(seconds: int) -> bool:
     return result.returncode == 0
 
 
+# A stuck reason names the step and what it waited for (「在活动页（挑战战斗15：
+# 准备快速战斗） 10 秒没走到下一步…」): longer than a 状态 tail.
+FAILURE_NOTE_WHY_CHARS = 80
+
+
 def failure_note(task) -> str:
     """Why a child returned False, in a few words for the summary page.
 
@@ -137,8 +160,12 @@ def failure_note(task) -> str:
         if text.startswith(prefix):
             text = text[len(prefix):]
     text = text.strip()
-    if text in {"", "失败", "结束", "完成", "中止", "启动"}:
-        return "没有做完"
+    if text in {"", "失败", "结束", "完成", "中止", "启动"} or failure_reason.started_only(text, name):
+        # 状态 still says only that it started (a stuck watch ended the run,
+        # player v0.3.23 2026-11-17 「启动活动每日战斗，已回主页」): the reason
+        # the run noted is what the summary needs.
+        why = str(getattr(task, "_why", "") or "").strip().rstrip("。.")
+        return why[:FAILURE_NOTE_WHY_CHARS] if why else "没有做完"
     return text[:40]
 
 
@@ -150,41 +177,64 @@ class DailyBatchChild:
     weekly: bool = False
 
 
-GACHA_CHILD_KEY = "免费抽抽乐"
+# The item whose 一键进行 does the free 抽抽乐 (Leo 12-03 「我用了新帳號測試了
+# 點一鍵進行 也會抽抽樂 所以抽抽樂也可以移除了」): 爛装 after it looks at the
+# new 「!」 gear first.
+GACHA_CHILD_KEY = "快速狩猎"
+GUILD_CHILD_KEY = "公会、小屋、酒馆"
+# DailyTask's 每日结算 steps, never run by the 公会签到 card (一键进行 does them).
+GUILD_SETTLE_STEPS = ("执行一键收菜", "执行游戏内容奖励")
 
 DAILY_BATCH_CHILDREN = (
-    DailyBatchChild("公会、小屋、酒馆", DailyTask),
-    DailyBatchChild("领取常客圣石", RestaurantStoneTask),
-    DailyBatchChild("快速狩猎", QuickHuntTask),
-    DailyBatchChild(GACHA_CHILD_KEY, FreeGachaTask),
-    DailyBatchChild("爛装强化分解", JunkGearTask),
-    DailyBatchChild("每日精炼一次", DailyRefineTask),
-    # 镜中之战 first, where the "!" followers usually get sent away; then the
-    # square, and 跑商 at the square's merchant right after, so the recent
-    # cartridge is already the square (Leo 2026-10-20).
+    # Order (Leo 2026-12-03 「你沒有抽抽樂 怎麼強化分解爛裝」, then 「每日結算
+    # 先好了 而且你怎麼又把爛裝分解排在抽抽樂前面」): the 每日结算 card first
+    # (快速狩猎's 一键进行 with the free 抽抽乐) and 公会签到, so the gear it
+    # gives is
+    # there for 爛装 later; then the battles, 爛装 on all that gear, 精炼 on
+    # what it gave, the other mission items, and 任务奖励 (the card's last
+    # item) after all of them so every mission of the run is claimed; then
+    # 通行证 (it needs the missions claimed), mail, 活动, and the map run.
+    # 快速狩猎's 一键进行 also does both 免费抽抽乐 rows, 收菜, 任务奖励 and
+    # 游戏内容奖励 in one press (the old 抽抽乐 item is gone); the 每日结算
+    # items after it press whatever row is still lit.
+    DailyBatchChild(GACHA_CHILD_KEY, QuickHuntTask),
+    # 2026-12-03 game update: 每日结算's 游戏内容奖励 hands out the 派遣 and
+    # 广场女神像 rewards, so the square walk is gone from the daily run (Leo
+    # 12-03 「所以以後不用等小精靈派遣 也不用去領女神像了」); 广场女神像
+    # stays as a task of its own.  一键进行 does 收菜, 内容奖励 and 常客 too
+    # (Leo 12-03 「裡面的 公會酒館 常客 已經可以都拿掉了」): 常客圣石 is no
+    # longer an item, and 公会、小屋、酒馆 is its own small card 公会签到,
+    # on by default, outside 每日结算 (「把工會簽到拆出來一個小卡 預設打開」).
+    DailyBatchChild(GUILD_CHILD_KEY, DailyTask),
     DailyBatchChild("自动PVP", PVPTask),
-    DailyBatchChild("广场女神像", SquareGoddessTask),
-    DailyBatchChild("跑商", MapTradeTask),
-    # 2026-10-24: 料理/砍价 fill their talents in 跑商, the map run the
-    # rest; star up the full ones the scripts use (user: only those).
-    DailyBatchChild("天赋升星", TalentStarUpTask),
     DailyBatchChild("活动每日战斗", EventBattleTask),
     # 恶魔城 救赎之塔 快速战斗 (Leo 2026-10-21).
     DailyBatchChild("救赎之塔", RedemptionTowerTask),
+    # 周常 run with the daily ones and are skipped once done this week (Leo
+    # 2026-10-09, YES-BD2 issue #1: no separate 一键完成周常).
+    DailyBatchChild("末日之书", DoomBookTask, weekly=True),
+    # On the gear the 抽抽乐 and the battles above just gave.
+    DailyBatchChild("爛装强化分解", JunkGearTask),
+    # After 爛装: refines with what the dismantling gave.  Out of the daily run
+    # on 12-03 (Leo 「現在不需要每日精煉了」), back on 12-04 (Leo 「然後把每日
+    # 煉製加回來」).
+    DailyBatchChild("每日精炼一次", DailyRefineTask),
+    # After 爛装, so the gear just made is never dismantled.
+    DailyBatchChild("制作装备", CraftGearTask, weekly=True),
     # Leo 2026-10-21: LV20 costumes talked up to 15/15, three talks a day below.
     DailyBatchChild("亲密度谈心", AffinityTalkTask),
     # User 2026-11-06: the 3 free 格鲁TALK encounters, people below Lv10, the
     # highest first (50 钻石 a level).
     DailyBatchChild("格鲁TALK相遇", GluTalkTask),
-    # 周常 run with the daily ones and are skipped once done this week (Leo
-    # 2026-10-09, YES-BD2 issue #1: no separate 一键完成周常).  Before the
-    # rewards, so the weekly missions they finish are claimed in the same run.
-    DailyBatchChild("浏览街机菜单", ArcadeBrowseTask, weekly=True),
-    DailyBatchChild("小屋增加人气", HomePopularityTask, weekly=True),
-    DailyBatchChild("制作装备", CraftGearTask, weekly=True),
-    DailyBatchChild("末日之书", DoomBookTask, weekly=True),
-    # 收尾：先领任务奖励，再领通行证（通行证任务依赖每日任务完成数），再收邮件。
+    # 料理 in 跑商 is a weekly mission (12-03 notice), so before 任务奖励.
+    DailyBatchChild("跑商", MapTradeTask),
+    # 2026-10-24: 料理/砍价 fill their talents in 跑商, the map run the
+    # rest; star up the full ones the scripts use (user: only those).
+    DailyBatchChild("天赋升星", TalentStarUpTask),
+    # 每日结算's last item, kept at the end: missions everything above
+    # finished (镜中之战, 料理, 公会签到 ...) are claimed here.
     DailyBatchChild("领取任务奖励", MissionRewardTask),
+    # 收尾：通行证（通行证任务依赖每日任务完成数），再收邮件。
     DailyBatchChild("领取通行证", PassRewardTask),
     # 2026-10-24: the free 100 钻石 of each cleared card come by mail.
     DailyBatchChild("领取通关礼包", ClearPackRewardTask),
@@ -193,18 +243,28 @@ DAILY_BATCH_CHILDREN = (
     DailyBatchChild("领取成就奖励", AchievementRewardTask),
     # Red-badged 活动 pages after the mail (Leo 2026-10-03), before the long map run.
     DailyBatchChild("领取活动奖励", EventRewardTask),
-    # 人气投票 (2026-12-03 to about 12-30, upstream b9a151a): claim the voting-ticket
-    # missions; ends at once when the home screen has no 人气投票 icon.
-    DailyBatchChild("领取人气投票", VoteRewardTask),
     # Weekly progress, spread over the days: at most 7 cards a day.  Last of
     # all, after the mail (Leo 2026-10-03), so the long run never holds up
     # the daily rewards.
+    # 人气投票 (12-03 to about 12-30, Leo 「最後面多一個人氣投票 … 只要點領取就好」):
+    # its 投票券任务 count today's missions, 镜中之战 and 料理, so after all
+    # the daily items; before the long map run, which it does not need.  It
+    # ends at once when the home screen has no 人气投票 icon any more.
+    DailyBatchChild("领取人气投票", VoteRewardTask),
     DailyBatchChild("每周跑图", MapCollectionTask),
 )
 
 # 每周跑图 runs last by default; the player can move it to the front on 首页
 # (Leo 2026-10-21), so the long map run goes first instead.
 MAP_CHILD_KEY = "每周跑图"
+# 镜中之战 in 背景模式 (Leo 2026-12-05) goes on at 主页 while the next items
+# run.  Before these items (they count today's 镜中之战 once it is finished)
+# and at the end, one look: its result is opened only when the icon says 完成
+# (Leo 「要看到完成才點開 不然都不用管」); nothing is waited for.
+PVP_FINISH_BEFORE_KEYS = ("领取任务奖励", "领取人气投票")
+# The 每日结算 card's items (src.ui.shell.data.SETTLE_PARTS): one switch.
+SETTLE_CHILD_KEYS = (GACHA_CHILD_KEY, "领取任务奖励")
+VOTE_CHILD_KEY = "领取人气投票"
 MAP_FIRST_KEY = "每周跑图最先跑"
 
 
@@ -243,8 +303,8 @@ class ChildBatchTask(BaseTask):
         super().__init__(*args, **kwargs)
         self.name = self.batch_label
         self.description = (
-            "按顺序执行已开启的公会、小屋、酒馆、常客圣石、快速狩猎、抽抽乐、烂装分解、精炼、"
-            "PVP、广场、跑商、活动战斗、救赎之塔、本周还没做的周常，最后领取任务奖励、通行证和邮件。"
+            "按顺序执行已开启的每日结算（快速狩猎和一键进行，抽抽乐、收菜、常客一起领）、公会签到、PVP、活动战斗、救赎之塔、"
+            "末日之书、烂装分解、精炼、制作装备、谈心、跑商，再领任务奖励、通行证和邮件。"
         )
         self.icon = FluentIcon.COMPLETED
         self.group_name = "日常/周常"
@@ -259,6 +319,8 @@ class ChildBatchTask(BaseTask):
                 "失败后继续": True,
                 CLOSE_GAME_KEY: False,
                 CLOSE_GAME_WHEN_KEY: CLOSE_WHEN_CLEAN,
+                CLOSE_CLONE_KEY: False,
+                CLOSE_CLONE_HOW_KEY: CLOSE_CLONE_JUST,
                 "完成日常后自动关机": False,
                 CLOSE_GAME_NOTICE_KEY: False,
                 NEW_DAILIES_NOTICE_KEY: False,
@@ -267,6 +329,7 @@ class ChildBatchTask(BaseTask):
                 STATUS_BAR_NOTICE_KEY: False,
                 # Ticked on 首页 (src/ui/shell/autorun.py, Leo 2026-10-09).
                 "打开工具时自动开始": False,
+                AUTO_WHERE_KEY: AUTO_WHERE_HERE,
                 **{key: True for key in child_keys},
             }
         )
@@ -277,13 +340,23 @@ class ChildBatchTask(BaseTask):
                     "成功回到主页就继续执行后面的子任务；回不到主页才停止。"
                 ),
                 CLOSE_GAME_KEY: "一键完成日常跑完后关闭游戏。",
+                CLOSE_CLONE_KEY: (
+                    "在桌面分身里跑时，跑完关掉桌面分身（分身里的游戏和工具一起关）；"
+                    "在自己桌面跑时不做。什么时候关照上面的选择。"
+                ),
+                CLOSE_CLONE_HOW_KEY: (
+                    "关闭游戏：分身和游戏一起关。"
+                    "在桌面重开：关掉分身后在你的桌面打开游戏。"
+                ),
                 CLOSE_GAME_WHEN_KEY: (
                     "全部成功才关：没有任何一项跑失败、且全部已启用子任务今日均已完成才关。"
                     "跑失败也关：跑完就关，有项目跑失败或中途出错停下也关。"
+                    "关闭游戏、关闭分身、自动关机都照这个。"
                 ),
                 "完成日常后自动关机": (
-                    "一键完成日常运行成功且全部已启用子任务今日均已完成"
-                    "（含运行前就已完成的项目）后，60 秒倒计时自动关机；"
+                    "跑完后 60 秒倒计时自动关机，什么时候关照上面的选择："
+                    "全部成功才关是没有失败且全部已启用子任务今日均已完成"
+                    "（含运行前就已完成的项目）；跑失败也关是有项目失败也关机。"
                     "期间在系统命令行执行 shutdown /a 可取消。"
                 ),
                 "打开工具时自动开始": (
@@ -301,6 +374,14 @@ class ChildBatchTask(BaseTask):
                 CLOSE_GAME_WHEN_KEY: {
                     "type": "drop_down",
                     "options": list(CLOSE_WHEN_OPTIONS),
+                },
+                CLOSE_CLONE_HOW_KEY: {
+                    "type": "drop_down",
+                    "options": list(CLOSE_CLONE_HOW_OPTIONS),
+                },
+                AUTO_WHERE_KEY: {
+                    "type": "drop_down",
+                    "options": list(AUTO_WHERE_OPTIONS),
                 },
             }
         )
@@ -496,16 +577,21 @@ class ChildBatchTask(BaseTask):
             self._slot_settings = scheduled_start.take_run_settings() if mine else {}
         self._run_mode = run_mode
         self._resuming_after_crash = False
+        self._end_clone_after_run = False
         # No 「允许一键运行」 (启用) switch any more (player 2026-11-05, Leo
         # 「直接移除他」): saved off, every press ended at once with nothing
         # run and no word why.  Pressing the button is the permission.
 
         # Once for the whole batch: the children then find a fixed size, or a
-        # notice still within its gap.
-        game_size.fix_or_warn(self)
+        # notice still within its gap.  The window is put back as it was when
+        # the batch ends (player 2026-11-27).
         # The 问题摘要 record of the whole batch; its children's problems go in it.
         # ok-script's display request is given back however the run ends.
-        with problem_report.run_scope(self), keep_awake.released_after(True):
+        with (
+            game_size.fixed_for_run(self),
+            problem_report.run_scope(self),
+            keep_awake.released_after(True),
+        ):
             # The 跑完的结算 page reads this report; it is saved however the run
             # ends (Stop and errors included).
             self._begin_report(run_mode)
@@ -529,16 +615,38 @@ class ChildBatchTask(BaseTask):
                 # The tool itself broke off (Leo 2026-11-02 「跑程式失敗」):
                 # 跑失败也关 still closes the game before the error goes on.
                 self._maybe_close_game_after_failures()
+                self._maybe_shutdown_after_failures()
+                self._plan_close_clone(clean=False)
                 raise
             finally:
                 run_report.finish(self._report_ended)
+                self._close_clone_if_planned()
 
     def _ticked(self, key: str) -> bool:
         """This run does ``key``: the 定时启动 slot's own list, else the tick."""
+        if key == VOTE_CHILD_KEY and self._vote_over():
+            return False  # the event is over; its card is gone too
         slot = getattr(self, "_slot_ticks", None)
+        if key in SETTLE_CHILD_KEYS:
+            # One switch for the 每日结算 card: 一键进行 needs every row (Leo
+            # 2026-12-03 「沒有全開 就不能點一鍵了」).  An item switched off
+            # alone before that (old config, old slot list) runs with the rest.
+            if slot is not None:
+                return any(part in slot for part in SETTLE_CHILD_KEYS)
+            return any(bool(self.config.get(part, True)) for part in SETTLE_CHILD_KEYS)
         if slot is not None:
             return key in slot
         return bool(self.config.get(key, True))
+
+    def _vote_over(self) -> bool:
+        for child in self.child_tasks:
+            if child.config_key == VOTE_CHILD_KEY:
+                try:
+                    task = self._child_task(child.task_class)
+                    return bool(task is not None and task.event_over())
+                except Exception:
+                    return False
+        return False
 
     def _setup_stops(self) -> bool:
         """One look at the game's settings before the first item (差異化點子 5).
@@ -630,13 +738,11 @@ class ChildBatchTask(BaseTask):
         failed: list[str] = []
         skipped: list[str] = []
         stop_remaining = False
-        # The child that ran last and whether it finished (爛装强化分解 right
-        # after a finished 抽抽乐 looks at the new 「!」 items first).
-        last_ran: tuple[str, bool] | None = None
         # Each child's own finish time: run_history stamps children with it,
         # not with the batch's end (a child done at 07:58 is yesterday's).
         self._child_finished: dict[str, float] = {}
         self._child_started: dict[str, float] = {}
+        self._gacha_finished: set[str] = set()  # GACHA_CHILD_KEY once it finished
         self._title_screen_hit = False
         self._game_crashed = False
         # 闪退 is only told when the game ran at the start: a game that was not
@@ -743,6 +849,8 @@ class ChildBatchTask(BaseTask):
                 run_report.row_ended(child.config_key, run_report.SKIP, self._stopped_note())
                 continue
 
+            if child.config_key in PVP_FINISH_BEFORE_KEYS:
+                self._finish_background_pvp(f"{child.config_key}之前")
             self.info_set("当前子任务", child.config_key)
             self.log_info(f"{self.batch_label}：开始 {child.config_key}。")
             self._child_started[child.config_key] = time.time()
@@ -760,14 +868,22 @@ class ChildBatchTask(BaseTask):
                 own = (getattr(self, "_slot_settings", None) or {}).get(child.config_key) or {}
                 overlay = {**own, ONLY_INCOMPLETE_KEY: only_incomplete}
                 if child.task_class is JunkGearTask:
-                    overlay[AFTER_GACHA_KEY] = last_ran == (GACHA_CHILD_KEY, True)
+                    # 一键进行 (抽抽乐) finished earlier in this run (not
+                    # right before: the battles' gear comes in between, all
+                    # of it marked 「!」 as new too).
+                    overlay[AFTER_GACHA_KEY] = GACHA_CHILD_KEY in self._gacha_finished
+                if child.config_key == GUILD_CHILD_KEY:
+                    # The card is 公会签到 only, nothing on 每日结算 (Leo
+                    # 2026-12-03 「不要跑在每日結算裡面 因為他們是不同東西」).
+                    overlay["执行公会签到"] = True
+                    overlay.update({key: False for key in GUILD_SETTLE_STEPS})
                 task.config = ChainMap(overlay, original_config or {})
                 task.info_clear()
                 task.done_already_note = ""
-                last_ran = (child.config_key, False)
                 with suppress_task_completion_notifications(task):
                     child_ok = bool(task.run())
-                    last_ran = (child.config_key, child_ok)
+                    if child_ok and child.config_key == GACHA_CHILD_KEY:
+                        self._gacha_finished.add(GACHA_CHILD_KEY)
                     self._raise_if_stopped()
                     self._child_finished[child.config_key] = time.time()
                     already = child_ok and getattr(task, "done_already_note", "")
@@ -829,10 +945,15 @@ class ChildBatchTask(BaseTask):
                 self.executor.reset_scene(check_enabled=False)
 
         self.info_set("当前子任务", "-")
+        if not self._game_crashed and not self._game_closed():
+            # Opens a finished 重复战斗's result; one still running is left.
+            self._finish_background_pvp(f"{self.batch_label}结束前")
         publish_outcome()
         if self._game_crashed:
             # The status says whether the game is being opened again.
             self._report_ended = run_report.ENDED_ABORTED
+            # 一直闪退、不再重开时这次就结束了：跑失败也关照样关机（游戏已经没了）。
+            self._maybe_shutdown_after_failures()
             return False
         if failed:
             # 中止 only when the batch really stopped early; with 失败后继续 it
@@ -844,6 +965,8 @@ class ChildBatchTask(BaseTask):
                 self.info_set("状态", f"{self.batch_label}完成（{len(failed)}项失败）。")
                 self._report_ended = run_report.ENDED_FAILED
             self._maybe_close_game_after_failures()
+            self._maybe_shutdown_after_failures()
+            self._plan_close_clone(clean=False)
             return False
 
         self.info_set("状态", f"{self.batch_label}完成。")
@@ -854,6 +977,7 @@ class ChildBatchTask(BaseTask):
         )
         self._maybe_close_game_after_daily(completed, pre_completed)
         self._maybe_shutdown_after_daily(completed, pre_completed)
+        self._plan_close_clone(True, completed, pre_completed)
         return True
 
     period_done_note = "今天已经做完"
@@ -902,6 +1026,21 @@ class ChildBatchTask(BaseTask):
             if type(task) is task_class:
                 return task
         return executor.get_task_by_class(task_class)
+
+    def _finish_background_pvp(self, why: str) -> None:
+        """镜中之战 started in 背景模式 this run: open and close its result if
+        主页 shows it 完成, else leave it.  Never fails the run."""
+        task = self._child_task(PVPTask)
+        if task is None or not getattr(task, "background_pending", False):
+            return
+        self.info_set("当前子任务", "镜中之战（后台结果）")
+        try:
+            task.finish_background_battle(why)
+        except (TaskDisabledException, FinishedException):
+            raise
+        except Exception as exc:
+            self._raise_if_stopped()
+            self.log_error(f"{self.batch_label}：收镜中之战后台结果出错。", exc)
 
     def _raise_if_stopped(self) -> None:
         """Honour Stop even when a child swallowed it.
@@ -1181,6 +1320,9 @@ class ChildBatchTask(BaseTask):
             run_report.set_notice(CLOSE_GAME_AFTER_FAIL_NOTE)
 
     def _close_game(self, failed_note: str) -> bool:
+        # The window the run resized goes back first: the game keeps the
+        # size it closes at for its next start (player 2026-11-27).
+        game_size.give_back_now(self)
         try:
             closed = game_process.close_game()
         except Exception as exc:
@@ -1190,6 +1332,71 @@ class ChildBatchTask(BaseTask):
             self.log_warning(f"{self.batch_label}：{failed_note}。")
             run_report.set_notice(failed_note)
         return closed
+
+    def _plan_close_clone(
+        self,
+        clean: bool,
+        completed: list[str] | tuple[str, ...] = (),
+        pre_completed: list[str] | tuple[str, ...] = (),
+    ) -> None:
+        """做完关闭分身: marks this run to end the 桌面分身 once its report is
+        saved (_close_clone_if_planned).  Same rules as 做完关闭游戏: with
+        全部成功才关 only a clean run with every ticked item done; with
+        跑失败也关 also after failures, but never before a re-login that runs
+        on, nor after the player's own Stop (that path never gets here)."""
+        if not getattr(self, "config", None) or not self.config.get(CLOSE_CLONE_KEY, False):
+            return
+        from src.utils import clone_desktop
+
+        if not clone_desktop.in_clone():
+            return
+        if clean:
+            if not self._close_even_after_failure() and not self._all_done_today(
+                list(completed), pre_completed, "关闭分身"
+            ):
+                return
+        else:
+            if not self._close_even_after_failure():
+                self.log_info(f"{self.batch_label}：有几项失败，设定是全部成功才关，不关闭分身。")
+                return
+            if self._resume_after_login_set():
+                self.log_info(f"{self.batch_label}：重新登录后还要接着跑，先不关闭分身。")
+                return
+        if self._others_in_line("关闭分身"):
+            return
+        self._end_clone_after_run = True
+        self.log_info(f"{self.batch_label}：{CLOSE_CLONE_NOTE}。")
+        run_report.set_notice(CLOSE_CLONE_NOTE)
+
+    def _close_clone_if_planned(self) -> None:
+        if not getattr(self, "_end_clone_after_run", False):
+            return
+        self._end_clone_after_run = False
+        import threading
+
+        threading.Thread(target=self._end_clone, name="close-clone", daemon=True).start()
+
+    def _end_clone(self) -> None:
+        from src.utils import clone_desktop
+
+        time.sleep(CLOSE_CLONE_DELAY_SECONDS)
+        try:
+            move = self.config.get(CLOSE_CLONE_HOW_KEY) == CLOSE_CLONE_MOVE
+            ended = clone_desktop.end_from_inside(
+                clone_desktop.END_MOVE_TO_DESKTOP if move else clone_desktop.END_JUST_CLOSE
+            )
+        except Exception as exc:
+            self.log_error(f"{self.batch_label}：关闭桌面分身失败。", exc)
+            return
+        if not ended:
+            self.log_warning(
+                f"{self.batch_label}：没能关掉桌面分身，请在分身窗口按右上角的 X 关掉。"
+            )
+
+    def _shutdown_wanted(self) -> bool:
+        return bool(self.config.get("完成日常后自动关机", False)) or self._scheduled_option(
+            "shutdown"
+        )
 
     def _maybe_shutdown_after_daily(
         self,
@@ -1204,15 +1411,42 @@ class ChildBatchTask(BaseTask):
         任一已启用子任务两者皆不满足（含调度未到期跳过）时不关机。
         没有任何已启用子任务时不关机：全称判定对空集合为真，但一次没有
         执行任何日常的成功运行不应触发关机。
+        「什么时候关」选跑失败也关时，跑完就关机，和关闭游戏同一个规则。
         """
-        if not bool(self.config.get("完成日常后自动关机", False)) and not self._scheduled_option(
-            "shutdown"
-        ):
+        if not self._shutdown_wanted():
             return
         if self._others_in_line("自动关机"):
             return
+        if self._close_even_after_failure():
+            self._shutdown_now(
+                f"{self.batch_label}跑完了，{SHUTDOWN_COUNTDOWN_SECONDS} 秒后照设定自动关机。"
+            )
+            return
         if not self._all_done_today(completed, pre_completed, "自动关机"):
             return
+        self._shutdown_now(f"今日日常已全部完成，{SHUTDOWN_COUNTDOWN_SECONDS} 秒后自动关机。")
+
+    def _maybe_shutdown_after_failures(self) -> None:
+        """A player asked (2026-11-29): with 跑失败也关 the PC is shut down
+        too when some item failed, as the game is closed (they are away and
+        cannot do it).  Same rules as _maybe_close_game_after_failures: not
+        before a re-login that runs on, never after the player's own Stop
+        (that path never gets here) nor a 闪退 that is opened again."""
+        if not getattr(self, "config", None) or not self._shutdown_wanted():
+            return
+        if not self._close_even_after_failure():
+            self.log_info(f"{self.batch_label}：有几项失败，设定是全部成功才关，不关机。")
+            return
+        if self._resume_after_login_set():
+            self.log_info(f"{self.batch_label}：重新登录后还要接着跑，先不关机。")
+            return
+        if self._others_in_line("自动关机"):
+            return
+        self._shutdown_now(
+            f"{self.batch_label}跑完了，有几项失败，{SHUTDOWN_COUNTDOWN_SECONDS} 秒后照设定自动关机。"
+        )
+
+    def _shutdown_now(self, status: str) -> None:
         from src.utils import clone_desktop
 
         if clone_desktop.in_clone():
@@ -1228,12 +1462,9 @@ class ChildBatchTask(BaseTask):
         if not scheduled:
             self.log_error(f"{self.batch_label}：系统拒绝了自动关机计划，本次关机未执行。")
             return
-        self.info_set(
-            "状态", f"今日日常已全部完成，{SHUTDOWN_COUNTDOWN_SECONDS} 秒后自动关机。"
-        )
+        self.info_set("状态", status)
         self.log_info(
-            f"{self.batch_label}：今日日常已全部完成，{SHUTDOWN_COUNTDOWN_SECONDS} 秒后"
-            "自动关机；取消请在命令行执行 shutdown /a。",
+            f"{self.batch_label}：{status.rstrip('。')}；取消请在命令行执行 shutdown /a。",
             notify=True,
         )
 
@@ -1323,7 +1554,7 @@ class WeeklyBatchTask(ChildBatchTask):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.description = (
-            "按顺序执行已开启的周常：浏览街机菜单、小屋增加人气、制作装备、末日之书。"
+            "按顺序执行已开启的周常：制作装备、末日之书。"
         )
         self.icon = FluentIcon.DATE_TIME
         # Shutdown and auto-run on open are daily-batch features.
@@ -1336,9 +1567,11 @@ class WeeklyBatchTask(ChildBatchTask):
             STATUS_BAR_NOTICE_KEY,
             "完成日常后自动关机",
             "打开工具时自动开始",
+            AUTO_WHERE_KEY,
         ):
             self.default_config.pop(key, None)
             self.config_description.pop(key, None)
+            self.config_type.pop(key, None)
 
     period_done_note = "本周已经做完"
 

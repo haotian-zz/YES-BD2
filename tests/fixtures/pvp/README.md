@@ -23,3 +23,19 @@ contrast was stretched up to the template's.
 The game's 「與伺服器連接中斷。重新開始遊戲 (-6)」 notice over a dimmed 主页.
 Live, 2560x1440 繁中 client, 2026-11-06 16:17 (the same account was logged in
 on another PC). The account name and avatar are blurred.
+
+## stage_offscreen_bar_2k_1080.jpg, hub_tap_w_*_2k_960.jpg
+
+镜中之战 hub on the 2K PC 桌面分身 (繁中 client, 2026-11-18 keyboard-walk test).
+`stage_offscreen_bar_2k_1080.jpg`: the character at the bar after walking off;
+the stage is below the bottom-left corner, only its red ✕ at the edge, and a
+cut piece of the bar's carpet has the stage's shape.  `hub_tap_w_before/after`
+(960x540): one 0.08 s W tap, the scene moved ~38 px while the HUD stood still.
+Other players' names in the battle log are blurred.
+
+## auto_battle_dialog_background_on_tw_1080.png
+
+镜中之战 自动战斗 dialog after the 2026-12-05 game update (背景模式 row),
+from Leo's 4K 繁中 screenshot (3840x2160) scaled to 1920x1080. Only the dialog
+is kept (everything else black). 仅使用免费血之雞尾酒 is off (now top right of
+the title row), 戰鬥自動跳過 greyed off, 背景模式 on.

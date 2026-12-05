@@ -10,7 +10,7 @@ from time import monotonic
 import cv2
 import numpy as np
 
-from src.tasks.map_trade import event_card_art, story_card_art
+from src.tasks.map_trade import story_card_art
 from src.tasks.map_trade.card_status import (
     CardActionState,
     CollectionCardSelectionOutcome,
@@ -26,6 +26,8 @@ from src.tasks.map_trade.models import (
     ScreenState,
 )
 from src.tasks.map_trade.navigator_constants import (
+    CARD_MENU_HOME_FAILED_PREFIX,
+    QUICK_SWITCH_OPEN_FAILED_MESSAGE,
     BATTLE_REWARDS_SWITCH_AFTER_SLEEP,
     BATTLE_REWARDS_SWITCH_OFF_YELLOW,
     BATTLE_REWARDS_SWITCH_ON_YELLOW,
@@ -41,9 +43,7 @@ from src.tasks.map_trade.navigator_constants import (
     BAG_FULL_CLOSE_SECONDS,
     CONSUMABLE_BAG_FULL_MESSAGE,
     CONSUMABLE_BAG_FULL_WORDS,
-    EVENT_CARD_SCAN_SECONDS,
-    EVENT_CATEGORY_HIGHLIGHT_REGION,
-    EVENT_CATEGORY_POINT,
+    EVENT_CARD_CHARACTER_NUMBERS,
     FIRST_CARD_CONFIRM_REGION,
     TALK_SKIP_CONFIRM_REGION,
     FIRST_CARD_DIALOG_REGION,
@@ -128,6 +128,7 @@ from src.utils.cartridge_quick_switch import (
     LIFE_GAMEPLAY_CATEGORY_LABEL,
     LIFE_GAMEPLAY_CATEGORY_POINT,
     QUICK_SWITCH_STABLE_FRAMES,
+    lit_tab_ratio,
 )
 from src.utils.colour_rules import switch_knob_side, switch_yellow_ratio
 from src.utils.ocr_utils import keyword_read
@@ -138,13 +139,13 @@ from src.utils import ocr_size
 
 # Told to the player when the tool turned 「查看战场奖励」 on, or could not.
 BATTLE_REWARDS_TURNED_ON_MESSAGE = (
-    "跑图：快速切换卡带页右下角的「查看战场奖励」原本是关着的，已帮你打开。"
+    "跑图：快速切换卡带页右下角的「查看场域奖励资讯」原本是关着的，已帮你打开。"
     "跑图要靠卡带下方的吸取/压制图示确认完成，请保持打开。"
 )
 BATTLE_REWARDS_STILL_OFF_MESSAGE = (
-    "跑图：快速切换卡带页右下角的「查看战场奖励」是关着的，工具按了也没打开。"
+    "跑图：快速切换卡带页右下角的「查看场域奖励资讯」是关着的，工具按了也没打开。"
     "关着时卡带下方没有吸取/压制图示，没法确认卡带完成。"
-    "请按 P 打开快速切换卡带页，点右下角「查看战场奖励」的开关，让它变成黄色。"
+    "请按 P 打开快速切换卡带页，点右下角「查看场域奖励资讯」的开关，让它变成黄色。"
 )
 
 # 从箱庭点击快速切换按钮的统一识别窗口与点击后停顿。
@@ -196,7 +197,7 @@ CARD_EDGE_SCROLL_ATTEMPTS = 2
 # A sweep look whose art fails while the bar's numbers put the card in view
 # goes on to the badge look, at most this many times a search (4K 2026-10-14).
 STORY_ART_NEAR_BADGE_LOOKS = 2
-STORY_BAR_SWIPE_Y = 960
+STORY_BAR_SWIPE_Y = 920
 STORY_BAR_SWIPE_RIGHT_X = 1500
 STORY_BAR_SWIPE_LEFT_X = 600
 STORY_BAR_SWIPE_STEPS = 4
@@ -214,8 +215,9 @@ STORY_BAR_END_STILL_MOVES = 2
 # size with a margin: the raw strip read nothing at any resolution, this read
 # 7-9 of the ~10 badges on screen at 720p, 1080p, 2K and 4K (live 2K frame
 # resized, 2026-09-30), in ~0.15 s against ~6 s for the badge templates.
-STORY_BAR_NUMBER_TOP = 924
-STORY_BAR_NUMBER_BOTTOM = 952
+# 12-03 the whole bar moved 40 px up (QUICK_BAR_CARD_SHIFT_Y), these with it.
+STORY_BAR_NUMBER_TOP = 884
+STORY_BAR_NUMBER_BOTTOM = 912
 STORY_BAR_NUMBER_OCR_SCALE = 2.0
 STORY_BAR_NUMBER_PAD = 16
 STORY_CARD_COUNT = 20
@@ -261,7 +263,9 @@ class StoryCardNavigationMixin:
         if category == "character":
             return "角色游戏卡", CHARACTER_CATEGORY_POINT, CHARACTER_CATEGORY_HIGHLIGHT_REGION
         if category == "event":
-            return "活动游戏卡", EVENT_CATEGORY_POINT, EVENT_CATEGORY_HIGHLIGHT_REGION
+            # 12-03: the 活动游戏卡 tab is gone; the event cards are character
+            # cards 13-17 now (EVENT_CARD_CHARACTER_NUMBERS).
+            return "角色游戏卡", CHARACTER_CATEGORY_POINT, CHARACTER_CATEGORY_HIGHLIGHT_REGION
         if category == "life":
             # 梦幻广场 sits in this tab (跑商 at the square, Leo 2026-10-20).
             return (
@@ -374,7 +378,7 @@ class StoryCardNavigationMixin:
             return NavigationResult(
                 False,
                 self.classify(),
-                "无法从主页打开快速切换卡带页面",
+                QUICK_SWITCH_OPEN_FAILED_MESSAGE,
             )
 
         if not self._select_story_category(category):
@@ -417,10 +421,9 @@ class StoryCardNavigationMixin:
         """One frame of the quick-switch bar: (``category``'s tab is the lit
         one, the bar's tab names all show, the text read, the tab's
         highlight)."""
-        label, _point, region = self._card_category(category)
+        label, _point, _region = self._card_category(category)
         text = self.vision.simplify(self.vision.ocr_text(frame, f"{label}类别"))
-        ratio = self.vision.bright_neutral_ratio(frame, region)
-        self._status(f"{label}类别高亮", f"{ratio:.3f}")
+        ratio = self._tab_lit_ratio(frame, category)
         read = normalize_text(text)
         lit = normalize_text(label) in read and ratio >= STORY_CATEGORY_HIGHLIGHT_MIN_RATIO
         page = all(
@@ -428,6 +431,23 @@ class StoryCardNavigationMixin:
             for name in QUICK_SWITCH_PAGE_KEYWORDS
         )
         return lit, page, text, ratio
+
+    def _tab_lit_ratio(self, frame, category: str) -> float:
+        """``category``'s tab highlight when it is the lit tab, else 0.0.
+
+        The tab name shows whatever tab is lit, so it proves only the page;
+        the highlight must be in this tab and clearly brighter than every
+        other tab (player 2026-11-30: 剧情 read 0.085 while 角色游戏卡 was
+        lit, and all 30 cards were taken as done)."""
+        label, _point, region = self._card_category(category)
+        own = self.vision.bright_neutral_ratio(frame, region)
+        ratio = lit_tab_ratio(frame, region, ratio=self.vision.bright_neutral_ratio)
+        self._status(
+            f"{label}类别高亮",
+            f"{own:.3f}" if ratio or own < STORY_CATEGORY_HIGHLIGHT_MIN_RATIO
+            else f"{own:.3f}（别的分页更亮，不算）",
+        )
+        return ratio
 
     def _warn_category_unlit(self, label: str, ratio: float, text: str) -> None:
         self.task.log_warning(
@@ -1233,8 +1253,6 @@ class StoryCardNavigationMixin:
         A card the art cannot settle (e.g. 游玩中 covers it) goes through the
         badge tiers as before."""
 
-        if getattr(self, "_badge_category", "story") == "event":
-            return self._find_event_card_by_art(frame, target_number)
         if getattr(self, "_badge_category", "story") in story_card_art.ART_SETS:
             # Character cards too (YES-BD2 #41): pinned cards go first, so
             # neither tab is in number order.
@@ -1294,48 +1312,6 @@ class StoryCardNavigationMixin:
                 runner_up=None,
                 ocr_text=text,
                 ocr_number=number,
-                recovery_mode="card_art",
-            ),
-            "",
-        )
-
-    def _find_event_card_by_art(
-        self,
-        frame: np.ndarray,
-        target_number: int,
-    ) -> tuple[StoryBadgeDetection | None, str]:
-        """An event card by its cover art alone: the tab numbers its slots by
-        position, so a number never names a card (event_card_art)."""
-
-        try:
-            check = event_card_art.find_card(frame, target_number)
-        except (cv2.error, ValueError) as exc:
-            return None, f"图片比对异常：{exc}"
-        if not check.ok or check.target is None:
-            return None, check.reason
-        art = check.target
-        factor = frame.shape[0] / 1080.0
-        center_x, center_y = art.badge_center
-        side = max(1, round(event_card_art.BADGE_SIZE_1080 * factor))
-        half = side / 2
-        result = MatchResult(
-            art.score,
-            (round(center_x * factor - half), round(center_y * factor - half)),
-            (side, side),
-            scale=factor,
-        )
-        other = check.other
-        self._status(
-            "活动卡带图片",
-            (
-                f"{target_number}: 图片{art.score:.3f}"
-                + (f"，次高卡带{other.number} {other.score:.3f}" if other else "")
-            ),
-        )
-        return (
-            StoryBadgeDetection(
-                best=StoryBadgeCandidate(target_number, result),
-                runner_up=None,
                 recovery_mode="card_art",
             ),
             "",
@@ -2099,20 +2075,6 @@ class StoryCardNavigationMixin:
             )
             return frame, detection
 
-        if getattr(self, "_badge_category", "story") == "event":
-            # Every owned event card shows at once: look, no scrolling.
-            end_at = monotonic() + EVENT_CARD_SCAN_SECONDS
-            while True:
-                found = scan_current_page()
-                if found is not None or monotonic() >= end_at:
-                    break
-                self.task.sleep(0.5)
-            if found is None:
-                self.task.log_warning(
-                    f"跑图：活动游戏卡页没有认出活动卡带{target_number}：{last_reason}。"
-                )
-            return found
-
         by_art = story_card_art.has_art(
             target_number, getattr(self, "_badge_category", "story")
         )
@@ -2523,7 +2485,15 @@ class StoryCardNavigationMixin:
         )
         if opened:
             return NavigationResult(True, ScreenState.CARD_MENU)
-        return NavigationResult(False, self.classify(), "无法从主页打开快速切换卡带页面")
+        return NavigationResult(False, self.classify(), QUICK_SWITCH_OPEN_FAILED_MESSAGE)
+
+    @staticmethod
+    def _bar_place(card) -> tuple[str, int]:
+        """(quick bar tab, number on the bar) of a card.  12-03 the event
+        tab went away: an event card is a character card now (E1 = 角色13)."""
+        if card.category == "event":
+            return "character", EVENT_CARD_CHARACTER_NUMBERS[card.number]
+        return card.category, card.number
 
     def _locate_story_card(
         self,
@@ -2532,7 +2502,7 @@ class StoryCardNavigationMixin:
         card = CARD_BY_ID.get(card_id)
         if card is None:
             return NavigationResult(False, ScreenState.UNKNOWN, f"未知卡带：{card_id}")
-        category = card.category
+        category, number = self._bar_place(card)
         label = self._card_category(category)[0]
         self._badge_category = category
         if self._menu_still_confirmed(category):
@@ -2561,21 +2531,39 @@ class StoryCardNavigationMixin:
         else:
             returned = self.return_home()
             if not returned.success:
-                return returned
+                return replace(
+                    returned,
+                    message=f"{CARD_MENU_HOME_FAILED_PREFIX}（{returned.message}）",
+                )
             menu = self._open_story_quick_switcher(category)
             if not menu.success:
                 return menu
 
         self._ensure_battle_rewards_shown()
-        self._status("导航状态", f"识别{label}{card.number}角标")
-        badge_match = self._wait_for_story_badge_with_scroll(card.number)
+        self._status("导航状态", f"识别{label}{number}角标")
+        badge_match = self._wait_for_story_badge_with_scroll(number)
         if badge_match is None:
             return NavigationResult(
                 False,
                 self.classify(),
-                f"未唯一确认{label}{card.number}角标",
+                f"未唯一确认{label}{number}角标",
             )
         badge_frame, badge = badge_match
+        if self._tab_lit_ratio(badge_frame, category) < STORY_CATEGORY_HIGHLIGHT_MIN_RATIO:
+            # The badge was read on another tab (player 2026-11-30: the
+            # character tab was lit and all 30 cards were taken as done):
+            # nothing is written or entered from it, and the tab is chosen
+            # again on the next look (the collector retries the card).
+            self._menu_confirmed = None
+            self.task.log_warning(
+                f"地图采集：找{card_id}时画面上亮着的不是{label}分页，"
+                "这次看到的图示不算数，重新选分页再看。"
+            )
+            return NavigationResult(
+                False,
+                ScreenState.CARD_MENU,
+                f"快速切换页没确认是{label}分页，{label}{number}的图示不算数",
+            )
         self._menu_confirmed = (monotonic(), category)
         self._status(
             "目标卡带",
@@ -2607,7 +2595,7 @@ class StoryCardNavigationMixin:
             return None
         yellow = switch_yellow_ratio(crop)
         side = switch_knob_side(crop, crop.shape[1] / 2)
-        self._status("查看战场奖励开关", f"黄色 {yellow:.3f}，圆钮 {side or '-'}")
+        self._status("查看场域奖励开关", f"黄色 {yellow:.3f}，圆钮 {side or '-'}")
         if yellow >= BATTLE_REWARDS_SWITCH_ON_YELLOW or side == "on":
             return "on"
         if side == "off" and yellow <= BATTLE_REWARDS_SWITCH_OFF_YELLOW:
@@ -2627,9 +2615,9 @@ class StoryCardNavigationMixin:
         if state != "off":
             self._battle_rewards_on = state == "on"
             return
-        self._status("查看战场奖励开关", "关着，点开")
+        self._status("查看场域奖励开关", "关着，点开")
         outcome = press_and_confirm(
-            "查看战场奖励开关",
+            "查看场域奖励开关",
             lambda: self.task.operate_click(
                 *BATTLE_REWARDS_SWITCH_POINT, after_sleep=BATTLE_REWARDS_SWITCH_AFTER_SLEEP
             ),
@@ -2656,9 +2644,10 @@ class StoryCardNavigationMixin:
             return False
         if monotonic() - confirmed[0] > MENU_CONFIRM_REUSE_SECONDS:
             return False
-        _label, _point, region = self._card_category(category)
-        ratio = self.vision.bright_neutral_ratio(self.vision.capture(), region)
-        return ratio >= STORY_CATEGORY_HIGHLIGHT_MIN_RATIO
+        return (
+            self._tab_lit_ratio(self.vision.capture(), category)
+            >= STORY_CATEGORY_HIGHLIGHT_MIN_RATIO
+        )
 
     def _enter_located_story_card(
         self,
@@ -2830,7 +2819,6 @@ class StoryCardNavigationMixin:
                 CollectionCardSelectionOutcome.FAILED,
                 located,
             )
-
         completion = None
         try:
             completion = self.card_status.detect(
@@ -3007,7 +2995,7 @@ class StoryCardNavigationMixin:
                     if completed
                     else f"{card_id}未同时确认吸取与压制完成"
                     + (
-                        "（快速切换页右下角「查看战场奖励」关着，卡带下方没有吸取/压制图示）"
+                        "（快速切换页右下角「查看场域奖励资讯」关着，卡带下方没有吸取/压制图示）"
                         if getattr(self, "_battle_rewards_still_off", False)
                         else ""
                     )

@@ -2,14 +2,23 @@
 
 import tempfile
 import unittest
+from datetime import date
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import cv2
 
 from src.tasks import TalosTask as talos_module
 from src.tasks.talos import stages
-from src.tasks.TalosTask import StageSwitch, TalosTask, merge_marks, tile_marks, word_centre
+from src.tasks.TalosTask import (
+    StageSwitch,
+    TalosTask,
+    list_columns,
+    merge_marks,
+    tile_marks,
+    word_centre,
+)
 from tests.helpers.recognition_fixtures import load_fhd_bgr
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "talos"
@@ -23,6 +32,28 @@ def frames(name):
             size,
             base if size == SIZES[0] else cv2.resize(base, size, interpolation=cv2.INTER_CUBIC),
         )
+
+
+# The flow and screen tests are written for a nine-stage period (3x3, records
+# from 10-22), whatever period the shipped records are for now.
+_NINE = []
+
+
+def setUpModule():
+    from datetime import date as _date
+
+    for patch in (
+        mock.patch.object(stages, "STAGE_COUNT", 9),
+        mock.patch.object(stages, "missing_records", lambda root=None: []),
+        mock.patch.object(stages, "records_made", lambda root=None: _date(2026, 10, 22)),
+    ):
+        patch.start()
+        _NINE.append(patch)
+
+
+def tearDownModule():
+    while _NINE:
+        _NINE.pop().stop()
 
 
 class StageListTest(unittest.TestCase):
@@ -41,14 +72,26 @@ class StageListTest(unittest.TestCase):
         }
         for size, frame in frames("list_2k_cleared_1_2_3.png"):
             with self.subTest(size=size):
-                self.assertEqual(expected, tile_marks(frame))
+                self.assertEqual(expected, tile_marks(frame, 9))
+                self.assertEqual(3, list_columns(frame))
+
+    def test_sixteen_stages_on_a_4x4_list(self):
+        # 2026-11-19 period: sixteen stages, 1-4 crossed out
+        expected = {stage: stage <= 4 for stage in range(1, 17)}
+        for size, frame in frames("list_4x4_1080_cleared_1_2_3_4.png"):
+            with self.subTest(size=size):
+                self.assertEqual(4, list_columns(frame))
+                self.assertEqual(expected, tile_marks(frame, 16))
+
+    def test_no_grid_on_a_blank_screen(self):
+        self.assertIsNone(list_columns(load_fhd_bgr(FIXTURES / "list_2k_cleared_1_2_3.png") * 0))
 
     def test_a_gap_is_read_tile_by_tile(self):
         # 2K PC 2026-10-28: 1-4 and 6 crossed, 5 not (counting ✕ would say 6 next)
         expected = {stage: stage in (1, 2, 3, 4, 6) for stage in range(1, 10)}
         for size, frame in frames("list_2k_cleared_1_2_3_4_6.png"):
             with self.subTest(size=size):
-                self.assertEqual(expected, tile_marks(frame))
+                self.assertEqual(expected, tile_marks(frame, 9))
 
     def test_a_cross_seen_in_either_read_counts(self):
         # the ✕ of a stage just won fades in: the first read can miss it
@@ -71,7 +114,8 @@ class StageListTest(unittest.TestCase):
         for size, frame in frames("list_2k_cleared_1_2_3.png"):
             with self.subTest(size=size):
                 dim = cv2.convertScaleAbs(frame, alpha=0.6, beta=20)
-                marks = tile_marks(dim)
+                marks = tile_marks(dim, 9)
+                self.assertEqual(3, list_columns(dim))
                 self.assertEqual([1, 2, 3], [stage for stage, cleared in marks.items() if cleared])
 
 
@@ -104,7 +148,7 @@ class AutoBattleTest(unittest.TestCase):
 
         with (
             mock.patch.object(TalosTask, "_enter_stage", enter),
-            mock.patch.object(TalosTask, "_auto_battle_visible", lambda self: shown[-1]),
+            mock.patch.object(TalosTask, "_auto_battle_sure", lambda self, s: shown[-1]),
             mock.patch.object(TalosTask, "_stop_auto_battle", lambda self, s: steps.append("stop")),
             mock.patch.object(TalosTask, "_leave_fight", lambda self, why: steps.append("leave")),
             mock.patch.object(TalosTask, "_to_list", lambda self: steps.append("list") or True),
@@ -127,11 +171,124 @@ class AutoBattleTest(unittest.TestCase):
         self.assertIn("自动战斗", steps[-1])
 
 
+def real_reference_boxes(frame, roi, _label):
+    """The task's reading of ``roi`` on a 1920x1080 picture of the 繁中 client:
+    real OCR, then the 繁中 word table, in reference coordinates."""
+    from src.utils import game_language
+    from src.utils.game_text import fix_boxes
+    from tests.test_page_lookalikes import navigator_with_real_ocr
+
+    x, y, w, h = roi
+    boxes = navigator_with_real_ocr().task.ocr(frame=frame[y : y + h, x : x + w])
+    with mock.patch.object(game_language, "client_is_traditional", lambda: True):
+        fix_boxes(boxes)
+    for box in boxes:
+        box.x, box.y = box.x + x, box.y + y
+    return boxes
+
+
+def needs_ocr(test):
+    from tests.test_page_lookalikes import ONNXPaddleOcr
+
+    return unittest.skipIf(ONNXPaddleOcr is None, "onnxocr not installed")(test)
+
+
+class TwFightTest(unittest.TestCase):
+    """Leo's 4K 2026-11-19 22:11, 繁中 client: stage 1 was taken for auto
+    battle, then 离开's 「確定要停止當前戰鬥嗎？」 was not known, so the run
+    went round the 暂停 menu (「一直暫停 然後循環」)."""
+
+    def task_on(self, name):
+        task = bare_task()
+        frame = load_fhd_bgr(FIXTURES / name)
+        task.capture_frame = lambda: frame
+        task._reference_boxes = real_reference_boxes
+        return task
+
+    @needs_ocr
+    def test_the_tw_leave_question_is_known(self):
+        self.assertTrue(self.task_on("leave_confirm_tw_4k_720p_as_1080.jpg")._leave_dialog_visible())
+        self.assertFalse(self.task_on("pause_menu_tw_4k_as_1080.jpg")._leave_dialog_visible())
+
+    def test_both_clients_leave_questions(self):
+        for words in ("是否中断当前进行中的战斗？", "确定要停止当前战斗吗？"):
+            with self.subTest(words=words):
+                task = bare_task()
+                task.capture_frame = lambda: None
+                task._reference_boxes = lambda frame, roi, label, words=words: [SimpleNamespace(name=words)]
+                self.assertTrue(task._leave_dialog_visible())
+
+    @needs_ocr
+    def test_battle_ready_is_not_auto_battle(self):
+        task = self.task_on("battle_ready_tw_4k_720p_as_1080.jpg")
+        self.assertFalse(task._auto_battle_visible())
+
+    def test_auto_battle_needs_two_looks(self):
+        task = bare_task()
+        task.capture_frame = lambda: None
+        task.sleep = lambda seconds: None
+        reads = ["自动战斗中", ""]
+        with mock.patch.object(TalosTask, "_auto_battle_read", lambda self, frame: reads.pop(0)):
+            self.assertFalse(task._auto_battle_sure(1))
+        self.assertIn("再看一次不是", task.lines[-1])
+        reads = ["自动战斗中", "结束自动战斗"]
+        with (
+            mock.patch.object(TalosTask, "_auto_battle_read", lambda self, frame: reads.pop(0)),
+            mock.patch.object(TalosTask, "_keep_picture", lambda self, frame, kind: None),
+        ):
+            self.assertTrue(task._auto_battle_sure(1))
+        self.assertIn("自动战斗中", task.lines[-1])  # what was read is in the log
+
+    def test_the_planning_screen_is_never_auto_battle(self):
+        task = bare_task()
+        task._text_in = lambda frame, roi, name: "自动战斗中"
+        with mock.patch.object(talos_module.fight_vision, "planning_visible", lambda frame: True):
+            self.assertEqual("", task._auto_battle_read(None))
+        with mock.patch.object(talos_module.fight_vision, "planning_visible", lambda frame: False):
+            self.assertEqual("自动战斗中自动战斗中", task._auto_battle_read(None))
+
+
+class BothClientsWordsTest(unittest.TestCase):
+    """Leo 2026-11-19 「你繁中簡中都要設計好啊」: every 繁中 word the fight
+    shows, as the task reads it (OCR text goes through the 繁中 word table
+    first), meets the task's words."""
+
+    SHOWN = {  # 繁中 on screen -> the task's words that must find it
+        "塔洛斯戰術教材": talos_module.TITLE_KEYWORDS,
+        "戰鬥": talos_module.BATTLE_KEYWORDS,
+        "任務": talos_module.MISSION_KEYWORDS,
+        "全部領取": talos_module.MISSION_CLAIM.keywords,
+        "全部獲得": talos_module.MISSION_CLAIM.keywords,
+        "自動戰鬥中": talos_module.AUTO_BATTLE_WORDS,
+        "結束自動戰鬥": talos_module.AUTO_BATTLE_STOP_WORDS,
+        "暫停": talos_module.PAUSE_KEYWORDS,
+        "離開": talos_module.LEAVE_WORDS,
+        "確定要停止當前戰鬥嗎？": talos_module.LEAVE_QUESTION_KEYWORDS,
+        "確認": talos_module.CONFIRM_WORDS,
+    }
+
+    def test_tw_words_after_the_word_table(self):
+        from src.utils.game_text import to_tool_text
+        from src.utils.ocr_utils import keyword_match_count
+
+        for shown, words in self.SHOWN.items():
+            with self.subTest(shown=shown):
+                self.assertGreaterEqual(keyword_match_count(to_tool_text(shown, True), words), 1)
+
+
 class FlowTest(unittest.TestCase):
     """The run with the pages faked: which stages are played, retried, skipped."""
 
     def run_task(
-        self, fights, marks=None, saved=(), claimed=True, chosen=None, resume=None, left_pick=None
+        self,
+        fights,
+        marks=None,
+        saved=(),
+        claimed=True,
+        chosen=None,
+        resume=None,
+        left_pick=None,
+        other="",
     ):
         """``fights``: stage -> list of (won, why) for each try."""
         task = bare_task()
@@ -152,6 +309,7 @@ class FlowTest(unittest.TestCase):
                 mock.patch.object(talos_module.accounts, "path", lambda name: path),
                 mock.patch.object(TalosTask, "_open_page_from_home", lambda *a: True),
                 mock.patch.object(TalosTask, "_read_marks", lambda self: dict(marks or {})),
+                mock.patch.object(TalosTask, "_other_period", lambda self, progress: other),
                 mock.patch.object(TalosTask, "_to_list", lambda self: True),
                 mock.patch.object(TalosTask, "_open_stage", lambda self, stage: True),
                 mock.patch.object(TalosTask, "_fight", lambda self, stage: fight(stage)),
@@ -167,6 +325,16 @@ class FlowTest(unittest.TestCase):
                 result = task.run_claim()
             kept = stages.Progress.load(path, stages.edition()).cleared
         return task, result, played, kept
+
+    def test_another_period_stops_and_says_the_guide_is_not_updated(self):
+        # Leo 2026-11-19 「如果週期沒對上 就先跳出 跟用戶說攻略尚未更新」
+        fights = {stage: [(True, "")] for stage in range(1, 10)}
+        task, result, played, _ = self.run_task(fights, other="游戏这期的关卡是 4x4")
+        self.assertTrue(result)  # not a failure of the tool: nothing to play yet
+        self.assertEqual([], played)
+        self.assertIn("攻略尚未更新", task.info["结果"])
+        self.assertIn("home", task.lines)  # back to 主页 for the next task
+
 
     def test_plays_the_uncleared_stages_in_order_and_remembers_them(self):
         fights = {stage: [(True, "")] for stage in range(1, 10)}
@@ -354,5 +522,59 @@ class ScreenSwitchTest(unittest.TestCase):
         press.assert_called_once()
 
 
+class PeriodLockTest(unittest.TestCase):
+    """The list itself tells a new period (no update, no network)."""
+
+    def check(self, name, words, today):
+        task = bare_task()
+        task.capture_frame = lambda: load_fhd_bgr(FIXTURES / name)
+        task._reference_boxes = lambda frame, roi, label: [SimpleNamespace(name=words)]
+        progress = stages.Progress("x")
+        with mock.patch.object(talos_module, "game_date", lambda: today):
+            why = task._other_period(progress)
+        return why, progress
+
+    def test_the_records_own_period(self):
+        # 2K PC 10-28 with the shipped nine (made 10-22): 21 days left
+        why, progress = self.check("list_2k_cleared_1_2_3.png", "活动还剩21天", date(2026, 10, 28))
+        self.assertEqual("", why)
+        self.assertEqual(date(2026, 11, 18), progress.period_end)  # remembered for next time
+
+    def test_sixteen_stages_with_last_period_records(self):
+        why, progress = self.check("list_4x4_1080_cleared_1_2_3_4.png", "活动还剩27天", date(2026, 11, 19))
+        self.assertIn("4x4", why)
+        self.assertIsNone(progress.period_end)
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReplayChecksTest(unittest.TestCase):
+    """Leo 2026-11-20 「有移動的人物再檢查就好」: before BATTLE only the units
+    the tool dragged are held again, not every unit left where it stood."""
+
+    def test_replay_holds_only_the_units_it_moved(self):
+        calls = []
+
+        class Screen:
+            end_word = "victory"
+
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def set_auto_skill(self, on):
+                return True
+
+        def replay(screen, record, **options):
+            calls.append(options)
+            return SimpleNamespace(finished=True, turns_played=(1,), seconds=60.0)
+
+        task = bare_task()
+        with (
+            mock.patch.object(talos_module, "TalosScreen", Screen),
+            mock.patch.object(talos_module, "replay_fight", replay),
+        ):
+            won, why = task._replay(1)
+        self.assertTrue(won, why)
+        self.assertIs(False, calls[0]["pushes"])

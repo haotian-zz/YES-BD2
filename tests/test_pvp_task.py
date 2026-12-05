@@ -1,3 +1,4 @@
+import itertools
 import unittest
 
 from src.utils.cartridge_quick_switch import QUICK_SWITCH_STABLE_FRAMES
@@ -50,7 +51,6 @@ from src.tasks.PVPTask import (
     PVP_MULTIPLIER_BUTTON_SCREEN_POINT,
     PVP_MULTIPLIER_CONFIRM_SCREEN_POINT,
     PVP_MULTIPLIER_OCR_REFERENCE_ROI,
-    PVP_NO_FIND_TEMPLATES,
     PVP_RANK_CONFIRM_SETTLE_SECONDS,
     PVP_RANK_PAGE_AFTER_CLICK_SECONDS,
     PVP_RESULT_CLOSE_AFTER_SECONDS,
@@ -219,8 +219,14 @@ class FiendRewardEntryTest(unittest.TestCase):
                 )
                 self.assertEqual([], self.clicks)
 
-    def test_non_pvp_cartridge_does_not_act_on_pvp_pages(self):
-        task = self.make_task([[SimpleNamespace(name="恭喜晋级"), SimpleNamespace(name="确认")]])
+    def test_non_pvp_cartridge_does_not_act_on_pvp_season_reward(self):
+        # Rank pages (恭喜晋级/段位下滑 + 确认) are closed on every entry since
+        # 2026-12-05 (tests/test_rank_popup_any_cartridge_1205.py); the season
+        # reward stays with the PVP picture check.
+        task = self.make_task([[
+            SimpleNamespace(name="赛季奖励", x=800, y=300, width=200, height=50),
+            SimpleNamespace(name="点击画面即可返回", x=800, y=900, width=300, height=40),
+        ]])
         self.assertIs(
             CartridgeSpecialPageResult.ABSENT,
             task._handle_recent_cartridge_special_pages(allow_pvp_pages=False),
@@ -639,6 +645,9 @@ class PVPTaskHelperTest(unittest.TestCase):
                         "entry",
                         "quick",
                         "home",
+                        # The retry judges the recent cartridge again on the
+                        # fresh 主页 (2026-12-05: the first look was dimmed).
+                        "pvp_template",
                         "settle",
                         "entry",
                         "quick",
@@ -899,6 +908,7 @@ class PVPTaskHelperTest(unittest.TestCase):
                 "settle",
                 "entry",
                 "home",
+                "template",
                 "settle",
                 "entry",
                 "confirm",
@@ -1370,7 +1380,7 @@ class PVPTaskHelperTest(unittest.TestCase):
         self.assertTrue(PVPTask._wait_for_home(task, timeout=0.0))
 
     def test_pvp_uses_fixed_first_gameplay_cartridge_slot(self):
-        self.assertEqual((152 / 1920, 970 / 1080), PVP_CARTRIDGE_SLOT_POINT)
+        self.assertEqual((152 / 1920, 930 / 1080), PVP_CARTRIDGE_SLOT_POINT)  # 12-03: 40 px up
 
     def test_battle_gameplay_category_requires_ocr_and_visual_highlight(self):
         task = object.__new__(PVPTask)
@@ -1391,7 +1401,7 @@ class PVPTaskHelperTest(unittest.TestCase):
         frame["value"][top:bottom, left:right] = 255
 
         self.assertTrue(PVPTask._wait_for_battle_gameplay_category(task))
-        self.assertEqual((826, 840, 199, 75), BATTLE_GAMEPLAY_CATEGORY_OCR_ROI)
+        self.assertEqual((1051, 797, 200, 75), BATTLE_GAMEPLAY_CATEGORY_OCR_ROI)  # 12-03 layout
         self.assertEqual(0.05, GAMEPLAY_CATEGORY_HIGHLIGHT_MIN_RATIO)
 
     def test_pvp_hub_uses_1920_roi_and_calibrated_template_scale(self):
@@ -1417,7 +1427,6 @@ class PVPTaskHelperTest(unittest.TestCase):
             PVP_MEDALS_TEMPLATE,
             PVP_STAGE_TEMPLATE,
             PVP_LOC_RESET_TEMPLATE,
-            *PVP_NO_FIND_TEMPLATES,
         )
 
         for spec in specs:
@@ -1490,6 +1499,7 @@ class PVPTaskHelperTest(unittest.TestCase):
         )
         task.log_warning = lambda *_args, **_kwargs: None
         task._ensure_pvp_hub = lambda: True
+        task._repeat_before_start = lambda: False
         task.sleep = lambda *_args, **_kwargs: None
         task._click_template_until = lambda *_args, **_kwargs: True
 
@@ -1671,6 +1681,7 @@ class PVPTaskHelperTest(unittest.TestCase):
         task.log_info = lambda *_args, **_kwargs: None
         task.log_completion = lambda *_args, **_kwargs: None
         task._ensure_pvp_hub = lambda: True
+        task._repeat_before_start = lambda: False
         states = iter(start_states)
 
         def start(multiplier):
@@ -2107,32 +2118,101 @@ class PVPTaskHelperTest(unittest.TestCase):
         self.assertEqual(3, len(ocr_calls))
         self.assertEqual([0.5, 0.5], sleeps)
 
-    def test_clear_pvp_hub_notice_dismisses_field_followers(self):
-        # The old check searched a box written in 1080p numbers as if they
-        # were 1440p ones, so it never saw the F button "!"; this test only
-        # mirrored that box and could not catch it (fixed 2026-10-03).
-        look = {"appear_seconds": 5.0, "even_if_done_today": True}
-        for outcome, after in (
-            # Leo 2026-10-20: cleared → wait 1.5 s; not cleared (or never
-            # seen) → F once, then 1 s, before the walk to the stage.
-            ("dismissed", [("sleep", 1.5)]),
-            ("absent", [("key", "F", 1.0)]),
-            ("still_visible", [("key", "F", 1.0)]),
-            ("done_today", [("key", "F", 1.0)]),
-        ):
-            with self.subTest(outcome=outcome):
-                task = object.__new__(PVPTask)
-                calls = []
-                task.dismiss_field_followers = (
-                    lambda _o=outcome, **kwargs: calls.append(kwargs) or _o
-                )
-                task.sleep = lambda seconds: calls.append(("sleep", seconds))
-                task.tap_key = lambda key, after_sleep=0.0: calls.append(("key", key, after_sleep))
-                task.log_info = lambda *_a, **_k: None
+    def test_clear_pvp_hub_notice_no_longer_waits_for_followers(self):
+        # Leo 2026-12-04 「現在鏡中之戰已經不用等小精靈了」: since the 12-03
+        # game update 派遣 comes from 每日结算, so the hub entry has no 5 s
+        # stand and no blind F + 1 s any more, only the quick look of
+        # clear_followers_in_way (it still sends a crowd that is there away).
+        task = object.__new__(PVPTask)
+        calls = []
+        task.clear_followers_in_way = lambda: calls.append("quick look") or False
+        task.dismiss_field_followers = lambda **kwargs: self.fail(f"old 5 s stand {kwargs}")
+        task.sleep = lambda seconds: self.fail(f"waited {seconds} s")
+        task.tap_key = lambda *_a, **_k: self.fail("blind F pressed")
 
-                PVPTask._clear_pvp_hub_notice_if_present(task)
+        PVPTask._clear_pvp_hub_notice_if_present(task)
 
-                self.assertEqual([look, *after], calls)
+        self.assertEqual(["quick look"], calls)
+
+    def _hub_entry_task(self, frames, clicks, keys, waits):
+        task = object.__new__(PVPTask)
+        task.name = "自动PVP"
+        task.config = {}
+        task.info_set = lambda *_args, **_kwargs: None
+        task.log_info = lambda *_args, **_kwargs: None
+        task.sleep = lambda seconds=0.0, *_a, **_k: waits.append(seconds)
+        task.capture_frame = lambda: next(frames)
+        task.operate_click = lambda x, y, **kwargs: clicks.append((x, y))
+        task.tap_key = lambda key, after_sleep=0.0: keys.append(key) or waits.append(after_sleep)
+        return task
+
+    def test_hub_entry_without_followers_is_quick_on_real_frame(self):
+        # The real path on a hub frame with an empty F slot: no press, no key,
+        # and nowhere near the old 5 s + 1 s.
+        from src.utils.field_followers import reset_dismissed
+        from tests.test_field_followers import _frame
+
+        reset_dismissed()
+        self.addCleanup(reset_dismissed)
+        without_icon = _frame("slot2_button_4k.png", (2560, 1440))
+        clicks, keys, waits = [], [], []
+        task = self._hub_entry_task(itertools.repeat(without_icon), clicks, keys, waits)
+        looks = []
+        task.dismiss_field_followers = lambda **kwargs: (
+            looks.append(kwargs) or PVPTask.dismiss_field_followers(task, **kwargs)
+        )
+
+        PVPTask._clear_pvp_hub_notice_if_present(task)
+
+        self.assertEqual([], clicks)
+        self.assertEqual([], keys)
+        self.assertEqual(1, len(looks))
+        self.assertLessEqual(looks[0]["appear_seconds"], 0.5)
+        self.assertEqual(0.0, looks[0].get("gather_seconds", 0.0))
+        self.assertNotIn(1.0, waits)  # the old blind F settle
+
+    def test_hub_entry_still_sends_a_seen_crowd_away_on_real_frame(self):
+        # Kept safe: an old 派遣 crowd whose "!" is in the F slot is still
+        # pressed once, so it cannot stand on the stage.
+        from src.utils.field_followers import reset_dismissed
+        from tests.test_field_followers import _frame
+
+        reset_dismissed()
+        self.addCleanup(reset_dismissed)
+        with_icon = _frame("f_slot_followers_4k.png", (2560, 1440))
+        without_icon = _frame("slot2_button_4k.png", (2560, 1440))
+        frames = itertools.chain([with_icon, with_icon], itertools.repeat(without_icon))
+        clicks, keys, waits = [], [], []
+        task = self._hub_entry_task(frames, clicks, keys, waits)
+
+        PVPTask._clear_pvp_hub_notice_if_present(task)
+
+        self.assertEqual(1, len(clicks))
+        self.assertAlmostEqual(1411 / 1920, clicks[0][0], delta=0.006)
+
+    def test_dismiss_field_followers_with_no_crowd_on_real_frame(self):
+        # PR #526 live 4K 2026-11-09: no "!" in the F slot crashed every field
+        # entry (NameError on FOLLOWERS_ABSENT); the real method, not a stub.
+        from src.utils.field_followers import dismissed_today, reset_dismissed, today_record
+        from tests.test_field_followers import _frame
+
+        reset_dismissed()
+        self.addCleanup(reset_dismissed)
+        without_icon = _frame("slot2_button_4k.png", (2560, 1440))
+        task = object.__new__(PVPTask)
+        task.name = "末日之书"
+        task.config = {}
+        info = {}
+        task.info_set = lambda key, value: info.__setitem__(key, value)
+        task.log_info = lambda *_args, **_kwargs: None
+        task.sleep = lambda *_args, **_kwargs: None
+        task.capture_frame = lambda: without_icon
+        task.operate_click = lambda *_a, **_k: self.fail("nothing to press")
+
+        self.assertEqual("absent", PVPTask.dismiss_field_followers(task, appear_seconds=0.3))
+        self.assertFalse(dismissed_today())
+        self.assertEqual("absent", today_record()["state"])
+        self.assertNotIn("派遣", info)  # no status row since 12-04
 
     def test_dismiss_field_followers_presses_f_icon_once_on_real_frame(self):
         from src.utils.field_followers import dismissed_today, reset_dismissed
@@ -2142,7 +2222,8 @@ class PVPTaskHelperTest(unittest.TestCase):
         self.addCleanup(reset_dismissed)
         with_icon = _frame("f_slot_followers_4k.png", (2560, 1440))
         without_icon = _frame("slot2_button_4k.png", (2560, 1440))
-        frames = iter([with_icon, with_icon, without_icon, without_icon])
+        # The crowd check after the press reads more frames: the icon is gone.
+        frames = itertools.chain([with_icon, with_icon], itertools.repeat(without_icon))
         task = object.__new__(PVPTask)
         task.config = {}
         task.info_set = lambda *_args, **_kwargs: None
@@ -2763,6 +2844,7 @@ class PVPTaskHelperTest(unittest.TestCase):
         task.info_set = lambda *_args, **_kwargs: None
         task.log_info = lambda *_args, **_kwargs: None
         task._stage_move_mode = lambda: "click"
+        task._ensure_background_mode = lambda: False
         task._click_pvp_stage_once = lambda _timeout: True
         task._wait_for_ocr_patterns = lambda *_args, **_kwargs: (True, "自动战斗")
         opened = []
@@ -2814,7 +2896,7 @@ class PVPTaskHelperTest(unittest.TestCase):
         task.log_info = lambda *_args, **_kwargs: None
         task.sleep = lambda _seconds: None
         task._pre_battle_visible = lambda: False
-        task._stage_in_view = lambda: None
+        task._stage_in_view = lambda *_a: None
         task._press_stage_reset = lambda _why: False  # 定位修正 found nothing
         waits = []
         task._wait_for_ocr_patterns = lambda *_args, **kwargs: waits.append(kwargs["timeout"]) or (loaded, "")
@@ -2887,7 +2969,7 @@ class PVPTaskHelperTest(unittest.TestCase):
             "图标校准点首击打开菜单后不应再点 OCR 标签中心",
         )
         self.assertIn((*PVP_AUTO_BATTLE_CLICK_REFERENCE, 1.0), clicks)
-        self.assertIn((1381, 1061, 2.0), clicks)
+        self.assertIn((*PVP_BATTLE_START_SCREEN_POINT, 2.0), clicks)
 
     def test_start_auto_battle_falls_back_to_ocr_center_when_reference_click_misses_menu(self):
         task = object.__new__(PVPTask)
@@ -2948,7 +3030,7 @@ class PVPTaskHelperTest(unittest.TestCase):
             [PVP_AUTO_BATTLE_MENU_VERIFY_SECONDS, PVP_AUTO_BATTLE_MENU_VERIFY_SECONDS],
             menu_calls,
         )
-        self.assertIn((1381, 1061, 2.0), clicks)
+        self.assertIn((*PVP_BATTLE_START_SCREEN_POINT, 2.0), clicks)
 
     def test_already_on_stage_skips_stage_search(self):
         # Player v0.2.3 1080p 2026-10-20: the pre-battle screen (BATTLE,
@@ -2979,7 +3061,7 @@ class PVPTaskHelperTest(unittest.TestCase):
         task._wait_for_ocr_patterns = lambda *_a, **_k: (False, "")
         searched = []
         task._click_template_until = lambda *a, **k: searched.append(a) or False
-        task._stage_in_view = lambda: None  # the red shape is not seen either
+        task._stage_in_view = lambda *_a: None  # the red shape is not seen either
         self.assertFalse(PVPTask._click_pvp_stage_once(task, 10.0))
         self.assertEqual(1, len(searched))
 
@@ -3807,12 +3889,30 @@ class PvpFreeCocktailGuardTest(unittest.TestCase):
         self.assertIn("「战斗开始」按钮上没认出每场花几杯（读到：战斗开始 | 战斗开始）", message)
         self.assertIn("没认出「自动战斗N次」的场数（读到：没有字）", message)
 
-    def test_over_99_free_cocktails_says_why_it_does_not_fight(self):
-        # Player v0.2.11 2026-10-24: 273/40; Leo kept the 99 limit 「但要說明原因」.
+    def test_over_99_free_cocktails_fight(self):
+        # YES-BD2 #98 (v0.4.24 2026-12-01, 1920x1080 简中): 40 battles set,
+        # then 「右上角读到 341/40 … 取消本次战斗」 and 取消 was pressed.
+        # 273/40 (player v0.2.11 2026-10-24) failed the same way.
+        task = self._task("1倍战斗开始1", "341/40 +1.18K", "自动战斗 40次")
+        self.assertTrue(PVPTask._verify_free_cost(task, 1, 40))
+        task.log_warning.assert_not_called()
+        self.assertEqual(341, task._verified_free)
         task = self._task("10倍战斗开始10", "273/40 +1.18K", "自动战斗 2次")
-        self.assertFalse(PVPTask._verify_free_cost(task, 10, 2))
-        message = task.log_warning.call_args.args[0]
-        self.assertIn("右上角读到 273/40，免费鸡尾酒超过 99 个，工具只认得 99 个以内", message)
+        self.assertTrue(PVPTask._verify_free_cost(task, 10, 2))
+
+    def test_over_99_free_cocktails_still_need_the_free_switch(self):
+        task = self._task("1倍战斗开始1", "341/40", "自动战斗 40次", switch_on=False)
+        self.assertFalse(PVPTask._verify_free_cost(task, 1, 40))
+        self.assertIn("仅使用免费鲜血鸡尾酒未开启", task.log_warning.call_args.args[0])
+
+    def test_max_mode_with_over_99_free_sets_40_cocktails(self):
+        task = self._task("1倍战斗开始1", "341/40 +1.18K", "")
+        task.log_info = Mock()
+        wanted = []
+        task._set_battle_count = lambda target: wanted.append(target) or target
+        self.assertEqual(40, PVPTask._select_max_battle_count(task, 1))
+        self.assertEqual(4, PVPTask._select_max_battle_count(task, 10))
+        self.assertEqual([40, 4], wanted)
 
     def test_wrong_multiplier_count_or_unreadable_text_is_refused(self):
         self.assertFalse(

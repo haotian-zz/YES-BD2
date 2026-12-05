@@ -20,9 +20,10 @@ from qfluentwidgets import FluentIcon
 from src.tasks.BaseBD2Task import HOME_KEY, BaseBD2Task
 from src.tasks.map_trade.models import ScreenState
 from src.tasks.map_trade.navigator import Navigator
+from src.tasks.map_trade.home_house import HOUSE_POINT, find_house
 from src.tasks.map_trade.vision import Vision
 from src.tasks.task_vision_mixin import REFERENCE_HEIGHT, REFERENCE_WIDTH
-from src.utils import field_battle, known_popups
+from src.utils import field_battle, home_confirmation, known_popups, title_screen
 from src.utils.home_confirmation import HOME_LEFT_COLUMN_REQUIRED_HITS
 from src.utils.ocr_utils import fuzzy_substring_match, normalize_ocr_text
 from src.utils.square_hud import (
@@ -32,8 +33,9 @@ from src.utils.square_hud import (
 )
 from src.utils.wait_limits import LOADING_MAX_SECONDS
 
-# Room for the Esc steps after the back arrow and H.
-RECOVERY_ATTEMPTS = 8
+# Room for the Esc steps after the back arrow and H, plus the top-right
+# house presses (TOP_RIGHT_HOME_PRESSES_MAX, #518).
+RECOVERY_ATTEMPTS = 10
 UNKNOWN_SETTLE_SECONDS = 1.0
 # After a back press, poll the cheap home check this long.
 BACK_HOME_POLL_SECONDS = 1.5
@@ -68,7 +70,7 @@ TRANSITION_P99_MAX = 70.0
 # 2026-10-15 「我說的10秒是卡死 或者辨識不到」「一定會超過10秒甚至15秒」).
 TRANSITION_WAIT_SECONDS = LOADING_MAX_SECONDS
 # Top-left page title beside the back arrow ("活动", "通行证", "装备"...).
-PAGE_TITLE_RELATIVE_ROI = (225 / REFERENCE_WIDTH, 15 / REFERENCE_HEIGHT, 650 / REFERENCE_WIDTH, 85 / REFERENCE_HEIGHT)
+PAGE_TITLE_RELATIVE_ROI = home_confirmation.PAGE_TITLE_RELATIVE_ROI
 NAVIGATOR_STATES = frozenset(
     {
         ScreenState.SANDBOX,
@@ -89,10 +91,17 @@ ESCAPE_STEPS_MAX = 3
 # home (live 2K 2026-10-13: from the event stage page H did nothing on the
 # event hub and cost ~10 s of the 40 s way home).
 BACK_MOVES_BEFORE_HOME_KEY = 2
-# The game went back to its title screen (08:00 reset, disconnect, restart).
-TITLE_SCREEN_TEXTS = ("touchtostart",)
-# OCR misreads like "T0UCH TO STAR" missed the title: tolerant match.
-TITLE_SCREEN_FUZZY_RATIO = 0.8
+# 餐厅, 广场 and the fields have no top-left back arrow (the page title or
+# the channel button sits there); their way home is the house at the top
+# right.  Recovery never pressed it, so H was the only way out, and H needs
+# the game in front (player v0.3.2 2026-11-08: scheduled start, game not in
+# front, 5 top-left presses on 「格鲁菲餐厅」 did nothing, H never sent, the
+# rest of the daily skipped).  A press is posted to the game window, so it
+# works with the game behind other windows.  Twice at most: a house that did
+# nothing twice is not this button.
+TOP_RIGHT_HOME_PRESSES_MAX = 2
+# The game went back to its title screen (08:00 reset, disconnect, restart):
+# src/utils/title_screen.py, also with TOUCH TO START hidden (YES-BD2 #75).
 # The login-time game-data download prompt (下载 185 MB, 取消/下载) is part of
 # login: recovery pressed its 取消 and the prompt came back (bd2 session
 # 2026-10-22, 每日跑商 started on it).  Auto-login presses 下载 instead.
@@ -107,19 +116,17 @@ def _handle_dialog(task, vision: Vision) -> str:
     frame = task.capture_frame()
     height, width = frame.shape[:2]
     boxes = vision.ocr_boxes(frame, "恢复主页弹窗")
-    text = "".join(normalize_ocr_text(getattr(box, "name", "")) for box in boxes)
-    alnum = normalize_ocr_text(text, alnum_only=True)
-    if any(
-        fuzzy_substring_match(alnum, title, TITLE_SCREEN_FUZZY_RATIO)
-        for title in TITLE_SCREEN_TEXTS
-    ):
+    if title_screen.shown(boxes, frame.shape):
         return "title"
+    text = "".join(normalize_ocr_text(getattr(box, "name", "")) for box in boxes)
     if any(words in text for words in LOGIN_DOWNLOAD_TEXTS):
         return "title"
-    if getattr(task, "FIELD_BATTLE_ESCAPE", False) and field_battle.in_battle(boxes):
+    if getattr(task, "FIELD_BATTLE_ESCAPE", False) and field_battle.battle_shown(boxes):
         # Back, H and Esc do nothing in a battle; Esc even ends the auto
         # battle (live 2K 2026-10-22, 跑图 第14章).  每周跑图 only (Leo
-        # 2026-10-23): other tasks recover as before v0.2.7.
+        # 2026-10-23): other tasks recover as before v0.2.7.  Its 暂停 menu
+        # or run-away dialog open is the same battle (player summary
+        # v0.4.19 2026-11-27): run away, never 点击继续 back into it.
         return "battle"
     if field_battle.pause_menu(boxes):
         # Its settings rows hold a 「关闭」 option, not a close button: pressing
@@ -129,12 +136,13 @@ def _handle_dialog(task, vision: Vision) -> str:
     channel_dialog = _channel_dialog(boxes)
     if press is None:
         return "channel" if channel_dialog and _close_channel_dialog(task) else "none"
-    if press.key == known_popups.ESC_LABEL:
-        tap_escape = getattr(task, "tap_escape", None)
-        if not callable(tap_escape):
+    if press.key == known_popups.NOTICE_BLANK_KEY:
+        # The blank spot beside it first, Esc in turn while it stays (Leo
+        # 2026-11-23 「你可以不要一直esc嗎」「交叉來回也可以」).
+        close_notice_list = getattr(task, "close_notice_list", None)
+        if not callable(close_notice_list):
             return "none"
-        task.log_info("恢复主页：公告列表挡住了主页，按 Esc 关闭。")
-        return "dismissed" if tap_escape(after_sleep=1.0) else "none"
+        return "dismissed" if close_notice_list("恢复主页") else "none"
     center = task._ocr_box_center(press.box)
     if center is None:
         return "none"
@@ -321,11 +329,16 @@ def recover_to_home(task, attempts: int = RECOVERY_ATTEMPTS) -> bool:
     """
     watch = getattr(task, "_frozen_watch", None)
     if watch is None:
-        return _recover_to_home(task, attempts)
+        home = _recover_to_home(task, attempts)
+        if home:
+            task._navigator_dead_screen = None
+        return home
     watch.paused += 1
     home = False
     try:
         home = _recover_to_home(task, attempts)
+        if home:
+            task._navigator_dead_screen = None
         return home
     finally:
         watch.paused -= 1
@@ -355,6 +368,83 @@ def channel_button_at_back(vision, frame) -> bool:
     )
 
 
+def top_right_home_button(vision, frame):
+    """Where the top-right house (主页) is pressed, or None (the house or
+    the 「H」 badge under it: src/tasks/map_trade/home_house.py)."""
+    return find_house(vision, frame)
+
+
+def _press_top_right_home(task, navigator, frame, blind: bool = False) -> bool | None:
+    """Press the top-right house when one shows.  None: no house; True: home
+    reached; False: pressed, home not (yet) confirmed.  ``blind``: nothing
+    read, press where the house always sits (only on a page that has no
+    top-left back arrow, where that spot is the house)."""
+    found = top_right_home_button(navigator.vision, frame)
+    if found is not None:
+        task.log_info(
+            f"恢复主页：点击右上角主页按钮（认到{'小房子' if found.cue == 'house' else '下面的 H 字'}，"
+            f"{found.score:.2f}；用鼠标，游戏不在最前面也能点）。"
+        )
+        navigator.vision.click_client(found.center, frame.shape, after_sleep=0.5)  # 不用确认：下一行等主页，没到主页会再按一次
+    elif blind:
+        task.log_info("恢复主页：左上角没有返回、右上角小房子被挡住认不到，按小房子的固定位置。")
+        task.operate_click(*HOUSE_POINT, after_sleep=0.5)  # 不用确认：下一行等主页；只在没有左上返回的页面
+    else:
+        return None
+    return _wait_after_back(task, navigator, frame)
+
+
+def note_navigator_changed_nothing(task, navigator) -> bool:
+    """After a failed ``navigator.return_home()``: when its presses changed
+    nothing, keep this screen on the task so recovery does not press the
+    same again here (True when kept)."""
+    if not getattr(navigator, "return_home_changed_nothing", False):
+        return False
+    try:
+        task._navigator_dead_screen = _thumb(navigator.vision.capture())
+    except (TaskDisabledException, FinishedException):
+        raise
+    except Exception:
+        return False
+    return task._navigator_dead_screen is not None
+
+
+def _navigator_may_help(task, navigator) -> bool:
+    """The trade navigator's way home, unless it already pressed on this
+    very screen and nothing changed (kept on the task, so the redo's own
+    recovery does not press it again either)."""
+    dead = getattr(task, "_navigator_dead_screen", None)
+    if dead is None:
+        return True
+    now = _thumb(navigator.vision.capture())
+    if now is None or dead.shape != now.shape or _frames_differ(dead, now):
+        task._navigator_dead_screen = None  # another screen: worth a try
+        return True
+    return False
+
+
+def _leave_task_fight(task) -> str:
+    """A task's own fight screen, left its own way before anything else is
+    pressed: "none", "left" or "stuck" (``task.leave_own_fight``).
+
+    塔洛斯 (YES-BD2 #90, player 2026-11-20): on its fight screen the top
+    right is ‖, where the house sits on other pages, and its 暂停 menu ends
+    in 点击继续, which reads as a popup to close.  The way home pressed the
+    blind house (暂停 opened), closed the menu by 点击继续, pressed back,
+    H and Esc, which do nothing in a fight, and went round again: eleven
+    minutes, stages 5-10, until the player stopped it."""
+    leave = getattr(task, "leave_own_fight", None)
+    if not callable(leave):
+        return "none"
+    try:
+        return str(leave() or "none")
+    except (TaskDisabledException, FinishedException):
+        raise
+    except Exception as exc:
+        task.log_info(f"恢复主页：看是不是还在战斗里时出错：{exc!r}")
+        return "none"
+
+
 def _recover_to_home(task, attempts: int) -> bool:
     vision = Vision(task)
     navigator = Navigator(task, vision)
@@ -364,27 +454,59 @@ def _recover_to_home(task, attempts: int) -> bool:
     keys_released = False
     home_key_pressed = False
     back_did_nothing = False
+    # The trade navigator's own presses changed nothing on this screen.
+    navigator_gave_up = False
     back_moved = 0
     escape_presses = 0
     escape_stopped = False
     square_presses = 0
+    real_back_pressed = False
+    house_presses = 0
+    house_blind_pressed = False
+    announcement_clears = 0
     for attempt in range(1, attempts + 1):
         if _home_now(navigator):
             return True
         if attempt == 1:
             _note_leaving_step(task, navigator)
+        fight = _leave_task_fight(task)
+        if fight == "left":
+            continue
+        if fight == "stuck":
+            task._recovery_why = "还在战斗画面里，按右上角暂停 → 离开退不出这场战斗"
+            task.log_warning(f"恢复主页：{task._recovery_why}。", notify=True)
+            _keep_failure_picture(task, navigator)
+            return False
         state = navigator.classify()
         task.info_set("恢复主页", f"第{attempt}次：{state.value}")
         if state == ScreenState.HOME:
             return True
-        if state in NAVIGATOR_STATES:
+        may_help = state in NAVIGATOR_STATES and _navigator_may_help(task, navigator)
+        if state in NAVIGATOR_STATES and not may_help and not navigator_gave_up:
+            # Pressed on this very screen already, and nothing changed.
+            navigator_gave_up = back_did_nothing = True
+            if state == ScreenState.SHOP:
+                break  # the shop has no other way out (see below)
+            task.log_info("恢复主页：这个画面跑商自己的返回已经按过没反应，直接改按 H 和 Esc。")
+        if may_help:
+            navigator_gave_up = False
             try:
                 if navigator.return_home().success:
+                    task._navigator_dead_screen = None
                     return True
             except (TaskDisabledException, FinishedException):
                 raise
             except Exception as exc:  # navigator paths assume trade context
                 task.log_warning(f"恢复主页：导航返回失败：{exc}")
+            if note_navigator_changed_nothing(task, navigator):
+                # Its presses (back, 补按, Esc) all left this screen as it
+                # was: called again it presses the same (player v0.4.6
+                # 2026-11-20: ten times here, ten more in the task's redo,
+                # 41 minutes on the 出售 page).  H and Esc below instead.
+                navigator_gave_up = back_did_nothing = True
+                if state == ScreenState.SHOP:
+                    break  # the shop has no other way out (see below)
+                task.log_info("恢复主页：跑商自己的返回按了没反应，画面没变，改按 H 和 Esc。")
             continue
         # Back, H and Esc do nothing in a story talk (bd2 session
         # 2026-11-01: 角色卡3's three-minute opening outlasted every attempt).
@@ -430,7 +552,11 @@ def _recover_to_home(task, attempts: int) -> bool:
                 return False
             continue
         frame = navigator.vision.capture()
-        if navigator.clear_home_announcement(frame):
+        # Capped: taps that did not bring 主页 were not on a notice, and the
+        # back arrow, H and Esc below must still get their turn (player 4K
+        # v0.4.1 2026-11-19: 10 taps on the 通行证 page, never a back press).
+        if navigator.clear_home_announcement(frame, announcement_clears):
+            announcement_clears += 1
             _wait_home_briefly(task, navigator, BACK_HOME_POLL_SECONDS)
             continue
         if _transition_frame(frame) and _wait_transition(task, navigator):
@@ -457,6 +583,29 @@ def _recover_to_home(task, attempts: int) -> bool:
         # after the last press must not get another back press.
         if attempt > 1 and _wait_home_briefly(task, navigator, 0.3):
             return True
+        if house_presses < TOP_RIGHT_HOME_PRESSES_MAX:
+            # Before back, H and Esc: a house at the top right is this page's
+            # own way home, and a mouse press needs no front.  Unread (guests
+            # walking behind it) on a page whose top-left press did nothing
+            # (餐厅: the page title sits there), that spot is the house: its
+            # fixed spot, once (4K live test 2026-11-09).  Not in a
+            # field (channel button): its HUD may be hidden and a press there
+            # walks the character.
+            blind = (
+                (back_did_nothing or back_moved >= BACK_MOVES_BEFORE_HOME_KEY)  # when H would come next
+                and not channel_seen
+                and not house_blind_pressed
+                # A trade page (the shop's top right holds its 「%」 button
+                # where the house would be): never pressed blind there.
+                and not navigator_gave_up
+            )
+            pressed = _press_top_right_home(task, navigator, navigator.vision.capture(), blind=blind)  # 不用确认：没回主页最多再按一次，再走返回/H/Esc
+            if pressed:
+                return True
+            if pressed is not None:
+                house_presses += 1
+                house_blind_pressed = house_blind_pressed or blind
+                continue
         if (
             attempt > 1
             and not home_key_pressed
@@ -514,6 +663,21 @@ def _recover_to_home(task, attempts: int) -> bool:
             channel_seen = True
             back_did_nothing = True
             continue
+        real_click = getattr(task, "real_mouse_click", None)
+        if escape_presses and not real_back_pressed and callable(real_click):
+            # Back, H and Esc have all left this screen as it was: the back
+            # once with the real mouse (player v0.4.26 2026-12-02: after a
+            # remote stream ended the game took no posted click, while the
+            # player's own mouse still worked).  Never on a channel button
+            # (handled above): only the back arrow, a harmless press.
+            real_back_pressed = True
+            if real_click(BACK_BUTTON_POINT, "恢复主页：左上角返回"):  # 不用确认：下一行看结果
+                if _wait_after_back(task, navigator, frame):
+                    return True
+                back_did_nothing = not _frames_differ(
+                    _thumb(frame), _thumb(navigator.vision.capture())
+                )
+                continue
         task.log_info("恢复主页：点击左上角返回。")
         task.operate_click(*BACK_BUTTON_POINT, after_sleep=0.5)
         # Live 2026-09-27: a fixed 1.5 s sleep plus a full classification per
@@ -527,11 +691,44 @@ def _recover_to_home(task, attempts: int) -> bool:
             back_moved += 1
     if navigator.classify() == ScreenState.HOME:
         return True
+    if navigator_gave_up and state == ScreenState.SHOP:
+        # The shop's only ways out are its back and Esc, both just pressed
+        # (back, 补按, Esc) with nothing changed; H does nothing in a shop
+        # (Leo 2026-11-20 「在這個介面按H是沒有用的」).  Stop with the reason
+        # instead of pressing on (player v0.4.6: 41 minutes).
+        task._recovery_why = _with_windows_facts(
+            task,
+            "商店页的返回、补按、Esc 和真鼠标点返回都没反应，画面一直没变，回不到主页"
+            if getattr(task, "real_mouse_click", None)
+            else "商店页的返回、补按和 Esc 都没反应，画面一直没变，回不到主页",
+        )
+        task.log_warning(f"恢复主页：{task._recovery_why}。", notify=True)
+        _keep_failure_picture(task, navigator)
+        return False
     if channel_seen:
         task._recovery_why = "还在广场之类的场景里，画面上方的主页按钮没有出现，放开移动键、按 H 和 Esc 也没回到主页"
         task.log_warning(f"恢复主页：{task._recovery_why}。", notify=True)
+    elif navigator_gave_up or real_back_pressed:
+        task._recovery_why = _with_windows_facts(
+            task, "返回、补按、H 和 Esc 都按了，画面一直停在同一页没变"
+        )
+        task.log_warning(f"恢复主页：{task._recovery_why}。", notify=True)
     _keep_failure_picture(task, navigator)
     return False
+
+
+def _with_windows_facts(task, why: str) -> str:
+    """``why`` and what Windows said about the game taking input, so the stop
+    line itself says it (the 问题摘要 shows only that line: player v0.4.26
+    2026-12-02 had no 「Windows 那边看到」 in it)."""
+    words = getattr(task, "game_input_facts_words", None)
+    try:
+        facts = words() if callable(words) else ""
+    except (TaskDisabledException, FinishedException):
+        raise
+    except Exception:
+        facts = ""
+    return f"{why}（Windows 那边看到：{facts}）" if facts else why
 
 
 def _note_leaving_step(task, navigator) -> None:

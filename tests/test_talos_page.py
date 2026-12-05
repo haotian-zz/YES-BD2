@@ -14,6 +14,28 @@ from src.tasks.talos import stages
 from src.ui.shell import actions, data, talos_page
 
 
+# The flow and screen tests are written for a nine-stage period (3x3, records
+# from 10-22), whatever period the shipped records are for now.
+_NINE = []
+
+
+def setUpModule():
+    from datetime import date as _date
+
+    for patch in (
+        mock.patch.object(stages, "STAGE_COUNT", 9),
+        mock.patch.object(stages, "missing_records", lambda root=None: []),
+        mock.patch.object(stages, "records_made", lambda root=None: _date(2026, 10, 22)),
+    ):
+        patch.start()
+        _NINE.append(patch)
+
+
+def tearDownModule():
+    while _NINE:
+        _NINE.pop().stop()
+
+
 class TalosPageTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -65,6 +87,11 @@ class TalosPageTest(unittest.TestCase):
         self.assertEqual(set(range(1, 10)), self.ticked())
         self.assertIn("先看", self.page.count.text())
 
+    def test_the_count_follows_the_stages(self):
+        self.progress = stages.Progress("x", {1})
+        self.page.refresh()
+        self.assertIn("已打完 1/9", self.page.count.text())
+
     def test_ticked_stages_are_the_run(self):
         self.page.tiles[1].check.toggle()  # replay a cleared one
         self.page.tiles[9].check.toggle()  # and leave 9 out
@@ -98,3 +125,131 @@ class TalosPageTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TalosInCloneTest(TalosPageTest):
+    """Leo 2026-11-19 「這個也要能在桌面分身跑」: 「在桌面分身跑」 under 开始打,
+    the ticks go with the job, a run there shows here."""
+
+    def setUp(self):
+        super().setUp()
+        self.task.name = "塔洛斯战术教材"
+        self.opened = []
+        flow = talos_page.clone_flow
+        for target, name, value in (
+            (flow, "available", lambda: True),
+            (flow, "busy_in_clone", lambda: False),
+            (flow, "ready_to_go", lambda: True),
+            (flow, "remote_task", lambda: None),
+            (flow, "open_clone", lambda window, task, stages=None: self.opened.append((task, stages))),
+            (actions, "can_start", lambda: True),
+            (data, "busy", lambda: False),
+        ):
+            patch = mock.patch.object(target, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.page.show()
+        self.addCleanup(self.page.close)
+        self.page.refresh()
+
+    def test_the_clone_start_is_under_the_start(self):
+        self.assertTrue(self.page.start_clone.isVisible())
+        self.assertTrue(self.page.start_clone.isEnabled())
+        self.assertIn("在桌面分身跑", self.page.start_clone.text())
+
+    def test_untouched_ticks_go_as_the_list_choice(self):
+        self.page.start_in_clone()
+        self.assertEqual([(self.task, None)], self.opened)
+        self.assertEqual([], self.started)  # nothing runs on this desktop
+
+    def test_ticked_stages_go_to_the_clone(self):
+        self.page.tiles[9].check.toggle()
+        self.page.start_in_clone()
+        self.assertEqual([(self.task, [3, 5, 6, 7, 8])], self.opened)
+
+    def test_ticked_stages_go_through_the_setup_notes(self):
+        # Remote Desktop off or Hello-only: the notes fix it, then open the
+        # clone; the ticks must still go (Codex P2 on #597).
+        asked = []
+        with (
+            mock.patch.object(talos_page.clone_flow, "ready_to_go", lambda: False),
+            mock.patch.object(
+                talos_page.clone_flow, "ask_and_start",
+                lambda window, task, stages=None: asked.append((task, stages)),
+            ),
+        ):
+            self.page.tiles[9].check.toggle()
+            self.page.start_in_clone()
+        self.assertEqual([(self.task, [3, 5, 6, 7, 8])], asked)
+        self.assertEqual([], self.opened)
+
+    def test_the_setup_notes_hand_the_stages_to_the_clone(self):
+        from src.ui.shell import clone_flow
+
+        opened = []
+        with (
+            mock.patch.object(clone_flow.data, "busy", lambda: False),
+            mock.patch.object(clone_flow.clone_desktop, "hello_only", lambda: True),
+            mock.patch.object(clone_flow.clone_desktop, "remote_desktop_service", lambda: "running"),
+            mock.patch.object(clone_flow.clone_desktop, "viewer_removed", lambda: False),
+            mock.patch.object(clone_flow.clone_desktop, "ready", lambda: True),
+            mock.patch.object(clone_flow.clone_desktop, "turn_off_hello_only", lambda: True),
+            mock.patch("qfluentwidgets.MessageBox") as box,
+            mock.patch.object(clone_flow, "shell_buttons", lambda box: None),
+            mock.patch.object(
+                clone_flow, "open_clone",
+                lambda window, task, run_mode=None, auto=None, stages=None: opened.append(stages) or True,
+            ),
+        ):
+            box.return_value.exec.return_value = True
+            clone_flow.ask_and_start(None, self.task, stages=[3, 5])
+        self.assertEqual([[3, 5]], opened)
+
+    def test_a_run_in_the_clone_shows_here(self):
+        from src.ui.shell.clone_flow import RemoteTask
+
+        remote = RemoteTask({"task": "塔洛斯战术教材", "running": True})
+        with mock.patch.object(talos_page.clone_flow, "remote_task", lambda: remote):
+            self.page.refresh()
+            self.assertFalse(self.page.start_button.isEnabled())
+            self.assertIn("桌面分身", self.page.start_button.text())
+            self.assertFalse(self.page.start_clone.isVisible())
+
+    def test_hidden_without_clone_support(self):
+        with mock.patch.object(talos_page.clone_flow, "available", lambda: False):
+            self.page.refresh()
+            self.assertFalse(self.page.start_clone.isVisible())
+
+
+class CloneJobStagesTest(unittest.TestCase):
+    """The ticks reach the task in the clone through the job file."""
+
+    def test_stages_ride_the_job(self):
+        import json
+        import tempfile
+        from pathlib import Path
+
+        from src.utils import clone_desktop
+
+        with tempfile.TemporaryDirectory() as folder:
+            job = Path(folder) / "job.json"
+            with (
+                mock.patch.object(clone_desktop, "DATA_DIR", Path(folder)),
+                mock.patch.object(clone_desktop, "JOB_FILE", job),
+            ):
+                clone_desktop.request_job("塔洛斯战术教材", None, stages=[3, 5])
+                self.assertEqual([3, 5], json.loads(job.read_text(encoding="utf-8"))["stages"])
+                clone_desktop.request_job("塔洛斯战术教材", None)
+                self.assertNotIn("stages", json.loads(job.read_text(encoding="utf-8")))
+
+    def test_the_task_in_the_clone_takes_them(self):
+        from src.ui.shell import clone_flow
+
+        task = SimpleNamespace(chosen_stages=None)
+        clone_flow._take_stages(task, [5, 3])
+        self.assertEqual([3, 5], task.chosen_stages)
+        clone_flow._take_stages(task, None)
+        self.assertIsNone(task.chosen_stages)
+        other = SimpleNamespace()
+        clone_flow._take_stages(other, [1])  # a task without stages: untouched
+        self.assertFalse(hasattr(other, "chosen_stages"))

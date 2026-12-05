@@ -131,7 +131,8 @@ from src.tasks.map_trade.trader_constants import (
     SHOP_MODE_TITLE_REGION,
 )
 from src.tasks.map_trade.navigator_trade import MERCHANT_BACK_LOOK_SECONDS
-from src.tasks.map_trade.vision import Vision
+from src.tasks.map_trade.vision import Vision, normalize_text
+from src.utils import game_text
 from src.tasks.MapTradeTask import MapTradeTask
 from src.utils.calibration import FHD_1080, reference_rect_to_relative_roi
 from src.utils.frozen_screen import FrozenScreen
@@ -508,7 +509,7 @@ class SellFlowTest(unittest.TestCase):
         trader._ensure_sell_list_at_top = lambda: setattr(
             trader, "_sell_cartridge_page", 0
         ) or True
-        trader._wait_for_shop_page = lambda shop_ids: confirmed.append(shop_ids) or True
+        trader._wait_for_shop_page = lambda shop_ids, **_kw: confirmed.append(shop_ids) or True
         trader._scroll_shop_cartridges = lambda scroll_amount, count, interval, after_sleep: (
             scrolls.append((scroll_amount, count, interval, after_sleep))
         )
@@ -516,7 +517,7 @@ class SellFlowTest(unittest.TestCase):
 
         self.assertTrue(trader.select_shop_tab("R2:火晶片"))
         # 第 1 页 → 第 3 页（R2）一口气滚 9+10=19 格，只确认目标页边界。
-        self.assertEqual([("E5", "R2")], confirmed)
+        self.assertEqual([("R2", "R7")], confirmed)
         self.assertEqual([(-1, 19, 0.0, 0.5)], scrolls)
         self.assertEqual(["R2"], selected)
         self.assertEqual(2, trader._sell_cartridge_page)
@@ -529,7 +530,7 @@ class SellFlowTest(unittest.TestCase):
             info_set=lambda *_args: None,
         )
         trader._sell_cartridge_page = 1
-        trader._wait_for_shop_page = lambda _shop_ids: True
+        trader._wait_for_shop_page = lambda _shop_ids, **_kw: True
         trader._scroll_shop_cartridges = lambda scroll_amount, count, interval, after_sleep: (
             scrolls.append((scroll_amount, count, interval, after_sleep))
         )
@@ -573,7 +574,8 @@ class SellFlowTest(unittest.TestCase):
             info_set=lambda *_args: None,
         )
         trader._sell_cartridge_page = 0
-        trader._wait_for_shop_page = lambda _shop_ids: False
+        trader._cartridge_visible = lambda _shop_id, _frame: False
+        trader._wait_for_shop_page = lambda _shop_ids, **_kw: False
         trader._scroll_shop_cartridges = lambda scroll_amount, count, interval, after_sleep: (
             scrolls.append((scroll_amount, count, interval, after_sleep))
         )
@@ -598,7 +600,8 @@ class SellFlowTest(unittest.TestCase):
             info_set=lambda *_args: None,
         )
         trader._sell_cartridge_page = 1
-        trader._wait_for_shop_page = lambda _shop_ids: False
+        trader._cartridge_visible = lambda _shop_id, _frame: False
+        trader._wait_for_shop_page = lambda _shop_ids, **_kw: False
         trader._scroll_shop_cartridges = lambda scroll_amount, count, interval, after_sleep: (
             scrolls.append((scroll_amount, count, interval, after_sleep))
         )
@@ -610,6 +613,62 @@ class SellFlowTest(unittest.TestCase):
         self.assertFalse(trader.select_shop_tab("E7:戏水女王"))
         self.assertEqual([(-1, 11, 0.0, 0.5)], scrolls)
         self.assertIsNone(trader._sell_cartridge_page)
+
+    def test_sell_shop_selection_uses_target_seen_without_page_markers(self):
+        """Player v0.3.16 2026-11-15: 「向下滚动后未确认第2页边界卡带：角色游戏卡1
+        杰登之门、剧情游戏卡11 虚假游戏」 stopped 奶酪 (剧情游戏卡19).  The page's
+        boundary cartridges are only one way to know where the list is; the
+        cartridge to sell in, seen on screen, is enough."""
+
+        for top_row in (5, None):
+            with self.subTest(top_row=top_row):
+                trader = object.__new__(Trader)
+                logs, picked = [], []
+                trader.task = SimpleNamespace(
+                    log_info=logs.append,
+                    log_warning=lambda *_args: None,
+                    info_set=lambda *_args: None,
+                )
+                trader._sell_cartridge_page = 0
+                trader._wait_for_shop_page = lambda _shop_ids, **_kw: False
+                trader._scroll_shop_cartridges = lambda **_kw: None
+                trader.vision = SimpleNamespace(
+                    capture=lambda: np.zeros((1080, 1920, 3), dtype=np.uint8)
+                )
+                trader._shop_list_top_row_index = lambda _frame, row=top_row: row
+                trader._cartridge_visible = lambda shop_id, _frame: shop_id == "S19"
+                trader._select_purchase_cartridge = lambda shop_id: picked.append(shop_id) or True
+
+                self.assertTrue(trader.select_shop_tab("S19:被遗忘的战争"))
+                self.assertEqual(["S19"], picked)
+                self.assertEqual(1, trader._sell_cartridge_page)
+                self.assertTrue(any("就在画面上" in message for message in logs))
+
+    def test_sell_picks_target_at_once_when_a_boundary_cartridge_is_gone(self):
+        """解放版 live 12-03: the 活动 cartridges became character ones, so page
+        3's E5 never shows; R6 (黑啤酒炖锅) was seen every 2.5 s, yet 卖 waited
+        2 × 4 s for E5 and the 10 s still-screen guard stopped it, four times."""
+
+        trader = object.__new__(Trader)
+        picked, waits = [], []
+        trader.task = SimpleNamespace(
+            log_info=lambda *_args: None,
+            log_warning=lambda *_args: None,
+            info_set=lambda *_args: None,
+            sleep=waits.append,
+        )
+        trader._status = lambda *_args: None
+        trader._sell_cartridge_page = 1
+        trader._scroll_shop_cartridges = lambda **_kw: None
+        trader.vision = SimpleNamespace(capture=lambda: np.zeros((1080, 1920, 3), dtype=np.uint8))
+        seen = {shop_id: object() for shop_id in ("R2", "R3", "R4", "R5", "R6", "R7")}
+        trader._confirmed_shop_cartridge_detections = lambda _frame: dict(seen)
+        trader._select_purchase_cartridge = lambda shop_id: picked.append(shop_id) or True
+
+        self.assertTrue(trader.select_shop_tab("R6:御剑传"))
+        self.assertEqual(["R6"], picked)
+        self.assertEqual([], waits)  # the first frame was enough
+        self.assertEqual(2, trader._sell_cartridge_page)
 
     def test_sell_shop_selection_resets_page_when_reanchor_fails(self):
         scrolls = []
@@ -651,6 +710,70 @@ class SellFlowTest(unittest.TestCase):
             selected,
         )
         self.assertEqual(["a_item", "c_item", "b_item"], sold)
+
+    def _locked_cartridge_trader(self, select_results):
+        """A seller whose cartridge picks answer from ``select_results``."""
+
+        trader = object.__new__(Trader)
+        logs, warnings, calls, sold = [], [], [], []
+        answers = list(select_results)
+        trader.task = SimpleNamespace(
+            config={},
+            log_info=logs.append,
+            log_warning=lambda message, **_kw: warnings.append(message),
+            info_set=lambda *_args: None,
+        )
+
+        def select(shop):
+            calls.append((shop, trader._sell_cartridge_page))
+            return answers.pop(0) if answers else True
+
+        trader.select_shop_tab = select
+        trader._sell_selected_entry = lambda entry: sold.append(entry.item) or True
+        trader._sale_date_changed = lambda: False
+        return trader, logs, warnings, calls, sold
+
+    def test_locked_cartridge_skips_its_item_and_sells_the_rest(self):
+        """Player v0.3.16 2026-11-14: 芥末 sells in 剧情游戏卡16, which the
+        player has not unlocked.  「商店卡带选择失败」 failed the whole 卖, which
+        went home and searched every item again, the same way (the shop
+        opened, thought and closed over and over).  Now the item is skipped
+        with the reason and the rest are sold; 卖 does not fail."""
+
+        trader, _logs, warnings, calls, sold = self._locked_cartridge_trader(
+            [True, False, False, True]
+        )
+        entries = [
+            CalendarEntry("胡萝卜", "S7:愤怒天使"),
+            CalendarEntry("芥末", "S16:三国同盟"),
+            CalendarEntry("奶酪", "S19:被遗忘的战争"),
+        ]
+
+        result = trader._sell_resolved_entries(entries)
+
+        self.assertIs(True, result)
+        self.assertEqual(["胡萝卜", "奶酪"], sold)
+        # Tried once more from the top of the list (page unknown = None).
+        self.assertEqual(
+            ["S7:愤怒天使", "S16:三国同盟", "S16:三国同盟", "S19:被遗忘的战争"],
+            [shop for shop, _page in calls],
+        )
+        self.assertIsNone(calls[2][1])
+        self.assertTrue(
+            any("剧情游戏卡16" in message and "可能还没解锁" in message for message in warnings)
+        )
+        self.assertFalse(any("最高价出售失败" in message for message in warnings))
+
+    def test_cartridge_found_on_second_look_is_sold(self):
+        trader, logs, _warnings, calls, sold = self._locked_cartridge_trader([False, True])
+        trader._sell_cartridge_page = 0
+
+        result = trader._sell_resolved_entries([CalendarEntry("芥末", "S16:三国同盟")])
+
+        self.assertIs(True, result)
+        self.assertEqual(["芥末"], sold)
+        self.assertEqual(2, len(calls))
+        self.assertTrue(any("回卡带清单最上面再找一次" in message for message in logs))
 
     def test_run_sell_stops_before_calendar_when_sell_page_is_not_confirmed(self):
         trader = object.__new__(Trader)
@@ -1053,7 +1176,7 @@ class SellFlowTest(unittest.TestCase):
 
     def test_missing_120_percent_before_any_sale_skips_the_item(self):
         trader = object.__new__(Trader)
-        trader._move_sale_list = lambda _direction: True
+        trader._move_sale_list = lambda _direction, from_first_card=False: True
         trader._scroll_sale_list_to_top = lambda: None
         trader.task = SimpleNamespace(
             operate_click=lambda *_args, **_kwargs: None,
@@ -1069,6 +1192,8 @@ class SellFlowTest(unittest.TestCase):
             return None
 
         trader._wait_sale_item_candidates = fail_wait
+        # No other cartridge to switch to (tests/test_sell_list_reopen.py covers it).
+        trader._reopen_sale_cartridge = lambda _entry: False
 
         # Nothing was clicked: the item is skipped (unavailable) so later
         # items are still sold, instead of stopping the day.
@@ -1086,7 +1211,7 @@ class SellFlowTest(unittest.TestCase):
         candidate = SimpleNamespace(center=(620, 572))
         scans = [([candidate], frame), None]
         trader = object.__new__(Trader)
-        trader._move_sale_list = lambda _direction: True
+        trader._move_sale_list = lambda _direction, from_first_card=False: True
         trader._scroll_sale_list_to_top = lambda: None
         trader.task = SimpleNamespace(
             config={},
@@ -1129,7 +1254,7 @@ class SellFlowTest(unittest.TestCase):
         candidate = SimpleNamespace(center=(620, 572))
         scans = [([candidate], frame), None]
         trader = object.__new__(Trader)
-        trader._move_sale_list = lambda _direction: True
+        trader._move_sale_list = lambda _direction, from_first_card=False: True
         trader._scroll_sale_list_to_top = lambda: None
         trader.task = SimpleNamespace(
             config={},
@@ -1169,7 +1294,7 @@ class SellFlowTest(unittest.TestCase):
         candidate = SimpleNamespace(center=(620, 572))
         locate_calls = []
         trader = object.__new__(Trader)
-        trader._move_sale_list = lambda _direction: True
+        trader._move_sale_list = lambda _direction, from_first_card=False: True
         trader._scroll_sale_list_to_top = lambda: None
         trader.task = SimpleNamespace(
             config={},
@@ -1239,7 +1364,7 @@ class SellFlowTest(unittest.TestCase):
         client_clicks = []
         frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
         trader = object.__new__(Trader)
-        trader._move_sale_list = lambda _direction: True
+        trader._move_sale_list = lambda _direction, from_first_card=False: True
         trader._scroll_sale_list_to_top = lambda: None
         trader.task = SimpleNamespace(
             config={"出售保险": False},
@@ -1284,7 +1409,7 @@ class SellFlowTest(unittest.TestCase):
     def _reserve_trader(self, owned_counts):
         frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
         trader = object.__new__(Trader)
-        trader._move_sale_list = lambda _direction: True
+        trader._move_sale_list = lambda _direction, from_first_card=False: True
         trader._scroll_sale_list_to_top = lambda: None
         messages = []
         trader.task = SimpleNamespace(
@@ -1459,7 +1584,7 @@ class SellFlowTest(unittest.TestCase):
         scans = [([first], frame), ([second], frame), None]
         clicked = []
         trader = object.__new__(Trader)
-        trader._move_sale_list = lambda _direction: True
+        trader._move_sale_list = lambda _direction, from_first_card=False: True
         trader._scroll_sale_list_to_top = lambda: None
         trader.task = SimpleNamespace(
             config={},log_info=lambda *_args: None)
@@ -1861,13 +1986,14 @@ class SellFlowTest(unittest.TestCase):
 
     def test_partial_sale_is_confirmed_by_the_card_stock_number(self):
         # Live 4K 2026-11-05: 353 甜椒 of 2640 sold, the card stayed in place
+        # (name where FHD cards sit: x=596, inside SALE_ITEM_LIST_REGION)
         # and no toast was read, so the sale was left out of the report.
-        name = SimpleNamespace(name="甜椒", x=435, y=149, width=40, height=20)
-        after = [name, SimpleNamespace(name="2287", x=378, y=198, width=45, height=21)]
+        name = SimpleNamespace(name="甜椒", x=596, y=149, width=40, height=20)
+        after = [name, SimpleNamespace(name="2287", x=539, y=198, width=45, height=21)]
         logs = []
         trader = self._partial_sale_trader([after, after], logs)
         entry = CalendarEntry("甜椒", "S3")
-        signature = (("甜椒", 435, 149, 40, 20),)
+        signature = (("甜椒", 596, 149, 40, 20),)
         self.assertTrue(
             trader._wait_sale_completion(
                 entry,
@@ -1886,15 +2012,15 @@ class SellFlowTest(unittest.TestCase):
     def test_partial_sale_counts_any_drop_within_what_was_chosen(self):
         # Leo 11-05: not only the exact sum; any lower stock the sale can
         # reach counts, and the report takes the real drop.
-        name = SimpleNamespace(name="甜椒", x=435, y=149, width=40, height=20)
-        after = [name, SimpleNamespace(name="2300", x=378, y=198, width=45, height=21)]
+        name = SimpleNamespace(name="甜椒", x=596, y=149, width=40, height=20)
+        after = [name, SimpleNamespace(name="2300", x=539, y=198, width=45, height=21)]
         logs = []
         trader = self._partial_sale_trader([after, after], logs)
         self.assertTrue(
             trader._wait_sale_completion(
                 CalendarEntry("甜椒", "S3"),
                 np.zeros((1080, 1920, 3), dtype=np.uint8),
-                (("甜椒", 435, 149, 40, 20),),
+                (("甜椒", 596, 149, 40, 20),),
                 timeout=5.0,
                 before_toast_id=5,
                 owned=2640,
@@ -2786,7 +2912,8 @@ class BuyEntryTest(unittest.TestCase):
                 if warnings:
                     self.assertIn(MERCHANT_PROMPT_FAILURE_MESSAGE, warnings[0])
 
-    def test_buy_entry_uses_seven_quick_page_labels_and_story_badge_templates(self):
+    def test_buy_entry_uses_six_quick_page_labels_and_story_badge_templates(self):
+        # 12-03 layout: 活动游戏卡 gone, 每周奖励 new (not required yet).
         self.assertEqual(
             (
                 "最近",
@@ -2795,11 +2922,10 @@ class BuyEntryTest(unittest.TestCase):
                 "角色游戏卡",
                 "战斗玩法游戏卡带",
                 "生活玩法游戏卡带",
-                "活动游戏卡",
             ),
             QUICK_SWITCH_PAGE_KEYWORDS,
         )
-        self.assertEqual((557 / 1920, 877 / 1080), STORY_CATEGORY_POINT)
+        self.assertEqual((740 / 1920, 832 / 1080), STORY_CATEGORY_POINT)
         # The trade runs at chapter 1 血骑士's merchant 无聊收集狂大叔.
         self.assertEqual(1, TRADE_STORY_NUMBER)
         self.assertEqual("Q_sp1", MERCHANT_CARD_ID)
@@ -2808,7 +2934,7 @@ class BuyEntryTest(unittest.TestCase):
             "quick_switch_cartridges/story_cartridge_badge_01.png",
             dict(STORY_BADGE_SPECS)[TRADE_STORY_NUMBER].file_name,
         )
-        self.assertEqual((0.0, 908 / 1080, 1.0, 1.0), QUICK_SWITCH_CARTRIDGE_REGION)
+        self.assertEqual((0.0, 868 / 1080, 1.0, 1.0), QUICK_SWITCH_CARTRIDGE_REGION)
         self.assertEqual(tuple(range(1, 21)), tuple(value[0] for value in STORY_BADGE_SPECS))
         self.assertEqual(
             "quick_switch_cartridges/story_cartridge_badge_06.png",
@@ -2869,7 +2995,17 @@ class BuyEntryTest(unittest.TestCase):
 
         self.assertIs(merchant, navigator._merchant_prompt_box(frame))
         self.assertEqual([(frame, "商人互动按钮", MERCHANT_PROMPT_OCR_ROI)], ocr_calls)
-        self.assertEqual(r"收集狂大叔|洛[兹茲]", MERCHANT_PROMPT_PATTERN)
+
+        # The 繁中 client's 「無聊的收藏狂大叔」 as OCR read it on the 2K clone
+        # (2026-11-18): whole, cut short, and 大 misread as 人.
+        for name in ("F 无聊的收藏狂大叔", "无聊的收藏狂", "无聊的收藏狂人叔", "F無聊的收藏狂大叔"):
+            with self.subTest(name=name):
+                boxes["value"] = [
+                    SimpleNamespace(name=name, x=1000, y=380, width=160, height=40)
+                ]
+                navigator.vision.simplify = lambda value: value.replace("無聊", "无聊")
+                self.assertIs(boxes["value"][0], navigator._merchant_prompt_box(frame))
+        navigator.vision.simplify = lambda value: value
 
         # 梦幻广场's merchant (live 4K 2026-10-20).
         for name in ("F 洛兹", "洛兹", "F洛茲"):
@@ -3246,6 +3382,110 @@ class TradeMerchantNavigationTest(unittest.TestCase):
         self.assertEqual(["card"], events)
         self.assertTrue(any("剧情游戏卡1" in line for line in self.infos))
 
+    # 跑商地点 = 第一章 (Leo 2026-11-18: players said the square gets stuck) --
+
+    def _chapter1_navigator(self, **overrides):
+        from src.tasks.map_trade.trade_place import PLACE_CHAPTER1, TRADE_PLACE_KEY
+
+        navigator = self._navigator(
+            SimpleNamespace(capture=lambda: None),
+            config={"加载页面等待秒数": 45.0, TRADE_PLACE_KEY: PLACE_CHAPTER1},
+            clear_field_followers=lambda: "absent",
+            **overrides,
+        )
+        navigator._merchant_prompt_box = lambda _frame: None
+        return navigator
+
+    def test_chapter1_pick_goes_to_the_story_card_without_the_square(self):
+        events = []
+        navigator = self._chapter1_navigator()
+        navigator._enter_square = lambda: self.fail("第一章 picked and reached: no square")
+        navigator._enter_trade_card = lambda: (
+            events.append("card") or NavigationResult(True, ScreenState.SANDBOX, MERCHANT_CARD_ID)
+        )
+        navigator._wait_for_merchant_prompt = lambda timeout: events.append("prompt") or True
+        stages = []
+        navigator._status = lambda key, value: stages.append(value) if key == "当前阶段" else None
+
+        self.assertTrue(navigator.go_to_trade_merchant().success)
+        self.assertEqual(["card", "prompt"], events)
+        self.assertEqual(["找商人无聊收集狂大叔"], stages)
+        self.assertEqual([], self.infos)
+
+    def test_chapter1_pick_names_his_stage_before_the_trip(self):
+        # enter_q_sp6_buy_flow shows 当前阶段 before going: the picked merchant.
+        self.assertEqual("找商人无聊收集狂大叔", self._chapter1_navigator()._merchant_stage())
+        self.assertEqual("找商人洛兹", self._navigator()._merchant_stage())
+
+    def test_chapter1_pick_falls_back_to_the_square_when_the_card_fails(self):
+        events = []
+        navigator = self._chapter1_navigator()
+        navigator._enter_trade_card = lambda: (
+            events.append("card") or NavigationResult(False, ScreenState.CARD_MENU, "角标没认出")
+        )
+        navigator._enter_square = lambda: (
+            events.append("square") or NavigationResult(True, ScreenState.SANDBOX, "梦幻广场")
+        )
+        navigator._wait_for_merchant_prompt = lambda timeout: True
+
+        self.assertTrue(navigator.go_to_trade_merchant().success)
+        self.assertEqual(["card", "square"], events)
+        self.assertTrue(
+            any("没能进入剧情游戏卡1" in line and "梦幻广场" in line for line in self.infos)
+        )
+
+    def test_chapter1_pick_falls_back_to_the_square_when_his_walk_fails(self):
+        # The square's entry goes back to 主页 itself.
+        events = []
+        navigator = self._chapter1_navigator()
+        navigator._enter_trade_card = lambda: (
+            events.append("card") or NavigationResult(True, ScreenState.SANDBOX, MERCHANT_CARD_ID)
+        )
+        navigator._enter_square = lambda: (
+            events.append("square") or NavigationResult(True, ScreenState.SANDBOX, "梦幻广场")
+        )
+        walks = iter([False, True])
+        navigator._wait_for_merchant_prompt = lambda timeout: False
+        navigator._walk_to_merchant = lambda: events.append("walk") or next(walks)
+        navigator.classify = lambda *_a: ScreenState.SANDBOX
+
+        self.assertTrue(navigator.go_to_trade_merchant().success)
+        self.assertEqual(["card", "walk", "square", "walk"], events)
+        self.assertTrue(any("剧情游戏卡1里没走到商人旁" in line for line in self.infos))
+
+    def test_chapter1_pick_reports_the_square_failure_when_both_fail(self):
+        navigator = self._chapter1_navigator()
+        navigator._enter_trade_card = lambda: NavigationResult(False, ScreenState.CARD_MENU, "x")
+        failure = NavigationResult(False, ScreenState.HOME, "点广场卡带后没认出梦幻广场")
+        navigator._enter_square = lambda: failure
+
+        self.assertIs(failure, navigator.go_to_trade_merchant())
+
+    def test_square_walk_failing_with_no_way_home_does_not_try_the_card(self):
+        navigator = self._navigator(
+            SimpleNamespace(capture=lambda: None), clear_field_followers=lambda: "absent"
+        )
+        navigator._merchant_prompt_box = lambda _frame: None
+        navigator._enter_square = lambda: NavigationResult(True, ScreenState.SANDBOX, "梦幻广场")
+        navigator._wait_for_merchant_prompt = lambda timeout: False
+        navigator._walk_to_merchant = lambda: False
+        navigator.classify = lambda *_a: ScreenState.SANDBOX
+        navigator.return_home = lambda: NavigationResult(False, ScreenState.UNKNOWN, "回不去")
+        navigator._enter_trade_card = lambda: self.fail("no way home: no story card")
+
+        result = navigator.go_to_trade_merchant()
+
+        self.assertFalse(result.success)
+        self.assertEqual(MERCHANT_PROMPT_FAILURE_MESSAGE, result.message)
+
+    def test_unknown_trade_place_is_the_square(self):
+        from src.tasks.map_trade.trade_place import PLACE_SQUARE, TRADE_PLACE_KEY, trade_place
+
+        self.assertEqual(PLACE_SQUARE, trade_place({}))
+        self.assertEqual(PLACE_SQUARE, trade_place(None))
+        self.assertEqual(PLACE_SQUARE, trade_place({TRADE_PLACE_KEY: "第九章"}))
+        self.assertEqual("第一章", trade_place({TRADE_PLACE_KEY: " 第一章 "}))
+
     def _square_navigator(self, landings, recent_is_pvp=False, menu_ok=True, page_left=True):
         events = []
         navigator = self._navigator(
@@ -3611,13 +3851,31 @@ class TradeMerchantNavigationTest(unittest.TestCase):
             self.events[2:],
         )
 
-    def test_walk_to_merchant_fails_when_area_map_icon_is_missing(self):
-        navigator = self._walk_navigator()
-        navigator._confirm_travel = lambda: "unreachable"
-        navigator._walk_via_area_map = lambda: False
-        navigator._wait_for_merchant_prompt = lambda _timeout: self.fail("no walk started")
+    def test_no_map_icon_in_his_room_still_finds_him_where_he_stands(self):
+        # 2K 繁中 2026-11-18, 剧情游戏卡1: 「现在无法移动的区域」 right beside
+        # him, and his map icon hidden under the player's own marker.  Giving
+        # up sent the run to the square; now his name or F decides.
+        for prompt, field, expected in (
+            (True, ScreenState.SANDBOX, True),
+            (False, ScreenState.SANDBOX, True),
+            (False, ScreenState.UNKNOWN, False),
+        ):
+            with self.subTest(prompt=prompt, field=field):
+                navigator = self._walk_navigator()
+                navigator._confirm_travel = lambda: "unreachable"
+                navigator._walk_via_area_map = lambda: False
+                waits = []
+                navigator._wait_for_merchant_prompt = lambda timeout, p=prompt: (
+                    waits.append(timeout) or p
+                )
+                navigator.classify = lambda *_a, f=field: f
 
-        self.assertFalse(navigator._walk_to_merchant())
+                self.assertEqual(expected, navigator._walk_to_merchant())
+                self.assertEqual([MERCHANT_ARRIVAL_TIMEOUT], waits)
+                self.assertEqual(
+                    not prompt and field == ScreenState.SANDBOX,
+                    getattr(navigator, "_merchant_prompt_unread", False),
+                )
 
     def test_walk_to_merchant_fails_when_prompt_never_appears(self):
         navigator = self._walk_navigator()
@@ -3881,6 +4139,11 @@ class BuyPhaseAndClassifyTest(unittest.TestCase):
                 patcher = patch.object(Navigator, name, lambda _self: False)
                 patcher.start()
                 self.addCleanup(patcher.stop)
+            # These tests drive the full classify; the shop's quick look
+            # (ShopLeaveAtOnceTest) is left out.
+            patcher = patch.object(Navigator, "_shop_state_at_once", lambda _self: None)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def test_classify_rois_keep_reference_rect_boundaries_at_supported_resolutions(self):
         roi_pairs = (
@@ -5193,6 +5456,26 @@ class BuyPhaseAndClassifyTest(unittest.TestCase):
         self.assertTrue(Navigator._card_menu_text("最近 店长游戏卡 剧情游戏卡 角色"))
         self.assertTrue(Navigator._card_menu_text("游戏卡珍藏集"))
 
+    def test_quick_bar_since_1203_is_the_card_menu_on_both_clients(self):
+        # Tab row read live 12-03 (简中 解放版 4K and 繁中 2K, 1080p boxes).
+        tabs = {
+            False: (("最近", 92, 52), ("每周奖励", 280, 88), ("店长游戏卡", 478, 106), ("剧情游戏卡", 684, 108)),
+            True: (("最近", 92, 52), ("每週獎勵", 276, 94), ("店長遊戲卡帶", 470, 122), ("故事遊戲卡帶", 674, 130)),
+        }
+        x, _y, width, _h = CLASSIFY_CARD_MENU_CATEGORY_REFERENCE_ROI
+        for traditional, row in tabs.items():
+            with self.subTest(traditional=traditional):
+                # Every tab the check needs lies inside the box it reads.
+                for _text, left, tab_width in row:
+                    self.assertLessEqual(left + tab_width, x + width)
+                text = normalize_text(" ".join(game_text.to_tool_text(t, traditional) for t, _l, _w in row))
+                self.assertTrue(Navigator._card_menu_text(text))
+                # 剧情 cut at the box edge (the 700 px box read 「剧」): the
+                # new 每周奖励 tab is enough.
+                cut = normalize_text(" ".join(game_text.to_tool_text(t, traditional) for t, _l, _w in row[:3]))
+                self.assertTrue(Navigator._card_menu_text(cut + "剧"))
+        self.assertFalse(Navigator._card_menu_text("每周奖励"))
+
     def test_trade_classify_requires_interaction_options_and_talent_cards(self):
         frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
         cases = (
@@ -5693,7 +5976,7 @@ class BuyPhaseAndClassifyTest(unittest.TestCase):
             actions,
         )
 
-    def test_buy_quick_page_requires_all_seven_labels(self):
+    def test_buy_quick_page_requires_all_six_labels(self):
         task = SimpleNamespace(
             config={},
             sleep=lambda *_args: None,
@@ -5701,8 +5984,7 @@ class BuyPhaseAndClassifyTest(unittest.TestCase):
         )
         text = {
             "value": (
-                "最近 店长游戏卡 剧情游戏卡 角色游戏卡 "
-                "战斗玩法游戏卡带 生活玩法游戏卡带"
+                "最近 每周奖励 店长游戏卡 剧情游戏卡 角色游戏卡 战斗玩法游戏卡带"
             )
         }
         vision = SimpleNamespace(
@@ -5714,7 +5996,7 @@ class BuyPhaseAndClassifyTest(unittest.TestCase):
         navigator.ensure_small_minimap = lambda: True
 
         self.assertFalse(navigator._wait_for_quick_switch_page(timeout=0.0))
-        text["value"] += " 活动游戏卡"
+        text["value"] += " 生活玩法游戏卡带"
         self.assertTrue(navigator._wait_for_quick_switch_page(timeout=0.0))
 
     def test_buy_story_category_requires_label_and_visual_highlight(self):
@@ -5729,7 +6011,9 @@ class BuyPhaseAndClassifyTest(unittest.TestCase):
             capture=lambda: np.zeros((1080, 1920, 3), dtype=np.uint8),
             ocr_text=lambda *_args: text["value"],
             simplify=lambda value: value,
-            bright_neutral_ratio=lambda *_args: highlight["value"],
+            bright_neutral_ratio=lambda _frame, region: (
+                highlight["value"] if region == STORY_CATEGORY_HIGHLIGHT_REGION else 0.0
+            ),
         )
         navigator = Navigator(task, vision)
         navigator.ensure_small_minimap = lambda: True
@@ -5743,7 +6027,9 @@ class BuyPhaseAndClassifyTest(unittest.TestCase):
 
     def test_story_category_highlight_region_uses_1920_reference_ratios(self):
         self.assertEqual(
-            (445 / 1920, 840 / 1080, 670 / 1920, 915 / 1080),
+            # The tab's middle only, above the cards' hotkey labels (y 862+
+            # since the 12-03 layout).
+            (670 / 1920, 802 / 1080, 810 / 1920, 857 / 1080),
             STORY_CATEGORY_HIGHLIGHT_REGION,
         )
 
@@ -5779,6 +6065,7 @@ class ReturnHomeScreensTest(unittest.TestCase):
         navigator.classify = lambda: next(states)
         navigator._discount_close_dialog_shown = lambda: dialog
         navigator._merchant_menu_shown = lambda: merchant
+        navigator._shop_state_at_once = lambda: None
         navigator._click_shop_close_control = lambda **kwargs: actions.append("close")
         navigator._click_chapter_home_button = lambda **kwargs: actions.append("home")
         navigator._wait_for_cartridge_home = lambda **kwargs: True
@@ -5870,6 +6157,7 @@ class PlainShopForSellingTest(unittest.TestCase):
         clicks = []
         navigator = self._navigator(clicks=clicks)
         navigator._discount_close_dialog_shown = lambda: False
+        navigator._shop_state_at_once = lambda: None
         navigator.classify = lambda: ScreenState.UNKNOWN
         navigator._merchant_menu_shown = lambda: True
         navigator._click_shop_close_control = lambda **_k: clicks.append(("close",))

@@ -244,6 +244,85 @@ class TimeoutTest(_WatchdogCase):
         self.assertEqual([("controller", False)], opened)
 
 
+class GameGoneTest(_WatchdogCase):
+    """等游戏可以截图 stops waiting once the game is gone (live 2026-11-17:
+    Play Games closed the game in a 桌面分身 and ok waited 180 s twice)."""
+
+    def _wait(self, running, hold=False, checks=100):
+        controller = _Controller()
+        run = watchdog.StartRun(controller, None, False)
+        run.hold_timeouts = hold
+        with watchdog._runs_lock:
+            watchdog._runs[run.thread_ident] = run
+        self.addCleanup(watchdog._runs.pop, run.thread_ident, None)
+        clock = [0.0]
+        looks = []
+        check = watchdog._wrap_check_device_error(lambda self: "BrownDust II.exe is not connected")
+
+        def ok_wait(self):  # ok's loop: a look every 2 s until start_timeout
+            for _ in range(checks):
+                clock[0] += 2.0
+                looks.append(clock[0])
+                check(self)
+            self_signals.starting_emulator.emit(True, "Start game timeout!", 0)
+            return False
+
+        self_signals = self.signals
+        wait = watchdog._step(watchdog.STEP_READY, watchdog._wrap_wait_ready(ok_wait))
+        states = iter(running)
+        last = [None]
+
+        def game_running():
+            last[0] = next(states, last[0])
+            return last[0]
+
+        start_controller = SimpleNamespace(communicate=self.signals)
+        real_import = watchdog.import_module
+        with (
+            mock.patch.object(watchdog, "monotonic", lambda: clock[0]),
+            mock.patch("src.utils.game_process.game_running", game_running),
+            mock.patch.object(
+                watchdog,
+                "import_module",
+                lambda name: start_controller if name == "ok.core.start_controller" else real_import(name),
+            ),
+        ):
+            result = wait(controller)
+        return result, run, looks
+
+    def test_a_game_that_closed_ends_the_wait_after_20_s(self):
+        result, run, looks = self._wait([True, True, False], hold=True)
+        self.assertFalse(result)
+        self.assertTrue(run.game_gone)
+        self.assertLessEqual(looks[-1], 4 + watchdog.GAME_GONE_SECONDS + 2)
+        self.assertEqual(watchdog.STEP_READY, run.held_timeout)  # the next round opens it again
+        self.assertEqual([], self.bus.emitted("starting"))
+
+    def test_the_last_round_says_the_game_closed(self):
+        result, run, _looks = self._wait([False])
+        self.assertFalse(result)
+        done, error, _ = self.bus.emitted("starting")[-1]
+        self.assertTrue(done)
+        self.assertEqual(watchdog.GAME_GONE_MESSAGE, error)
+
+    def test_a_running_game_waits_the_whole_time(self):
+        _result, run, looks = self._wait([True])
+        self.assertEqual(100, len(looks))
+        self.assertFalse(run.game_gone)
+
+    def test_a_short_gap_while_the_starter_reopens_the_game_is_waited_out(self):
+        _result, run, looks = self._wait([True, False, False, False, False, True])
+        self.assertEqual(100, len(looks))
+        self.assertFalse(run.game_gone)
+
+    def test_when_it_cannot_tell_nothing_changes(self):
+        _result, run, looks = self._wait([None])
+        self.assertEqual(100, len(looks))
+        self.assertFalse(run.game_gone)
+        done, error, _ = self.bus.emitted("starting")[-1]
+        self.assertIn("等了 180 秒", error)
+
+
 class StartAgainTest(unittest.TestCase):
     def test_a_new_press_does_not_wait_behind_a_stuck_start(self):
         ran = threading.Event()
@@ -386,6 +465,241 @@ class RealStartFlowTest(unittest.TestCase):
         self.assertIn((True, None, 0), starting)
         ((message, *_rest),) = bus.emitted("notification")
         self.assertIn("「截一张游戏画面」卡了", message)
+
+
+    def test_ok_wait_ends_once_the_game_is_gone(self):
+        """ok's own 等游戏可以截图 loop, with the game closed after it opened."""
+        from ok import og
+        from ok.core import start_controller
+
+        watchdog.install_start_watchdog()
+        bus = _Bus()
+        clock = [1000.0]
+        fake_time = SimpleNamespace(
+            time=lambda: clock[0],
+            sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
+        )
+        device_manager = SimpleNamespace(
+            do_refresh=lambda *a: None,
+            get_preferred_device=lambda: {"connected": False, "device": "windows", "nick": "BD2"},
+            capture_method=SimpleNamespace(connected=lambda: False),
+            device_connected=lambda: True,
+        )
+        controller = start_controller.StartController.__new__(start_controller.StartController)
+        controller.config = {}
+        controller.exit_event = threading.Event()
+        controller.start_timeout = 180
+        run = watchdog.StartRun(controller, None, False)
+        run.hold_timeouts = True
+        with watchdog._runs_lock:
+            watchdog._runs[run.thread_ident] = run
+        self.addCleanup(watchdog._runs.pop, run.thread_ident, None)
+        with (
+            mock.patch.object(og, "device_manager", device_manager, create=True),
+            mock.patch.object(start_controller, "time", fake_time),
+            mock.patch.object(watchdog, "monotonic", lambda: clock[0]),
+            mock.patch.object(
+                start_controller.communicate.starting_emulator, "_signal", bus.starting_emulator
+            ),
+            mock.patch("src.utils.game_process.game_running", lambda: False),
+        ):
+            self.assertFalse(controller._wait_until_device_ready())
+        self.assertLess(clock[0] - 1000.0, 30)  # not the whole 180 s
+        self.assertTrue(run.game_gone)
+        self.assertEqual(watchdog.STEP_READY, run.held_timeout)
+
+
+class CancelStartTest(unittest.TestCase):
+    """玩家 2026-12-04：「启动失败后，会一直卡这里，什么都操作不了，只能退出软件」.
+
+    ok's 「正在启动，N 秒后超时」 covers the whole window with no button, for
+    up to 180 s × 2 waits × 2 rounds; 取消 ends the start at once.
+    """
+
+    def _controller(self):
+        from ok.core import start_controller
+
+        controller = start_controller.StartController.__new__(start_controller.StartController)
+        controller.config = {}
+        controller.exit_event = threading.Event()
+        controller.start_timeout = 180
+        controller.start_exe = True
+        controller.start_method = "start"
+        controller.starting = False
+        return controller
+
+    def test_cancel_ends_ok_wait_for_a_game_window_that_never_comes(self):
+        from ok import og
+        from ok.core import start_controller
+
+        watchdog.install_start_watchdog()
+        bus = _Bus()
+        executor = SimpleNamespace(current_task=None, get_all_tasks=lambda: [], start=mock.Mock())
+        device_manager = SimpleNamespace(
+            do_refresh=lambda *a: None,
+            get_preferred_device=lambda: {"connected": False, "device": "windows", "nick": "BD2"},
+            get_exe_path=lambda device: r"C:\Neowiz\Browndust2Starter.exe",
+            hwnd_window=None,  # the game window never shows up
+        )
+        launched = []
+        cancel_waits = mock.Mock()
+        controller = self._controller()
+        settings = {wait_settings.START_TIMEOUT: 180, wait_settings.START_RETRIES: 1}
+        with (
+            mock.patch.object(og, "executor", executor, create=True),
+            mock.patch.object(og, "device_manager", device_manager, create=True),
+            mock.patch.object(
+                og, "global_config", SimpleNamespace(get_config=lambda name: {}), create=True
+            ),
+            mock.patch.object(start_controller, "is_admin", lambda: True),
+            mock.patch.object(
+                start_controller, "execute", lambda *a, **k: launched.append(a) or True
+            ),
+            mock.patch.object(start_controller.communicate, "_real", bus),
+            mock.patch.object(
+                start_controller.communicate.starting_emulator, "_signal", bus.starting_emulator
+            ),
+            mock.patch.object(watchdog, "_real_communicate", lambda: bus),
+            mock.patch.object(watchdog, "_cancel_waiting_runs", cancel_waits),
+            mock.patch.object(wait_settings, "get", lambda setting: settings[setting]),
+        ):
+            thread = threading.Thread(target=controller.do_start, args=(None,), daemon=True)
+            thread.start()
+            self.assertTrue(
+                _wait_for(
+                    lambda: getattr(controller, "_ok_bd2_start_run", None) is not None
+                    and controller._ok_bd2_start_run.current_wait() == watchdog.STEP_WINDOW
+                )
+            )
+            self.assertTrue(watchdog.start_in_progress(controller))
+            self.assertTrue(watchdog.cancel_start(controller))
+            with self.assertNoLogs(level="ERROR"):  # not a failure in the player's log
+                thread.join(3)
+        self.assertFalse(thread.is_alive())  # not the rest of the 180 s
+        self.assertEqual(1, len(launched))  # no second round opens the game again
+        executor.start.assert_not_called()
+        cancel_waits.assert_called_once()
+        starting = bus.emitted("starting")
+        self.assertEqual((False, None, 180), starting[0])
+        self.assertEqual((True, None, 0), starting[-1])
+        self.assertFalse([args for args in starting if args[1]])  # no error after 取消
+        ((message, title, error, *_rest),) = bus.emitted("notification")
+        self.assertIn("已取消", message)
+        self.assertFalse(error)
+        self.assertFalse(controller.starting)
+        self.assertFalse(watchdog.start_in_progress(controller))
+
+    def test_cancel_without_a_start_still_closes_the_dialog(self):
+        bus = _Bus()
+        controller = SimpleNamespace(_ok_bd2_start_run=None, starting=False)
+        with (
+            mock.patch.object(watchdog, "_real_communicate", lambda: bus),
+            mock.patch.object(watchdog, "_cancel_waiting_runs", mock.Mock()),
+        ):
+            self.assertFalse(watchdog.cancel_start(controller))
+        self.assertEqual([(True, None, 0)], bus.emitted("starting"))
+
+    def test_a_given_up_start_is_not_counted_as_starting(self):
+        given_up = SimpleNamespace(abandoned=True, finished=False)
+        controller = SimpleNamespace(_ok_bd2_start_run=given_up, starting=True)
+        self.assertFalse(watchdog.start_in_progress(controller))
+        controller.starting = False
+        controller._ok_bd2_start_run = None
+        self.assertFalse(watchdog.start_in_progress(controller))
+        controller.starting = True  # pressed, not on the handler thread yet
+        self.assertTrue(watchdog.start_in_progress(controller))
+
+    def test_cancel_texts_in_both_chinese(self):
+        from ok import og
+
+        from src.ui import traditional
+
+        for locale, convert in (("zh_TW", traditional.to_traditional), ("zh_CN", lambda t: t)):
+            app = SimpleNamespace(locale=SimpleNamespace(name=lambda locale=locale: locale))
+            app.tr = lambda text, app=app: traditional.wrap_tr(lambda self, key: key)(app, text)
+            with mock.patch.object(og, "app", app, create=True):
+                for text in (watchdog.CANCEL_BUTTON, watchdog.CANCELLED_MESSAGE):
+                    self.assertEqual(convert(text), watchdog._ui(text), locale)
+        self.assertIn("開始", traditional.to_traditional(watchdog.CANCELLED_MESSAGE))
+
+
+class StartDialogTest(unittest.TestCase):
+    """ok's real start dialog, as the guarded MainWindow shows it."""
+
+    def setUp(self):
+        from PySide6.QtWidgets import QApplication, QWidget
+
+        self.app = QApplication.instance() or QApplication([])
+        from ok.ui.qt.MainWindow import MainWindow
+
+        class Window(QWidget):
+            emulator_starting_dialog = None
+            start_tab = None
+
+            def switchTo(self, _tab):
+                pass
+
+        self.window = Window()
+        self.window.resize(800, 600)
+        self.window.show()
+        self.addCleanup(self.window.close)
+        self.show = watchdog._guard_dialog(MainWindow.starting_emulator)
+
+    def _spin(self, seconds):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            self.app.processEvents()
+            time.sleep(0.01)
+
+    def test_the_dialog_has_a_cancel_button_that_cancels(self):
+        from qfluentwidgets import PushButton
+
+        with mock.patch.object(watchdog, "start_in_progress", lambda: True):
+            self.show(self.window, False, None, 180)
+            dialog = self.window.emulator_starting_dialog
+            buttons = dialog.widget.findChildren(PushButton)
+            self.assertEqual(["取消"], [button.text() for button in buttons])
+            self.show(self.window, False, None, 120)  # a countdown update adds no second one
+            self.assertEqual(1, len(dialog.widget.findChildren(PushButton)))
+            with mock.patch.object(watchdog, "cancel_start") as cancel:
+                buttons[0].click()
+            cancel.assert_called_once()
+            self.show(self.window, True, None, 0)
+            self._spin(0.4)
+        self.assertFalse(dialog.isVisible())
+
+    def test_a_dialog_with_no_start_behind_it_closes_by_itself(self):
+        with (
+            mock.patch.object(watchdog, "STALE_CHECK_MS", 100),
+            mock.patch.object(watchdog, "start_in_progress", lambda: False),
+        ):
+            self.show(self.window, False, None, 132)
+            dialog = self.window.emulator_starting_dialog
+            self.assertTrue(dialog.isVisible())
+            self._spin(1.0)
+        self.assertFalse(dialog.isVisible())
+
+    def test_a_close_that_never_ends_is_hidden_outright(self):
+        with (
+            mock.patch.object(watchdog, "STALE_CHECK_MS", 100),
+            mock.patch.object(watchdog, "start_in_progress", lambda: False),
+        ):
+            self.show(self.window, False, None, 132)
+            dialog = self.window.emulator_starting_dialog
+            with mock.patch.object(type(dialog), "close", lambda self: None):
+                self._spin(1.0)
+        self.assertFalse(dialog.isVisible())
+
+    def test_a_dialog_of_a_running_start_stays(self):
+        with (
+            mock.patch.object(watchdog, "STALE_CHECK_MS", 50),
+            mock.patch.object(watchdog, "start_in_progress", lambda: True),
+        ):
+            self.show(self.window, False, None, 132)
+            self._spin(0.6)
+            self.assertTrue(self.window.emulator_starting_dialog.isVisible())
+            self.show(self.window, True, None, 0)
+            self._spin(0.4)
 
 
 if __name__ == "__main__":

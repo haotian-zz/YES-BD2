@@ -15,18 +15,37 @@ import numpy as np
 from src.tasks.DoomBookTask import card_cover_match, playing_mark_slot
 from src.tasks.RedemptionTowerTask import (
     BATTLE_BUTTON_POINT,
+    LEVEL_BADGE_ROI,
+    LEVEL_FIRST_TICK_Y,
+    LEVEL_ROW_LABEL_DY,
+    LEVEL_ROW_LABEL_X,
+    LEVEL_ROW_PITCH,
     CARD_SIDE_WIDTH,
     CARD_TEMPLATE,
     DRY_RUN_KEY,
     FALLBACK_TEST_KEY,
     MAX_POINT,
+    MINUS_POINT,
     SETTLING_NOTE,
     RedemptionTowerTask,
     find_castle_marker,
+    highest_cleared,
     keys_empty,
+    level_tick_points,
     level_ticks,
+    parse_level,
     parse_reward_count,
+    picked_row,
+    quick_battle_lit,
+    row_below,
+    swept_note,
 )
+from tests.helpers import quick_bar_1203
+
+try:
+    from onnxocr.onnx_paddleocr import ONNXPaddleOcr
+except ImportError:  # pragma: no cover - the tool always ships onnxocr
+    ONNXPaddleOcr = None
 
 MODULE = "src.tasks.RedemptionTowerTask"
 FIXTURES = Path(__file__).parent / "fixtures" / "redemption_tower"
@@ -36,11 +55,36 @@ def load(name):
     return cv2.imdecode(np.fromfile(str(FIXTURES / name), np.uint8), cv2.IMREAD_COLOR)
 
 
+def lit_buttons(frame):
+    """``frame`` with the 快速战斗 / 开始挑战 buttons of Leo's lit frame."""
+    frame = frame.copy()
+    lit = load("tower_page_ticks_2k.jpg")
+    frame[940:1030, 1310:1820] = lit[940:1030, 1310:1820]
+    return frame
+
+
+def row_label(level):
+    x0, x1 = LEVEL_ROW_LABEL_X
+    top, bottom = LEVEL_ROW_LABEL_DY
+    y = LEVEL_FIRST_TICK_Y + (level - 1) * LEVEL_ROW_PITCH
+    return slice(y + top, y + bottom), slice(x0, x1)
+
+
+def lv7_picked_lit():
+    """Leo's 繁中 frame as it looks once LV.7 is picked: LV.7's label white
+    (LV.10's white label moved up), LV.10 grey like LV.9, 快速战斗 lit."""
+    frame = lit_buttons(load("tower_page_lv10_grey_tw_2k.jpg"))
+    frame[row_label(7)] = frame[row_label(10)].copy()
+    frame[row_label(10)] = frame[row_label(9)].copy()
+    return frame
+
+
 def bar_frame(name):
-    """The bottom 200 rows of a 2K clone frame (1080) back in a full frame."""
+    """The bottom 200 rows of a 2K clone frame (1080) back in a full frame,
+    cards raised to where the 12-03 bar draws them."""
     frame = np.zeros((1080, 1920, 3), np.uint8)
     frame[880:] = load(name)
-    return frame
+    return quick_bar_1203.raised(frame)
 
 
 class CardTest(unittest.TestCase):
@@ -107,16 +151,20 @@ class PlayingSlotTest(unittest.TestCase):
             ("event_bar_card2_playing_fhd.png", 330),
         ):
             with self.subTest(name):
-                self.assertEqual(slot, playing_mark_slot(cv2.imread(str(event / name))))
+                frame = quick_bar_1203.raised(cv2.imread(str(event / name)))
+                self.assertEqual(slot, playing_mark_slot(frame))
+        # 12-03 bar: 镜中之战 (card 1 of 最近 and of 战斗玩法) was in use.
+        for name in ("recent", "battle"):
+            with self.subTest(name):
+                self.assertEqual(150, playing_mark_slot(quick_bar_1203.frame(name)))
 
     def test_no_mark_no_slot(self):
-        event = Path(__file__).parent / "fixtures" / "quick_switch"
-        for name in ("battle_gameplay_selected_fhd.png", "life_gameplay_selected_fhd.png"):
+        for name in ("weekly", "shopkeeper", "story", "character", "character_end", "life"):
             with self.subTest(name):
-                self.assertIsNone(playing_mark_slot(cv2.imread(str(event / name))))
+                self.assertIsNone(playing_mark_slot(quick_bar_1203.frame(name)))
         self.assertIsNone(playing_mark_slot(load("field_spawn_2k.jpg")))
         frame = bar_frame("quick_bar_evil_castle_playing_2k.png")
-        frame[940:1000, 300:360] = 40  # the ▶ painted over
+        frame[900:960, 300:360] = 40  # the ▶ painted over
         self.assertIsNone(playing_mark_slot(frame))
 
     def test_unrecognised_slot_falls_back_to_the_second_card(self):
@@ -235,6 +283,9 @@ class QuickBattleTest(unittest.TestCase):
         task._click_reference = mock.Mock()
         task._cancel_dialog = mock.Mock()
         task._after_battle = mock.Mock(return_value=True)
+        task._pick_level = lambda **k: (10, True)
+        task._dialog_count = lambda: 10
+        task.save_frame = lambda *a: None
         task.sleep = lambda *_: None
         task.info_set = lambda *a: None
         task.log_info = lambda *a, **k: None
@@ -297,6 +348,310 @@ class QuickBattleTest(unittest.TestCase):
         with mock.patch("src.tasks.RedemptionTowerTask.level_ticks", return_value=0):
             self.assertTrue(task._quick_battle())
         task.press_and_confirm.assert_not_called()
+
+
+class GreyedTopLevelTest(unittest.TestCase):
+    """Leo 2026-11-13 (繁中 2K, new season): LV10 not cleared yet, so its
+    快速战斗 is greyed; LV1-7 have ✓.  The tool pressed the grey button twice
+    and failed with 「点了快速战斗没有出现场数窗口」.  Now: lit → MAX on the
+    top level; greyed → the highest ✓ level, MAX-1, report
+    「已扫荡救赎之塔LV7 9场」."""
+
+    def test_leos_frame_greyed_and_lv7_is_the_highest_cleared(self):
+        frame = load("tower_page_lv10_grey_tw_2k.jpg")
+        self.assertFalse(quick_battle_lit(frame))
+        level, (x, y) = highest_cleared(frame)
+        self.assertEqual(7, level)
+        # The click lands on the LV.7 row (its label, left of the ✓).
+        self.assertTrue(230 <= x <= 330 and 715 <= y <= 775, (x, y))
+
+    def test_cleared_top_level_is_lit(self):
+        frame = load("tower_page_ticks_2k.jpg")
+        self.assertTrue(quick_battle_lit(frame))
+        self.assertEqual(10, highest_cleared(frame)[0])
+
+    def test_lit_needs_the_button_not_the_page(self):
+        # Pages without the tower buttons are not lit (the check is only used
+        # on the tower page, but must not say lit on a dark page).
+        self.assertFalse(quick_battle_lit(load("castle_page_2k.jpg")))
+        self.assertFalse(quick_battle_lit(np.zeros((1080, 1920, 3), np.uint8)))
+
+    def test_badge_and_note(self):
+        self.assertEqual(10, parse_level("LV 10"))
+        self.assertEqual(7, parse_level("7"))
+        self.assertEqual(3, parse_level("3"))
+        self.assertIsNone(parse_level("LV"))
+        self.assertEqual("已扫荡救赎之塔LV7 9场", swept_note(7, 9))
+        self.assertEqual("已扫荡救赎之塔LV10", swept_note(10, None))
+
+    def task(self, counts, picked=(7, False)):
+        task = RedemptionTowerTask(SimpleNamespace(scene=None), SimpleNamespace(debug=False))
+        task.config = {DRY_RUN_KEY: False}
+        task._open_tower = lambda: True
+        task._no_keys_left = lambda: False
+        task.look_again = lambda look, *a, **k: look()
+        ticks = mock.patch(f"{MODULE}.level_ticks", return_value=7)
+        ticks.start()
+        self.addCleanup(ticks.stop)
+        task.capture_frame = lambda: np.zeros((1080, 1920, 3), np.uint8)
+        task._reference_boxes = lambda *a: [
+            SimpleNamespace(name="战斗", x=1000, y=790, width=60, height=30)
+        ]
+        task._dialog_visible = lambda frame: True
+        task.press_and_confirm = mock.Mock(return_value=True)
+        task._click_reference = mock.Mock()
+        task._cancel_dialog = mock.Mock()
+        task._after_battle = mock.Mock(return_value=True)
+        task._pick_level = mock.Mock(return_value=picked)
+        counts = iter(counts)
+        task._dialog_count = lambda: next(counts)
+        task._save_flow_diagnostic = lambda *a: None
+        task.save_frame = lambda *a: None
+        task.sleep = lambda *_: None
+        task.info_set = lambda *a: None
+        task.log_info = lambda *a, **k: None
+        task.done_already_note = ""
+        notes = mock.patch(f"{MODULE}.run_report.add_current_note")
+        self.note = notes.start()
+        self.addCleanup(notes.stop)
+        return task
+
+    def test_lower_level_max_minus_one_and_report(self):
+        task = self.task([10, 9])
+        self.assertTrue(task._quick_battle())
+        task._click_reference.assert_any_call(*MAX_POINT, after_sleep=mock.ANY)
+        task._click_reference.assert_any_call(*MINUS_POINT, after_sleep=mock.ANY)
+        self.assertEqual(2, task.press_and_confirm.call_count)  # 快速战斗, 战斗
+        task._after_battle.assert_called_once_with()
+        self.note.assert_called_once_with("已扫荡救赎之塔LV7 9场")
+
+    def test_top_level_max_no_minus(self):
+        task = self.task([10], picked=(10, True))
+        self.assertTrue(task._quick_battle())
+        self.assertNotIn(
+            mock.call(*MINUS_POINT, after_sleep=mock.ANY), task._click_reference.call_args_list
+        )
+        self.note.assert_called_once_with("已扫荡救赎之塔LV10 10场")
+
+    def test_minus_not_taken_twice_never_fights(self):
+        task = self.task([10, 10, 10])
+        self.assertFalse(task._quick_battle())
+        self.assertEqual(1, task.press_and_confirm.call_count)  # 快速战斗 only
+        task._cancel_dialog.assert_called_once()
+        task._after_battle.assert_not_called()
+
+    def test_minus_taken_on_the_second_press(self):
+        task = self.task([10, 10, 9])
+        self.assertTrue(task._quick_battle())
+        self.note.assert_called_once_with("已扫荡救赎之塔LV7 9场")
+
+    def test_unread_count_on_a_lower_level_never_fights(self):
+        task = self.task([None])
+        self.assertFalse(task._quick_battle())
+        self.assertEqual(1, task.press_and_confirm.call_count)
+        task._after_battle.assert_not_called()
+
+    def test_one_key_on_a_lower_level_is_kept(self):
+        task = self.task([1])
+        self.assertTrue(task._quick_battle())
+        self.assertEqual(1, task.press_and_confirm.call_count)
+        task._cancel_dialog.assert_called_once()
+        self.assertIn("1 把钥匙", task.done_already_note)
+
+    def test_no_lit_level_fails_with_its_reason_and_no_press(self):
+        task = self.task([10])
+        task._pick_level = mock.Mock(return_value=None)
+        self.assertFalse(task._quick_battle())
+        task.press_and_confirm.assert_not_called()
+
+    def test_no_dialog_picks_the_row_again_and_retries_once(self):
+        task = self.task([10, 9])
+        task._pick_level = mock.Mock(side_effect=[(7, False), (7, False)])
+        opened = iter([False, True])
+        task._open_dialog = lambda: next(opened)
+        self.assertTrue(task._quick_battle())
+        task._pick_level.assert_called_with(always_click=True)
+        self.note.assert_called_once_with("已扫荡救赎之塔LV7 9场")
+
+
+class PickLevelTest(unittest.TestCase):
+    """The row pick on Leo's real frame: LV.7 clicked, confirmed by the lit
+    button (the badge is read by OCR on the PC)."""
+
+    def task(self, frames, badge):
+        task = RedemptionTowerTask(SimpleNamespace(scene=None), SimpleNamespace(debug=False))
+        frames = iter(frames)
+        last = {}
+
+        def capture():
+            last["f"] = next(frames, last.get("f"))
+            return last["f"]
+
+        task.capture_frame = capture
+        task._badge_level = lambda: badge
+        task._click_reference = mock.Mock()
+        task.press_and_confirm = lambda label, press, confirmed, **k: (press(), confirmed())[1]
+        task._save_flow_diagnostic = lambda *a: None
+        task.info_set = lambda *a: None
+        task.log_info = lambda *a, **k: None
+        task._why = ""
+        return task
+
+    def test_greyed_top_picks_lv7(self):
+        grey = load("tower_page_lv10_grey_tw_2k.jpg")
+        task = self.task([grey, lv7_picked_lit()], badge=None)
+        self.assertEqual((7, False), task._pick_level())
+        x, y = task._click_reference.call_args.args
+        self.assertTrue(715 <= y <= 775, y)
+
+    def test_pick_that_stays_grey_fails(self):
+        grey = load("tower_page_lv10_grey_tw_2k.jpg")
+        task = self.task([grey], badge=None)
+        self.assertIsNone(task._pick_level())
+        self.assertIn("LV7", task._why)
+        self.assertIn("灰", task._why)
+
+    def test_lit_but_another_row_picked_says_so(self):
+        # 快速战斗 lit with LV.10 still the white row: not 「still grey」.
+        frame = lit_buttons(load("tower_page_lv10_grey_tw_2k.jpg"))
+        task = self.task([frame], badge=10)
+        self.assertIsNone(task._pick_level())
+        self.assertIn("选中的是 LV10，不是 LV7", task._why)
+
+    def test_lit_top_stays(self):
+        task = self.task([load("tower_page_ticks_2k.jpg")], badge=10)
+        self.assertEqual((10, True), task._pick_level())
+        task._click_reference.assert_not_called()
+
+    def test_opened_on_lv7_lit_is_not_the_top_level(self):
+        # Leo 2026-11-14: after yesterday's LV7 sweep the page opens on LV7
+        # with 快速战斗 lit; v0.3.14 took that for 「LV10 cleared」 and swept
+        # MAX.  LV8-10 rows below the last ✓ say it is not the top: MAX-1.
+        frame = lv7_picked_lit()
+        self.assertTrue(quick_battle_lit(frame))
+        task = self.task([frame], badge=7)
+        self.assertEqual((7, False), task._pick_level())
+        task._click_reference.assert_not_called()  # already on LV7
+
+    def test_badge_unread_still_picks_the_row(self):
+        frame = lit_buttons(load("tower_page_lv10_grey_tw_2k.jpg"))
+        task = self.task([frame, lv7_picked_lit()], badge=None)
+        self.assertEqual((7, False), task._pick_level())
+        task._click_reference.assert_called_once()
+
+    # Player v0.5.7 简中, 1080p window at 150%, 2026-12-05 (three days the
+    # same): LV1-3 cleared, LV3 picked, 快速战斗 lit, but the badge 「LV 3」
+    # read 「13」 (「页面开在 LV13」), so the pick was never taken: 「点了 LV3
+    # 后快速战斗还是灰的」.  The frame is the 问题摘要's game picture.
+
+    def test_player_lv3_picked_and_lit_is_taken_whatever_the_badge_reads(self):
+        frame = load("tower_page_lv3_picked_cn_player.jpg")
+        self.assertTrue(quick_battle_lit(frame))
+        self.assertEqual(3, highest_cleared(frame)[0])
+        task = self.task([frame], badge=13)
+        self.assertEqual((3, False), task._pick_level())
+        task._click_reference.assert_not_called()
+
+    def test_player_lv3_clicked_again_is_confirmed_by_the_white_row(self):
+        frame = load("tower_page_lv3_picked_cn_player.jpg")
+        task = self.task([frame, frame], badge=13)
+        self.assertEqual((3, False), task._pick_level(always_click=True))
+        x, y = task._click_reference.call_args.args
+        self.assertTrue(330 <= y <= 380, y)  # the LV.3 row (the player's click: y=352)
+
+
+class PickedRowTest(unittest.TestCase):
+    """The picked row is the one with the white 「LV.N」 label."""
+
+    def test_player_lv3_cn(self):
+        self.assertEqual(3, picked_row(load("tower_page_lv3_picked_cn_player.jpg")))
+
+    def test_leos_lv10_tw(self):
+        self.assertEqual(10, picked_row(load("tower_page_lv10_grey_tw_2k.jpg")))
+        self.assertEqual(10, picked_row(load("tower_page_ticks_2k.jpg")))
+
+    def test_built_lv7(self):
+        self.assertEqual(7, picked_row(lv7_picked_lit()))
+
+    def test_no_row_stands_out(self):
+        self.assertIsNone(picked_row(np.zeros((1080, 1920, 3), np.uint8)))
+        frame = load("tower_page_lv10_grey_tw_2k.jpg").copy()
+        frame[row_label(10)] = frame[row_label(9)].copy()  # every row grey
+        self.assertIsNone(picked_row(frame))
+
+
+@unittest.skipIf(ONNXPaddleOcr is None, "onnxocr not installed")
+class BadgeReadTest(unittest.TestCase):
+    """The badge's number line read by the real OCR, the way the task's
+    reread does it (as cut, then bordered, then enlarged)."""
+
+    engine = None
+
+    def read(self, frame):
+        from src.utils import ocr_reread
+
+        if BadgeReadTest.engine is None:
+            # Same engine as the tool (OpenVINO, src/config.py); the Windows
+            # Build has no onnxruntime, so only fall back to it when OpenVINO
+            # is missing.
+            try:
+                BadgeReadTest.engine = ONNXPaddleOcr(
+                    use_angle_cls=False, use_openvino=True, use_npu=False
+                )
+            except ImportError:
+                BadgeReadTest.engine = ONNXPaddleOcr(use_angle_cls=False, use_gpu=False)
+        x, y, w, h = LEVEL_BADGE_ROI
+        crop = frame[y : y + h, x : x + w]
+        found = BadgeReadTest.engine.ocr(crop)[0] or []
+        if not found:
+            for attempt in ocr_reread.reread_images(crop):
+                found = [
+                    item for item in BadgeReadTest.engine.ocr(attempt.image)[0] or []
+                    if item[1][1] >= ocr_reread.REREAD_MIN_CONFIDENCE
+                ]
+                if found:
+                    break
+        return parse_level(" ".join(item[1][0] for item in found))
+
+    def test_player_lv3_cn_reads_3_not_13(self):
+        frame = load("tower_page_lv3_picked_cn_player.jpg")
+        for shift in (-4, 0, 4):  # the page a little higher or lower
+            with self.subTest(shift=shift):
+                self.assertEqual(3, self.read(np.roll(frame, shift, axis=0)))
+
+    def test_leos_lv10_tw_reads_10(self):
+        for name in ("tower_page_lv10_grey_tw_2k.jpg", "tower_page_ticks_2k.jpg"):
+            frame = load(name)
+            for shift in (-4, 0, 4):
+                with self.subTest(name=name, shift=shift):
+                    self.assertEqual(10, self.read(np.roll(frame, shift, axis=0)))
+
+
+class RowBelowTest(unittest.TestCase):
+    """Is the highest ✓ row the last level? (MAX there, MAX-1 below it.)"""
+
+    def test_player_lv3_has_rows_below(self):
+        frame = load("tower_page_lv3_picked_cn_player.jpg")
+        _x, y = level_tick_points(frame)[-1]
+        self.assertTrue(row_below(frame, y))
+
+    def test_lv7_has_rows_below(self):
+        frame = load("tower_page_lv10_grey_tw_2k.jpg")
+        _x, y = level_tick_points(frame)[-1]
+        self.assertTrue(row_below(frame, y))
+
+    def test_lv10_is_the_last_row(self):
+        frame = load("tower_page_ticks_2k.jpg")
+        _x, y = level_tick_points(frame)[-1]
+        self.assertFalse(row_below(frame, y))
+
+    def test_every_cleared_row_above_lv10_has_a_row_below(self):
+        for name in ("tower_page_lv10_grey_tw_2k.jpg", "tower_page_ticks_2k.jpg"):
+            frame = load(name)
+            for _x, y in level_tick_points(frame):
+                if y < 1000:
+                    with self.subTest(name=name, y=y):
+                        self.assertTrue(row_below(frame, y))
 
 
 class SeasonSettlingTest(unittest.TestCase):

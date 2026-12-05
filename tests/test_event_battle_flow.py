@@ -108,6 +108,7 @@ class EventEntryTest(unittest.TestCase):
     def test_second_mode_backs_out_to_the_hub_instead_of_going_home(self):
         # User 2026-09-27: after 普通战斗 it went home and through the banner.
         task = make_task()
+        task._wait_for_home_confirmation = lambda *_a, **_k: False
         hub = iter([False, True])
         task._wait_for_hub = lambda timeout=0: next(hub)
         task._wait_for_stage_page = lambda mode, timeout=0, quiet=False: mode == "普通战斗"
@@ -118,6 +119,51 @@ class EventEntryTest(unittest.TestCase):
         ):
             self.assertEqual("ok", task._enter_hub())
         self.assertEqual([event_module.BACK_BUTTON_POINT], clicks)
+
+    def test_on_home_it_goes_to_the_banner_without_looking_for_the_event_page(self):
+        # Leo's 2K run 2026-12-04: ~6 s looking for the event page from 主页.
+        task = make_task()
+        task._wait_for_home_confirmation = lambda *_a, **_k: True
+        task._where_in_event = lambda grace=0: self.fail("looked for the event page on 主页")
+        task._find_stable_banner = lambda keywords: SimpleNamespace(x=1, y=1, width=1, height=1)
+        task._click_box = lambda *_a, **_k: None
+        task._wait_for_hub = lambda timeout=0: True
+        with mock.patch.object(
+            event_module, "recover_to_home", side_effect=AssertionError("recovery on 主页")
+        ):
+            self.assertEqual("ok", task._enter_hub())
+
+    def _route_task(self, where, hub, home_after):
+        task = make_task()
+        homes = iter([False] + [home_after])
+        task._wait_for_home_confirmation = lambda *_a, **_k: next(homes)
+        task._where_in_event = lambda grace=0: where
+        task._wait_for_hub = lambda timeout=0: hub
+        task._pause_guard = lambda: None
+        task.clicks = []
+        task._click_reference = lambda x, y, after_sleep=0: task.clicks.append((x, y))
+        return task
+
+    def test_the_way_home_after_the_battles_is_two_backs(self):
+        # Leo's 2K run 2026-12-04: the general recovery took 22 s for it.
+        task = self._route_task("普通战斗", hub=True, home_after=True)
+        with mock.patch.object(
+            event_module, "recover_to_home", side_effect=AssertionError("general recovery")
+        ):
+            self.assertTrue(task._finish("普通战斗已推进"))
+        self.assertEqual([event_module.BACK_BUTTON_POINT] * 2, task.clicks)
+
+    def test_an_unexpected_page_on_the_way_home_goes_to_the_general_recovery(self):
+        task = self._route_task("普通战斗", hub=False, home_after=True)
+        with mock.patch.object(event_module, "recover_to_home", return_value=True) as recover:
+            self.assertTrue(task._finish("普通战斗已推进"))
+        recover.assert_called_once()
+        self.assertEqual([event_module.BACK_BUTTON_POINT], task.clicks)  # no blind second back
+        task = self._route_task("", hub=False, home_after=True)
+        with mock.patch.object(event_module, "recover_to_home", return_value=True) as recover:
+            self.assertTrue(task._finish("普通战斗已推进"))
+        recover.assert_called_once()
+        self.assertEqual([], task.clicks)
 
     def test_no_event_finishes_successfully_with_a_warning(self):
         task = make_task()
@@ -297,6 +343,7 @@ class QuickBattleTest(unittest.TestCase):
         task._click_reference = lambda x, y, after_sleep=0: task.clicks.append((x, y))
         task._click_box = lambda box, after_sleep=0: task.clicks.append(box.name)
         task._open_mode = lambda mode: "ok"
+        task._where_in_event = lambda grace=0: ""  # not already on the page
         task._stable_stage_state = lambda mode: {
             "stage": 15, "free_ap": free_ap, "bonus_ap": 0, "auto": False, "quick": True
         }
@@ -396,6 +443,7 @@ class FailReasonTest(unittest.TestCase):
         task._open_quick_dialog = lambda: False
         task._sleep_after_recognition = lambda: None
         task._open_mode = lambda mode: "ok"
+        task._where_in_event = lambda grace=0: ""  # not already on the page
         task._stable_stage_state = lambda mode: {
             "stage": 15,
             "free_ap": None,
@@ -415,19 +463,30 @@ class FailReasonTest(unittest.TestCase):
         task = self._task()
         task._wait_for_hub = lambda timeout=0: False
         task._wait_for_stage_page = lambda mode, timeout=0, quiet=False: False
-        homes = iter([True, False])
+        import itertools
+
+        homes = itertools.cycle([True, False])
         task._wait_for_home_confirmation = lambda *a, **k: next(homes)
         task._find_stable_banner = lambda keywords: box("活动")
         task._sleep_after_recognition = lambda: None
         task._click_box = lambda *a, **k: None
+        # Leo 2026-11-09: home is gone after the banner, so both modes are
+        # still looked for; neither found → the reason names both.
+        task._mode_button = lambda mode: None
+        task._usual_mode_button = lambda frame, mode: None
+        task.capture_frame = lambda *a, **k: None
         self.assertFalse(task.run_claim())
         self.assertEqual(
-            "普通战斗失败：点了活动横幅后，活动页一直没出来", self._summary_stage(task)
+            "挑战战斗失败：普通战斗：点了活动横幅后没认出活动页，照样试了：活动页里没找到「普通战斗」"
+            "（下方读到：-）；挑战战斗：点了活动横幅后没认出活动页，照样试了：活动页里没找到「挑战战斗」"
+            "（下方读到：-）"[:60],
+            self._summary_stage(task),
         )
 
     def test_count_check_names_the_numbers(self):
         task = self._task()
         task._open_mode = lambda mode: "ok"
+        task._where_in_event = lambda grace=0: ""  # not already on the page
         task._stable_stage_state = lambda mode: {
             "stage": 3,
             "free_ap": 2,

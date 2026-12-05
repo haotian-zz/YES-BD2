@@ -116,6 +116,9 @@ class CookingFlowTest(unittest.TestCase):
         trader._cook_one_recipe = lambda recipe: (
             calls.append(("cook", recipe)) or next(pending_outcomes)
         )
+        # One batch per dish here; the repeat has its own tests
+        # (tests/test_trade_extra_dishes.py).
+        trader._cook_remaining_batches = lambda recipe: True
         trader._leave_cooking_to_q_sp6 = lambda: calls.append("exit") or exit_ok
         return trader, progress, calls
 
@@ -208,8 +211,9 @@ class CookingFlowTest(unittest.TestCase):
         trader.task = CookingTask(**{"5星料理": []})
         self.assertEqual((*DEFAULT_COOKING_RECIPES, FINAL_COOKING_RECIPE),
                          trader._selected_cooking_recipes())
+        # 5 星料理 are cooked in the order they were ticked (2026-12-01).
         trader.task.config["5星料理"] = [DEFAULT_RECIPES[1], DEFAULT_RECIPES[0]]
-        self.assertEqual((*DEFAULT_COOKING_RECIPES, *DEFAULT_RECIPES[:2],
+        self.assertEqual((*DEFAULT_COOKING_RECIPES, DEFAULT_RECIPES[1], DEFAULT_RECIPES[0],
                           FINAL_COOKING_RECIPE), trader._selected_cooking_recipes())
 
     def test_missing_templates_stop_before_navigation(self):
@@ -337,6 +341,8 @@ class CookingFlowTest(unittest.TestCase):
             click_client=lambda point, _shape, after_sleep=0.0: events.append(
                 ("click", point, after_sleep)
             ),
+            ocr_text=lambda *_args, **_kwargs: "",
+            simplify=lambda value: value,
         )
         trader = object.__new__(Trader)
         trader.task = task
@@ -354,7 +360,7 @@ class CookingFlowTest(unittest.TestCase):
         trader._wait_for_cooking_started = lambda _recipe, _timeout: (
             events.append("button turned gray") or True
         )
-        trader._wait_for_cooking_result = lambda _recipe, _timeout: (
+        trader._wait_for_cooking_result = lambda _recipe, _timeout, **_kwargs: (
             events.append("result confirmed") or frame
         )
         trader._return_from_detail_to_list = lambda _recipe: (
@@ -415,12 +421,14 @@ class CookingFlowTest(unittest.TestCase):
             match=lambda *_args: match,
             passes=lambda *_args: True,
             click_client=lambda *_args, **_kwargs: None,
+            ocr_text=lambda *_args, **_kwargs: "",
+            simplify=lambda value: value,
         )
         trader._wait_for_cooking_list = lambda _timeout: CookingListSnapshot(frame, match)
         trader._wait_for_cooking_detail = lambda *_args: detail
         trader._select_max_cooking_quantity = lambda *_args: detail
         trader._wait_for_cooking_started = lambda *_args: True
-        trader._wait_for_cooking_result = lambda *_args: None
+        trader._wait_for_cooking_result = lambda *_args, **_kwargs: None
         trader._recover_cooking_list = lambda: recovered.append(True) or True
 
         self.assertIs(
@@ -465,13 +473,14 @@ class CookingFlowTest(unittest.TestCase):
                     click_client=click,
                     simplify=lambda value: value,
                     ocr_boxes=boxes,
+                    ocr_text=lambda *_args, **_kwargs: "",
                     click_reference=lambda x, y, after_sleep=0.0: state["fixed"].append((x, y)),
                 )
                 trader._wait_for_cooking_list = lambda _: CookingListSnapshot(frame, card)
                 trader._wait_for_cooking_detail = lambda *_args: detail
                 trader._cooking_detail_snapshot = lambda *_args: detail
                 trader._wait_for_cooking_started = lambda *_args: True
-                trader._wait_for_cooking_result = lambda *_args: frame
+                trader._wait_for_cooking_result = lambda *_args, **_kwargs: frame
                 trader._return_from_detail_to_list = lambda *_args: True
                 trader._recover_cooking_list = lambda: True
                 self.assertIs(expected, trader._cook_one_recipe(recipe))
@@ -852,3 +861,44 @@ class RecipeChoiceTest(unittest.TestCase):
         trader = self._trader({"料理清单": ["冰镇甜点", "街头烤鸡肉串"]})
         recipes = trader._selected_cooking_recipes()
         self.assertEqual(("冰镇甜点", "街头烤鸡肉串"), recipes)
+
+    # A player 2026-12-01: 「先点后面的料理，再点前面的料理，还是前面料理先做」.
+    # Leo: the groups keep their order, the dishes inside follow the clicks;
+    # untouched settings keep the old order.
+
+    def test_default_and_saved_lists_keep_the_old_order(self):
+        from src.tasks.map_trade.trader_cooking import MAIN_COOKING_RECIPES
+
+        self.assertEqual(MAIN_COOKING_RECIPES, self._trader({})._selected_cooking_recipes())
+        saved = {"料理清单": list(MAIN_COOKING_RECIPES), "5星料理": []}
+        self.assertEqual(MAIN_COOKING_RECIPES, self._trader(saved)._selected_cooking_recipes())
+
+    def test_regular_dishes_follow_the_click_order(self):
+        trader = self._trader({"料理清单": ["三明治便当", "香草牛排", "冰镇甜点"]})
+        self.assertEqual(
+            ("三明治便当", "香草牛排", "冰镇甜点"), trader._selected_cooking_recipes()
+        )
+
+    def test_chicken_stays_last_wherever_it_was_ticked(self):
+        trader = self._trader(
+            {"料理清单": ["街头烤鸡肉串", "泰瑞丝派", "香草牛排"], "5星料理": ["透明沙拉"]}
+        )
+        self.assertEqual(
+            ("泰瑞丝派", "香草牛排", "透明沙拉", "街头烤鸡肉串"),
+            trader._selected_cooking_recipes(),
+        )
+
+    def test_five_star_dishes_follow_the_click_order_after_the_regular_ones(self):
+        trader = self._trader(
+            {"料理清单": ["冰镇甜点", "街头烤鸡肉串"], "5星料理": ["透明沙拉", "煤炭饼干"]}
+        )
+        self.assertEqual(
+            ("冰镇甜点", "透明沙拉", "煤炭饼干", "街头烤鸡肉串"),
+            trader._selected_cooking_recipes(),
+        )
+
+    def test_doubles_and_unknown_names_are_dropped(self):
+        trader = self._trader(
+            {"料理清单": "火烤鱼板棒，不存在的菜，香草牛排，火烤鱼板棒", "5星料理": []}
+        )
+        self.assertEqual(("火烤鱼板棒", "香草牛排"), trader._selected_cooking_recipes())

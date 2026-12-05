@@ -6,12 +6,31 @@ import calendar as month_calendar
 from datetime import date
 
 from PySide6.QtCore import QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QFont, QPainter, QPen, QPixmap
+from PySide6.QtGui import QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
+from src.tasks.map_trade.trade_place import (
+    PLACE_CHAPTER1,
+    PLACE_SQUARE,
+    TRADE_PLACE_KEY,
+    TRADE_PLACES,
+    trade_place,
+)
 from src.ui.shell import actions, data, motion, theme
 from src.ui.shell.config_form import ConfigForm
 from src.ui.shell.page import Page, pill, set_pill
+from src.ui.shell.trade_assets import (
+    AssetBlock,
+    BalancedFlow,
+    ContractPile,
+    KeepBox,
+    SideOrStack,
+    StepRow,
+    VLine,
+    ZeroNote,
+    hold,
+)
+from src.ui.shell.trade_favorites import FavoritesCard, FavoritesRow
 from src.ui.shell.widgets import (
     Button,
     Card,
@@ -20,13 +39,14 @@ from src.ui.shell.widgets import (
     IconTile,
     Inset,
     Picture,
+    Segmented,
     Separator,
+    Slider,
     Text,
     Toggle,
     attach_hint,
     clear_layout,
     draw_fitted,
-    grid_container,
     hbox,
     t,
     tf,
@@ -37,6 +57,7 @@ TASK_NAME = "每日跑商"
 BARGAIN_TASK = "循环砍价"
 BATCH_KEY = "跑商"
 LAST_DISH = "街头烤鸡肉串"
+EXTRA_DISHES_KEY = "额外料理"
 
 
 class DishTile(QWidget):
@@ -110,12 +131,13 @@ class StickerButton(QWidget):
     # Her visible (closed) eye in the sticker, as a share of its side.
     EYE = (0.51, 0.515)  # on the closed eyelid (Leo: start lower)
 
-    def __init__(self, path: str, size: int = 96, parent=None):
+    def __init__(self, path: str, size: int = 96, parent=None, hover_source: QWidget | None = None):
         super().__init__(parent)
         self._pixmap = QPixmap(path)
         self.setFixedSize(size, size)
         self.setCursor(Qt.PointingHandCursor)
-        self._hover = motion.HoverFade(self, self.update)
+        # The glint follows the whole 循环砍价 row when it sits in one.
+        self._hover = motion.HoverFade(hover_source or self, self.update)
 
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.LeftButton and self.isEnabled():
@@ -165,6 +187,49 @@ class StickerButton(QWidget):
         painter.setBrush(gradient)
         painter.drawEllipse(eye, radius, radius)
         painter.restore()
+
+
+class BargainRow(QWidget):
+    """循环砍价 inside the 买 card: the merchant sticker, the name and what it
+    does, and an arrow, like the rows in 设置.  Hovered, the row tints and
+    her eye glints red (Leo 2026-10-11)."""
+
+    clicked = Signal()
+
+    def __init__(self, sticker: str, parent=None):
+        super().__init__(parent)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setAttribute(Qt.WA_Hover, True)
+        self._hover = motion.HoverFade(self, self.update)
+        gap = theme.size("gap_sm")
+        row = hbox(self, (gap + 6, gap // 2, gap, gap // 2), theme.size("gap_md") + 6)
+        row.addWidget(StickerButton(sticker, 42, self, hover_source=self))
+        texts = vbox(None, (0, 0, 0, 0), 1)
+        texts.addStretch(1)  # the row can be taller than its two lines
+        texts.addWidget(Text("循环砍价", "h3", elide=True))
+        texts.addWidget(Text("练砍价技能", "muted", elide=True))
+        texts.addStretch(1)
+        row.addLayout(texts, 1)
+        row.addWidget(IconLabel("chevron-right", 16, "ink3"))
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self.isEnabled():
+            self.clicked.emit()
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, _event):
+        # A thin edge at rest (the tip under it is the filled box), filled
+        # while hovered.
+        glow = self._hover.value if self.isEnabled() else 0.0
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        corner = theme.size("corner_small") + 4
+        body = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        fill = theme.color("fill")
+        fill.setAlphaF(glow)
+        painter.setBrush(fill)
+        painter.setPen(QPen(theme.color("hair2"), 1))
+        painter.drawRoundedRect(body, corner, corner)
 
 
 class ItemIcon(QWidget):
@@ -272,6 +337,57 @@ class DayCell(QWidget):
             painter.drawEllipse(QRectF(self.width() - 10, 6, 5, 5))
 
 
+# Where the run meets the merchant (Leo 2026-11-18: players said the square
+# gets stuck).  Each option carries its cartridge's picture.
+PLACE_LABELS = {PLACE_SQUARE: "广场", PLACE_CHAPTER1: "第一章"}
+PLACE_PICTURES = {PLACE_SQUARE: "SQUARE_SHELL", PLACE_CHAPTER1: "S1"}
+
+
+def _cartridge_icon(code: str, size: QSize, ratio: float) -> QIcon:
+    """The cartridge picture, cropped to ``size`` with small round corners."""
+    source = QPixmap(data.cartridge_picture(code) or "")
+    canvas = QPixmap(size * ratio)
+    canvas.setDevicePixelRatio(ratio)
+    canvas.fill(Qt.transparent)
+    if not source.isNull():
+        painter = QPainter(canvas)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform)
+        rect = QRectF(0, 0, size.width(), size.height())
+        path = QPainterPath()
+        path.addRoundedRect(rect, 3, 3)
+        painter.setClipPath(path)
+        scaled = source.scaled(
+            size * ratio, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation
+        )
+        scaled.setDevicePixelRatio(ratio)
+        left = (scaled.width() / ratio - size.width()) / 2
+        top = (scaled.height() / ratio - size.height()) / 2
+        painter.drawPixmap(QRectF(-left, -top, scaled.width() / ratio, scaled.height() / ratio), scaled, QRectF(scaled.rect()))
+        painter.end()
+    return QIcon(canvas)
+
+
+class PlaceSwitch(Segmented):
+    """广场 | 第一章 beside 开始跑商: where to buy, cook and sell."""
+
+    ICON = QSize(24, 18)
+
+    def __init__(self, parent=None):
+        super().__init__(TRADE_PLACES, PLACE_SQUARE, parent, labels=PLACE_LABELS)
+        # Leo 2026-11-18 「卡帶處用一個小圖標 提示一下」: a map pin says the
+        # cartridges are places; resting on it (or the switch) explains.
+        pin = QWidget(self)
+        row = hbox(pin, (8, 0, 3, 0), 0)
+        row.addWidget(IconLabel("map-pin", 15, "primary"))
+        self.layout().insertWidget(0, pin)
+        for option in TRADE_PLACES:
+            button = self.button(option)
+            button.setIcon(_cartridge_icon(PLACE_PICTURES[option], self.ICON, 2.0))
+            button.setIconSize(self.ICON)
+        attach_hint(self, t("在哪里买卖；选的地方进不去时，自动改去另一处"))
+
+
 class TradePage(Page):
     interval = 2000
 
@@ -279,6 +395,8 @@ class TradePage(Page):
         super().__init__("shellTrade", "跑商", "每天一次：买 → 做料理 → 卖")
         self._hints: list[tuple[QWidget, IconLabel, str]] = []
         self.status = self.add_action(pill(""))
+        self.place = self.add_action(PlaceSwitch())
+        self.place.changed.connect(lambda value: self._set(TRADE_PLACE_KEY, value))
         self.start_button = self.add_action(
             Button("开始跑商", "primary", "play", on_click=self._start)
         )
@@ -290,11 +408,17 @@ class TradePage(Page):
         self.body.addWidget(self.more)
         self._more_built = False
 
-        steps, grid = grid_container(250, 14, 3)
+        # Leo 2026-11-10: the three cards are equally tall; 做料理 and 卖
+        # hold more than 买 and get more of the width.
+        steps, grid = hold(StepRow)
         self.buy_card = self._step_card(grid, 1, "shopping-cart", "买", "买")
         self.cook_card = self._step_card(grid, 2, "chef-hat", "做料理", "制作料理", "每道做到最多")
         self.sell_card = self._step_card(grid, 3, "coins", "卖", "卖")
         self.body.addWidget(steps)
+        # Built when first opened: 31 small charts nobody may ever look at.
+        self.favorites_card: FavoritesCard | None = None
+        self._favorites_at = self.body.count()
+        self.zero_note = ZeroNote(self.view)
         self._build_buy()
         self._build_cook()
         self._build_sell()
@@ -367,22 +491,23 @@ class TradePage(Page):
 
     def _build_buy(self) -> None:
         column = self.buy_card.column
-        # The cartridge and the merchant on one line, the words under them
-        # across the card: between the two pictures 「Chapter 1 Merchant」 was
-        # cut, then one word a line (2026-10-22 check).
-        row = hbox(None, (0, 0, 0, 0), 12)
-        picture = Picture(data.cartridge_picture("S1"), fixed=QSize(84, 64))
-        row.addWidget(picture, 0, Qt.AlignBottom)
-        row.addStretch(1)
-        self.bargain_button = StickerButton(data.bargain_picture(), 96)
+        # Two rows of the same shape (Leo 2026-11-09 「買這邊感覺不太協調」:
+        # a small cartridge low on the left, a big sticker high on the right
+        # and an empty middle).  收藏清单: picture, name, one line; then
+        # 循环砍价 in the same shape as a button row; the tip at the bottom.
+        # Both rows share the card's height (Leo 2026-11-10: beside the taller
+        # 做料理 and 卖 cards the 买 card 「顯得空了」).
+        # Leo 2026-11-13: the row opens the 收藏清单 chart under the three
+        # cards (which goods to favourite in the game); it only shows, the
+        # tool still buys whatever the player has favourited.  The picture is
+        # the 广场卡带 (Leo 2026-11-10), or story cartridge 1 when the player
+        # trades with the chapter 1 merchant (跑商地点, Leo 2026-11-18).
+        self.favorites_row = FavoritesRow(data.cartridge_picture(PLACE_PICTURES[PLACE_SQUARE]))
+        self.favorites_row.clicked.connect(self._toggle_favorites)
+        column.addWidget(self.favorites_row, 1)
+        self.bargain_button = BargainRow(data.bargain_picture())
         self.bargain_button.clicked.connect(self._open_bargain)
-        attach_hint(self.bargain_button, t("练砍价技能"), below=True)
-        row.addWidget(self.bargain_button, 0, Qt.AlignTop)
-        column.addLayout(row)
-        texts = vbox(None, (0, 0, 0, 0), 2)
-        texts.addWidget(Text("第一章商人", "h3", wrap=True))
-        texts.addWidget(Text("砍价，买下收藏的商品", "muted", wrap=True))
-        column.addLayout(texts)
+        column.addWidget(self.bargain_button, 1)
         self.bargain_running = QWidget()
         running = hbox(self.bargain_running, (0, 0, 0, 0), 8)
         running.addWidget(IconLabel("loader-circle", 15, "primary"))
@@ -395,7 +520,6 @@ class TradePage(Page):
         self.bargain_key = Text("", "muted")
         self.bargain_key.hide()
         column.addWidget(self.bargain_key)
-        column.addStretch(1)
         # Leo (2026-10-05): the tool buys only the game's favourites.
         column.addWidget(self._tip(("先在游戏里把要买的商品加入收藏", "工具只买「收藏」里的商品")))
 
@@ -413,41 +537,56 @@ class TradePage(Page):
 
     def _build_cook(self) -> None:
         column = self.cook_card.column
-        self.dish_box = QWidget()
-        from qfluentwidgets import FlowLayout
-
-        flow = FlowLayout(self.dish_box, needAni=False)
-        flow.setContentsMargins(0, 0, 0, 0)
-        flow.setHorizontalSpacing(6)
-        flow.setVerticalSpacing(6)
-        self.dishes: dict[str, DishTile] = {}
         task = self.task()
-        options = list(
-            ((task.config_type.get("料理清单") or {}).get("options") or []) if task else []
-        )
-        for name in options:
-            tile = DishTile(name, 52)
-            tile.clicked.connect(lambda n=name: self._toggle_dish("料理清单", n))
-            flow.addWidget(tile)
-            self.dishes[name] = tile
+
+        def options(key: str) -> list[str]:
+            return list(((task.config_type.get(key) or {}).get("options") or []) if task else [])
+
+        def tiles(key: str, size: int) -> tuple[QWidget, dict[str, DishTile]]:
+            box, flow = hold(BalancedFlow, 6)
+            made = {}
+            for name in options(key):
+                tile = DishTile(name, size)
+                tile.clicked.connect(lambda k=key, n=name: self._toggle_dish(k, n))
+                flow.addWidget(tile)
+                made[name] = tile
+            return box, made
+
+        def group(title: str, note: Text, box: QWidget) -> QWidget:
+            holder = QWidget()
+            rows = vbox(holder, (0, 0, 0, 0), 8)
+            names = hbox(None, (0, 0, 0, 0), 8)
+            names.addWidget(Text(title, "sub"))
+            names.addWidget(note, 1)
+            rows.addLayout(names)
+            rows.addWidget(box)
+            return holder
+
+        # Ten dishes: one row when the card is wide, else 5 + 5.
+        self.dish_box, self.dishes = tiles("料理清单", 52)
         column.addWidget(self.dish_box)
         column.addWidget(Separator())
-        names = hbox(None, (0, 0, 0, 0), 8)
-        names.addWidget(Text("5 星料理", "sub"))
-        names.addWidget(Text("点选才做", "muted"), 1)
-        column.addLayout(names)
-        line = hbox(None, (0, 0, 0, 0), 6)
-        self.five: dict[str, DishTile] = {}
-        five_options = list(
-            ((task.config_type.get("5星料理") or {}).get("options") or []) if task else []
+        # Leo 2026-11-10: 额外料理 sit right of 5 星料理 with a little room
+        # between (under it when the card is narrow), and are cooked last.
+        five_box, self.five = tiles("5星料理", 40)
+        extra_box, self.extra = tiles(EXTRA_DISHES_KEY, 40)
+        self.extra_note = Text("最后才做", "muted", elide=True)
+        self.groups, pair = hold(SideOrStack)
+        pair.addWidget(group("5 星料理", Text("点选才做", "muted", elide=True), five_box))
+        pair.addWidget(VLine())
+        pair.addWidget(group("额外料理", self.extra_note, extra_box))
+        column.addWidget(self.groups)
+        column.addStretch(1)
+        # Leo 2026-11-10 「料理有一次做10000個的上限 要注意這點」.
+        column.addWidget(
+            self._tip(
+                (
+                    "一道料理一次最多做 10000 个，材料还够会接着再做",
+                    "额外料理排在最后，不想做的点一下就取消",
+                    "同一区照点选的先后做，取消再点就排到最后",
+                )
+            )
         )
-        for name in five_options:
-            tile = DishTile(name, 40)
-            tile.clicked.connect(lambda n=name: self._toggle_dish("5星料理", n))
-            line.addWidget(tile)
-            self.five[name] = tile
-        line.addStretch(1)
-        column.addLayout(line)
         if task is not None and "练料理份数" in task.config:
             column.addWidget(ConfigForm(task, keys=["练料理份数"], labels={"练料理份数": "都做不了时练料理（份）"}))
 
@@ -456,25 +595,155 @@ class TradePage(Page):
         if task is None:
             return
         options = list((task.config_type.get(key) or {}).get("options") or [])
-        selected = set(task.config.get(key) or [])
-        selected ^= {name}
-        task.config[key] = [option for option in options if option in selected]
+        # The list keeps the order the dishes were ticked: that is the order
+        # they are cooked in, inside their group (2026-12-01 「按照自己点的顺序」).
+        # A dish ticked again goes to the end; 街头烤鸡肉串 stays last.
+        selected = [option for option in (task.config.get(key) or []) if option in options]
+        selected = list(dict.fromkeys(selected))
+        if name in selected:
+            selected.remove(name)
+        else:
+            selected.append(name)
+        if LAST_DISH in selected:
+            selected = [dish for dish in selected if dish != LAST_DISH] + [LAST_DISH]
+        task.config[key] = selected
         self.refresh()
 
     def _build_sell(self) -> None:
+        from src.tasks.map_trade import asset_keep as keep
+
         column = self.sell_card.column
+        # Today's goods with their pictures, as before (Leo 2026-11-10
+        # 「今天賣3件一樣要像以前一樣有圖示」), the count beside them.
+        today = hbox(None, (0, 0, 0, 0), 12)
         self.today_items_box = QWidget()
         self.today_items = hbox(self.today_items_box, (0, 0, 0, 0), 6)
-        column.addWidget(self.today_items_box)
-        self.sell_title = Text("", "h3")
-        self.sell_sub = Text("照下面的出售日历", "muted")
-        column.addWidget(self.sell_title)
-        column.addWidget(self.sell_sub)
+        today.addWidget(self.today_items_box)
+        texts = vbox(None, (0, 0, 0, 0), 1)
+        self.sell_title = Text("", "h3", elide=True)
+        self.sell_sub = Text("照下面的出售日历", "muted", elide=True)
+        texts.addWidget(self.sell_title)
+        texts.addWidget(self.sell_sub)
+        today.addLayout(texts, 1)
+        column.addLayout(today)
+
+        # 招募书: one number for all three tiers.  Only how much to keep is
+        # asked, never what the player owns (Leo: 「只要說要留多少就好」).
+        boxes = QWidget()
+        row = hbox(boxes, (0, 0, 0, 0), 8)
+        contract_pictures = [data.item_picture(item) for item in keep.CONTRACT_TIERS]
+        row.addWidget(ContractPile(contract_pictures))
+        self.contract_box = KeepBox(steppers=True, digits=3)
+        self.contract_box.setFixedWidth(self.contract_box.sizeHint().width())
+        row.addWidget(self.contract_box)
+        row.addWidget(Text("个 5 星", "sub"))
+        row.addStretch(1)
+        self.contract_block = AssetBlock(
+            keep.CONTRACTS_NAME,
+            boxes,
+            hint="工具会自动计算招募书数量进行贩售",
+            pictures=contract_pictures,
+        )
+        self._wire_keep(self.contract_box, keep.CONTRACT_KEEP_KEY)
+        self.contract_block.toggled.connect(
+            lambda on: self._switch_asset(keep.SELL_CONTRACTS_KEY, on)
+        )
+        column.addWidget(self.contract_block)
+
+        # 史莱姆: one box per colour.
+        boxes = QWidget()
+        row = hbox(boxes, (0, 0, 0, 0), 6)
+        self.slime_boxes: dict[str, KeepBox] = {}
+        for (item, key), accent in zip(keep.SLIMES, ("slime_yellow", "slime_blue", "slime_red")):
+            box = KeepBox(data.item_picture(item), item, accent)
+            self._wire_keep(box, key)
+            row.addWidget(box, 1)
+            self.slime_boxes[key] = box
+        self.slime_block = AssetBlock(
+            "史莱姆", boxes, pictures=[data.item_picture(item) for item, _key in keep.SLIMES]
+        )
+        self.slime_block.toggled.connect(lambda on: self._switch_asset(keep.SELL_SLIMES_KEY, on))
+        column.addWidget(self.slime_block)
+
         column.addStretch(1)
         column.addWidget(
-            self._tip(("只卖出售日历里当天勾选的商品", "标「留」的商品会留下那个数量，其余卖掉"))
+            self._tip(
+                (
+                    "只卖出售日历里当天勾选的商品",
+                    "招募书、史莱姆要打开并填数量才卖，没填就不卖，填 0 是全卖",
+                )
+            )
         )
         self._today_items_key = None
+
+    def _wire_keep(self, box: KeepBox, key: str) -> None:
+        box.changed.connect(lambda text, k=key, b=box: self._keep_typed(k, b, text))
+        box.settled.connect(lambda b=box: self._keep_settled(b))
+
+    def _keep_typed(self, key: str, box: KeepBox, text: str) -> None:
+        task = self.task()
+        if task is not None:
+            # Saved as typed: what the box shows is what a run uses.
+            task.config[key] = text
+        if not box.is_zero() and self.zero_note.anchor() is box:
+            self.zero_note.dismiss()
+        self.refresh()
+
+    def _keep_settled(self, box: KeepBox) -> None:
+        # Leo 2026-11-10: 0 sells everything, so say so the moment it is typed.
+        if box.is_zero() and box.isVisible():
+            self.zero_note.show_under(box)
+
+    def _switch_asset(self, key: str, on: bool) -> None:
+        self.zero_note.dismiss()
+        self._set(key, bool(on))
+
+    def _refresh_assets(self, config) -> None:
+        from src.tasks.map_trade import asset_keep as keep
+
+        selling = bool(config.get("卖", True))
+        for block in (self.contract_block, self.slime_block):
+            block.setEnabled(selling)
+
+        on = bool(config.get(keep.SELL_CONTRACTS_KEY, False))
+        self.contract_block.set_on(on)
+        self.contract_box.set_text(config.get(keep.CONTRACT_KEEP_KEY, ""))
+        amount = keep.parse_keep(config.get(keep.CONTRACT_KEEP_KEY, ""))
+        if not on:
+            self.contract_block.set_state("不卖")
+        elif amount is None:
+            self.contract_block.set_state("还没填，不会卖", alarm=True)
+        elif amount == 0:
+            self.contract_block.set_state("填 0 会全卖", alarm=True)
+        else:
+            self.contract_block.set_state(
+                tf("每月 {day} 号卖，留着能招募", day=keep.CONTRACT_SALE_DAY)
+            )
+
+        on = bool(config.get(keep.SELL_SLIMES_KEY, False))
+        self.slime_block.set_on(on)
+        amounts = []
+        for key, box in self.slime_boxes.items():
+            box.set_text(config.get(key, ""))
+            amounts.append(keep.parse_keep(config.get(key, "")))
+        if not on:
+            self.slime_block.set_state("不卖")
+        elif all(amount is None for amount in amounts):
+            self.slime_block.set_state("还没填，不会卖", alarm=True)
+        elif any(amount == 0 for amount in amounts):
+            self.slime_block.set_state("填 0 会全卖", alarm=True)
+        else:
+            self.slime_block.set_state(
+                tf("每月 {day} 号卖，各留这么多", day=keep.SLIME_SALE_DAY)
+            )
+        # The warning stays on its box (the window may have been resized) and
+        # leaves with it.
+        noted = self.zero_note.anchor()
+        if noted is not None:
+            if noted.isVisibleTo(self) and noted.is_zero():
+                self.zero_note.place()
+            else:
+                self.zero_note.dismiss()
 
     # ---------------------------------------------------------------- bargain
     # 循环砍价 (Leo 2026-10-11): a small icon in the 买 card opens the loop
@@ -503,7 +772,7 @@ class TradePage(Page):
         self.refresh()
 
     def _bargain_dialog(self, task):
-        from qfluentwidgets import MessageBoxBase, SpinBox
+        from qfluentwidgets import MessageBoxBase
 
         from src.tasks.BargainLoopTask import DEFAULT_LOOPS, LOOP_COUNT_KEY, MAX_LOOPS, loop_count
 
@@ -525,20 +794,23 @@ class TradePage(Page):
         row = hbox(None, (0, 8, 0, 0), 10)
         row.addWidget(Text("次数", "h3"))
         row.addStretch(1)
-        spin = SpinBox()
+        spin = Slider()  # oink-ui Slider + the number (Leo 2026-11-09)
         spin.setRange(1, MAX_LOOPS)
+        spin.setSuffix("次")
+        spin.setFixedWidth(theme.size("control_md") * 8)
         spin.setValue(loop_count(task.config.get(LOOP_COUNT_KEY, DEFAULT_LOOPS)))
         row.addWidget(spin)
         column.addLayout(row)
         # Leo 2026-10-11: show the 停止 key as set in 设置, not changed here.
         column.addWidget(Text(self._stop_key_hint(), "sub", wrap=True))
         # Leo 2026-10-11: standing at the merchant skips 主页 and the
-        # cartridge; the auto stop is not proven live yet, say so.
+        # cartridge.  Leo 2026-12-05: the game keeps the bargain experience,
+        # so the loop runs the full count (no 传说 / 升星 stop).
         column.addWidget(
             self._tip(
                 (
                     "最好先站在第一章商人（无聊收集狂大叔）面前再开始，会直接砍价",
-                    "砍价技能到传说或出现升星提示时会自动停下，但这点还没实测过，建议自己留意，以免浪费资源",
+                    "会跑完设定的次数：砍价经验游戏会存起来，不用升星，到传说也不会停",
                 )
             )
         )
@@ -617,8 +889,12 @@ class TradePage(Page):
         column = vbox(card, (18, 16, 18, 18), 12)
         head = hbox(None, (0, 0, 0, 0), 10)
         head.addWidget(Text("出售日历", "h2"))
-        self.cal_sub = Text("", "muted")
+        self.cal_sub = Text("", "muted", elide=True)
         head.addWidget(self.cal_sub, 1)
+        # Shown in the month the game's table changes, until it has.
+        self.cal_change = Text("", "pill")
+        self.cal_change.hide()
+        head.addWidget(self.cal_change)
         column.addLayout(head)
         body = hbox(None, (0, 0, 0, 0), 18)
         self.cal_box = QWidget()
@@ -636,26 +912,31 @@ class TradePage(Page):
         column.addLayout(body)
         self.body.addWidget(card)
         self._cells: dict[int, DayCell] = {}
-        self._cal_month: tuple[int, int] | None = None
+        self._cal_key = None
         self._panel_key = None
         self._panel_checks: dict[str, CheckBox] = {}
 
-    def _fill_calendar(self, today: date, days: dict) -> None:
-        month = (today.year, today.month)
-        if month == self._cal_month:
+    def _fill_calendar(self, today: date, days: dict, assets: dict | None = None) -> None:
+        assets = assets or {}
+        first_weekday, count = month_calendar.monthrange(today.year, today.month)
+        shown = {}
+        for day in range(1, count + 1):
+            items = list(dict.fromkeys(entry.item for entry in days.get(day, ())))
+            # 招募书 / 史莱姆 the player set up are sold that day too (Leo
+            # 2026-11-10 「那我的出售日曆也要列出來」).
+            shown[day] = [*items, *(line.item for line in assets.get(day, ()))]
+        key = (today.year, today.month, tuple(tuple(items) for items in shown.values()))
+        if key == self._cal_key:
             return
-        self._cal_month = month
+        self._cal_key = key
         clear_layout(self.cal_grid)
         self._cells = {}
         for column, name in enumerate("一二三四五六日"):
             label = Text(name, "muted")
             label.setAlignment(Qt.AlignCenter)
             self.cal_grid.addWidget(label, 0, column)
-        first_weekday, count = month_calendar.monthrange(today.year, today.month)
-        for day in range(1, count + 1):
+        for day, items in shown.items():
             position = first_weekday + day - 1
-            items = [entry.item for entry in days.get(day, ())]
-            items = list(dict.fromkeys(items))
             cell = DayCell(day, items)
             cell.clicked.connect(self._pick_day)
             self.cal_grid.addWidget(cell, 1 + position // 7, position % 7)
@@ -671,17 +952,30 @@ class TradePage(Page):
         self._panel_key = None
         self.refresh()
 
-    def _fill_day_panel(self, today: date, day: int, entries, task) -> None:
-        from src.tasks.map_trade.sale_days import day_items, sale_day_key
+    @staticmethod
+    def _ticked(config, day: int, entries, change: date | None) -> set[str]:
+        """The items of ``day`` that will be sold, as the settings stand."""
+        from src.tasks.map_trade.sale_days import day_items, sale_day_key, ticks_after_change
 
+        if change is not None and day >= change.day:
+            return set(ticks_after_change(config, day))
         key = sale_day_key(day)
-        if task is None:
-            selected = set()
-        elif key in task.config:
-            selected = set(task.config.get(key) or [])
-        else:
-            selected = set(day_items(entries))
-        panel_key = (day, tuple(sorted(selected)), tuple(entry.item for entry in entries))
+        if key in config:
+            return set(config.get(key) or [])
+        return set(day_items(entries))
+
+    def _fill_day_panel(
+        self, today: date, day: int, entries, task, assets=(), change: date | None = None
+    ) -> None:
+        # From the day the game's table changes, the panel shows what will be
+        # sold then; those ticks are set when the day comes, not before.
+        waiting = change is not None and day >= change.day
+        selected = set() if task is None else self._ticked(task.config, day, entries, change)
+        panel_key = (
+            day,
+            tuple(sorted(selected)),
+            (tuple(entry.item for entry in entries), tuple(assets), waiting),
+        )
         if panel_key == self._panel_key:
             return
         same_day = self._panel_key is not None and (panel_key[0], panel_key[2]) == (
@@ -700,11 +994,12 @@ class TradePage(Page):
         head = hbox(None, (0, 0, 0, 0), 8)
         head.addWidget(Text(tf("{month}月{day}日", month=today.month, day=day), "h3"))
         is_today = day == today.day
+        total = len(entries) + len(assets)
         head.addWidget(
-            Text(tf("今天 · {n} 件" if is_today else "{n} 件", n=len(entries)), "muted"), 1
+            Text(tf("今天 · {n} 件" if is_today else "{n} 件", n=total), "muted"), 1
         )
         self.day_layout.addLayout(head)
-        if not entries:
+        if not total:
             self.day_layout.addWidget(Text("这天没有要卖的", "muted"))
             return
         for entry in entries:
@@ -714,18 +1009,46 @@ class TradePage(Page):
             if entry.reserve:
                 row.addWidget(Text(tf("留 {n}", n=f"{entry.reserve:,}"), "pill"))
             check = CheckBox("", entry.item in selected)
+            check.setEnabled(not waiting)
             check.toggled.connect(lambda on, d=day, item=entry.item: self._tick_item(d, item, on))
             self._panel_checks[entry.item] = check
             row.addWidget(check)
             self.day_layout.addLayout(row)
+        for line in assets:
+            # Decided by the switch and the number in the 卖 card, not a tick.
+            row = hbox(None, (0, 2, 0, 2), 10)
+            row.addWidget(ItemIcon(line.item, 34))
+            row.addWidget(Text(line.item, "h3", elide=True), 1)
+            if line.keep == 0:
+                note = Text("全卖", "pill")
+                note.setProperty("tone", "bad")
+            elif line.recruits:
+                note = Text(tf("留 {n} 个 5 星", n=line.keep), "pill")
+            else:
+                note = Text(tf("留 {n}", n=f"{line.keep:,}"), "pill")
+            row.addWidget(note, 0, Qt.AlignVCenter)
+            self.day_layout.addLayout(row)
+        if waiting:
+            self.day_layout.addWidget(
+                Text(
+                    tf(
+                        "这是 {month}/{day} 游戏改版后的内容，到那天才能改勾选",
+                        month=change.month,
+                        day=change.day,
+                    ),
+                    "muted",
+                    wrap=True,
+                )
+            )
 
     def _tick_item(self, day: int, item: str, on: bool) -> None:
         from src.tasks.map_trade.sale_days import day_items, sale_day_key
 
         task = self.task()
         entries = data.sale_days().get(day, ())
-        if task is None or not entries:
-            return
+        _days, change = data.month_sale_days()
+        if task is None or not entries or (change is not None and day >= change.day):
+            return  # the dates after the table change are ticked once it has changed
         options = day_items(entries)
         key = sale_day_key(day)
         selected = set(task.config.get(key) or []) if key in task.config else set(options)
@@ -737,6 +1060,15 @@ class TradePage(Page):
         self.refresh()
 
     # ---------------------------------------------------------------- more
+
+    def _toggle_favorites(self) -> None:
+        if self.favorites_card is None:
+            self.favorites_card = FavoritesCard()
+            self.favorites_card.hide()
+            self.body.insertWidget(self._favorites_at, self.favorites_card)
+        show = not self.favorites_card.isVisible()
+        self.favorites_card.setVisible(show)
+        self.favorites_row.set_open(show)
 
     def _toggle_more(self) -> None:
         if not self._more_built:
@@ -776,6 +1108,9 @@ class TradePage(Page):
         else:
             set_pill(self.status, "今天还没跑")
         self.start_button.setEnabled(actions.can_start())
+        place = trade_place(config)
+        self.place.set_value(place)
+        self.favorites_row.set_picture(data.cartridge_picture(PLACE_PICTURES[place]))
         self._refresh_bargain()
 
         for card, phase in (
@@ -787,51 +1122,71 @@ class TradePage(Page):
             card.done.set_text("今天已做" if phases.get(phase) else "")
             card.done.setVisible(bool(phases.get(phase)))
 
-        picked = [name for name in self.dishes if name in set(config.get("料理清单") or [])]
+        def in_ticked_order(key: str, tiles: dict) -> list[str]:
+            # The badges show the cooking order = the order they were ticked.
+            return list(dict.fromkeys(name for name in config.get(key) or [] if name in tiles))
+
+        picked = in_ticked_order("料理清单", self.dishes)
         order = [name for name in picked if name != LAST_DISH]
         for name, tile in self.dishes.items():
             if name == LAST_DISH:
                 tile.set_state(name in picked, t("末"))
             else:
                 tile.set_state(name in picked, str(order.index(name) + 1) if name in order else "")
-        five = set(config.get("5星料理") or [])
+        five = in_ticked_order("5星料理", self.five)
         for name, tile in self.five.items():
-            tile.set_state(name in five, "")
+            tile.set_state(name in five, str(five.index(name) + 1) if name in five else "")
+        extra = in_ticked_order(EXTRA_DISHES_KEY, self.extra)
+        for name, tile in self.extra.items():
+            tile.set_state(name in extra, str(extra.index(name) + 1) if name in extra else "")
+        # They are sold only by the game's new table: cooked from then on.
+        start = data.extra_dishes_from()
+        self.extra_note.set_text(
+            tf("{month}/{day} 改版后才做", month=start.month, day=start.day)
+            if start is not None
+            else "最后才做"
+        )
         cooking_on = bool(config.get("制作料理", True))
         self.dish_box.setEnabled(cooking_on)
+        self.groups.setEnabled(cooking_on)
+        self._refresh_assets(config)
 
         today = data.sale_date()
-        days = data.sale_days()
-        self._fill_calendar(today, days)
-        from src.tasks.map_trade.sale_days import day_items, sale_day_key
+        days, change = data.month_sale_days(today)
+        assets = data.asset_sale_days(config)
+        self._fill_calendar(today, days, assets)
+        self.cal_change.set_text(
+            tf("{month}/{day} 起换成改版后的内容", month=change.month, day=change.day)
+            if change is not None
+            else ""
+        )
+        self.cal_change.setVisible(change is not None)
+        from src.tasks.map_trade.sale_days import day_items
 
         for day, cell in self._cells.items():
             entries = days.get(day, ())
-            key = sale_day_key(day)
             unticked = 0
-            if entries and key in config:
-                unticked = len(set(day_items(entries)) - set(config.get(key) or []))
+            if entries:
+                unticked = len(set(day_items(entries)) - self._ticked(config, day, entries, change))
             cell.set_state(day == today.day, day == (self._picked_day or today.day), unticked)
 
         entries = days.get(today.day, ())
-        key = sale_day_key(today.day)
-        selling = [
-            entry.item
-            for entry in entries
-            if key not in config or entry.item in set(config.get(key) or [])
-        ]
+        ticked = self._ticked(config, today.day, entries, change)
+        selling = [entry.item for entry in entries if entry.item in ticked]
+        selling += [line.item for line in assets.get(today.day, ())]
         items_key = tuple(selling)
         if items_key != self._today_items_key:
             self._today_items_key = items_key
             clear_layout(self.today_items)
-            for name in selling[:6]:
+            room = 4 if len(selling) <= 4 else 3
+            for name in selling[:room]:
                 self.today_items.addWidget(ItemIcon(name, 40))
-            if len(selling) > 6:
-                self.today_items.addWidget(Text(f"+{len(selling) - 6}", "muted"))
-            self.today_items.addStretch(1)
+            if len(selling) > room:
+                self.today_items.addWidget(Text(f"+{len(selling) - room}", "muted"))
+        self.today_items_box.setVisible(bool(selling))
         self.sell_title.set_text(
             tf("今天卖 {n} 件", n=len(selling)) if selling else "今天没有要卖的"
         )
-        self._fill_day_panel(
-            today, self._picked_day or today.day, days.get(self._picked_day or today.day, ()), task
-        )
+        picked_day = self._picked_day or today.day
+        lines = tuple(assets.get(picked_day, ()))
+        self._fill_day_panel(today, picked_day, days.get(picked_day, ()), task, lines, change)

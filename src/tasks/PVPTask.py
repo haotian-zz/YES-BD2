@@ -8,7 +8,6 @@ from ok.task.exceptions import FinishedException, TaskDisabledException
 from qfluentwidgets import FluentIcon
 
 from src.tasks.BaseBD2Task import (
-    FIELD_FOLLOWERS_KEY,
     FIEND_HUNT_REWARD_DISMISS_TEXT,
     FIEND_HUNT_REWARD_TITLE,
     RECENT_CARTRIDGE_SPECIAL_PAGE_MAX_ACTIONS,
@@ -47,10 +46,9 @@ from src.utils.cartridge_quick_switch import (
     QUICK_SWITCH_STABLE_FRAMES,
     RECENT_CATEGORY_LABEL,
     STORY_CATEGORY_LABEL,
-    category_highlight_ratio,
+    lit_tab_ratio,
 )
 from src.utils.colour_rules import switch_knob_side, switch_yellow_ratio
-from src.utils.field_followers import FOLLOWERS_DISMISSED
 from src.utils.free_switch import ensure_free_switch_on
 from src.utils.home_confirmation import (
     HOME_DIMMED_P95_THRESHOLD_DEFAULT,
@@ -67,6 +65,14 @@ from src.utils.image_utils import (
     stabilize_template_match,
 )
 from src.utils.ocr_utils import keyword_read, normalize_ocr_text
+from src.utils.pvp_repeat import (
+    RUNNING,
+    RepeatState,
+    background_row_read,
+    merge_states,
+    parse_repeat_state,
+    started_toast_read,
+)
 from src.utils.pvp_dialog import (
     MULTIPLIER_RANGE,
     adjust_step,
@@ -88,10 +94,23 @@ from src.utils.stage_walk import (
     STAGE_PROGRESS_PIXELS,
     STAGE_RESETS_PER_WALK,
     STAGE_TARGET,
+    VIEW_MOVED_PIXELS,
     WalkStep,
-    find_stage,
+    describe_stages,
+    find_stages,
+    pick_stage,
+    plan_move,
     plan_step,
+    predict_after_move,
     predict_after_step,
+    MARKER_MATCH_PIXELS,
+    STAGE_MARKER_TARGET,
+    find_stage_marker,
+    floor_direction,
+    scene_offset,
+    search_point,
+    stage_from_marker,
+    view_shift,
 )
 from src.utils.wait_limits import (
     LOADING_MAX_SECONDS,
@@ -116,7 +135,17 @@ ENTRY_REFERENCE_HEIGHT = QHD_1440.height
 # 参考系约定：*_SCREEN_* 常量与 *_CLICK_REFERENCE 由 _click_screen_reference /
 # _screen_reference_* 按 2560×1440（QHD_1440）归一；带 OCR_REFERENCE_ROI 且经
 # _mf_roi 消费的常量是 1280×720（HD_720）参考；其余 *_REFERENCE_* 为 1920×1080。
-FREE_AP_SWITCH_SCREEN_ROI = (1680, 535, 120, 55)  # 2560×1440 参考
+# 2026-12-05 game update (背景模式): the dialog grew; 「仅使用免费鲜血鸡尾酒」
+# moved up to the title row (top right) and its old place (y 557) is now the
+# 战斗自动跳过 switch, with the new 背景模式 row under it.  Measured on Leo's
+# 4K 繁中 screenshot (3840×2160) of 2026-12-05, here in 2560×1440.
+FREE_AP_SWITCH_SCREEN_ROI = (1680, 335, 120, 55)  # 2560×1440 参考
+# The 背景模式 switch, same column, its own row.
+PVP_BACKGROUND_SWITCH_SCREEN_ROI = (1680, 652, 120, 55)  # 2560×1440 参考
+PVP_BACKGROUND_SWITCH_SCREEN_POINT = (1736, 680)  # 2560×1440 参考
+# The row's label 「背景模式」 and its 说明 (1920×1080 参考): the switch is
+# only pressed when this row is read here, never blind.
+PVP_BACKGROUND_ROW_REFERENCE_ROI = (580, 475, 680, 100)
 PVP_RESULT_SCREEN_ROI = (932, 368, 699, 704)  # 2560×1440 参考
 PVP_RESULT_CLOSE_SCREEN_POINT = (1585, 410)  # 2560×1440 参考
 PVP_FAILURE_LEAVE_REFERENCE_ROI = (696, 952, 535, 87)  # 1920×1080 参考
@@ -127,12 +156,8 @@ PVP_SUCCESS_LEAVE_REFERENCE_ROI = (1594, 987, 240, 66)  # 1920×1080 参考
 PVP_BACK_HOME_REFERENCE_POINT = (1797, 63)  # 1920×1080 参考
 # Top-left back arrow of the pre-battle stage screen (same as every page's).
 PVP_STAGE_BACK_REFERENCE_POINT = (150, 50)
-PVP_CARTRIDGE_SLOT_POINT = (152 / REFERENCE_WIDTH, 970 / REFERENCE_HEIGHT)
-# Hub entry: how long to stand for the "!" followers, and the pause after the
-# F key that goes when no press was seen to clear them (Leo 2026-10-20).
-PVP_FOLLOWERS_STAND_SECONDS = 5.0
-PVP_FOLLOWERS_KEY_SETTLE_SECONDS = 1.0
-PVP_FOLLOWERS_DISMISSED_SETTLE_SECONDS = 1.5
+# Card 1 of the quick bar (40 px higher since 2026-12-03).
+PVP_CARTRIDGE_SLOT_POINT = (152 / REFERENCE_WIDTH, 930 / REFERENCE_HEIGHT)
 PVP_AUTO_BATTLE_SCREEN_ROI = (1470, 910, 170, 150)
 # Pre-battle header (1920x1080): season state (结束) and rank under the medal.
 PVP_SEASON_HEADER_ROI = (220, 10, 420, 90)
@@ -152,12 +177,13 @@ PVP_MULTIPLIER_WIDER_GROW = (40, 20, 0, 20)  # 1920×1080 参考
 PVP_SETTING_VALUE_WIDER_GROW = (60, 0, 60, 15)  # 1920×1080 参考
 PVP_AUTO_BATTLE_CLICK_REFERENCE = (2026, 1291)  # 2560×1440 参考
 PVP_STAGE_CLICK_REFERENCE_OFFSET = (0, -75)  # 1920×1080 参考位移
-PVP_BATTLE_START_SCREEN_POINT = (1381, 1061)  # 2560×1440 参考
-PVP_FREE_AP_SWITCH_SCREEN_POINT = (1732, 557)  # 2560×1440 参考
+PVP_BATTLE_START_SCREEN_POINT = (1389, 1097)  # 2560×1440 参考（2026-12-05 新版）
+PVP_FREE_AP_SWITCH_SCREEN_POINT = (1736, 362)  # 2560×1440 参考（2026-12-05 新版）
 PVP_FREE_AP_SWITCH_ON_RATIO = 0.05
 PVP_FREE_AP_SWITCH_SETTLE_SECONDS = 2.0
 # The switch's middle (2560×1440 参考, Leo's 1080p dialog: knob off at x 1721,
-# on at 1750).
+# on at 1750; same column in the 2026-12-05 dialog).  The 背景模式 switch sits
+# in the same column.
 PVP_FREE_AP_SWITCH_MIDDLE_X = 1735
 PVP_MULTIPLIER_BUTTON_SCREEN_POINT = (1719, 465)  # 2560×1440 参考
 PVP_MULTIPLIER_40_OPTION_SCREEN_POINT = (1584, 715)  # 2560×1440 参考
@@ -172,6 +198,24 @@ PVP_BATTLE_ONGOING_OCR_REFERENCE_ROI = (50, 576, 203, 69)  # 1280×720 参考
 PVP_MULTIPLIER_SETTING_OCR_REFERENCE_ROI = (451, 101, 379, 184)  # 1280×720 参考
 PVP_MULTIPLIER_SETTING_VALUE_OCR_REFERENCE_ROI = (596, 372, 105, 50)  # 1280×720 参考
 PVP_RESULT_BASE_MINUTES = 20.0
+# 背景模式 on 主页 (1920×1080 参考, Leo's 4K 繁中 screenshots 2026-12-05): the
+# 重复战斗 icon joins the left icon grid (its 「0/3」 sits right at the top of
+# the home check's box, so this box starts higher) and the PVP card at the
+# bottom right reads 「重复战斗中 0/3」 / 「重复战斗完成 3/3」.
+PVP_REPEAT_ICON_REFERENCE_ROI = (110, 135, 450, 190)
+PVP_REPEAT_CARD_REFERENCE_ROI = (1630, 935, 200, 60)
+PVP_REPEAT_ICON_PATTERNS = [r"重复战斗", r"反复战斗", r"自动战斗"]
+# The 一键日常 report row says how far the background battles got (Leo
+# 2026-12-05 「報表出來時還沒打完 報表要寫進度」「鏡中之戰 17/20 類似這樣」).
+PVP_REPORT_ROW = "自动PVP"
+PVP_REPORT_PREFIX = "后台战斗"
+# Looking for 主页 with the icon after 开始战斗 (the PVP exit loading only
+# stretches it, as for every load).
+PVP_BACKGROUND_HOME_SECONDS = STUCK_SECONDS
+# Looks for the icon at 主页 (a frame still drawing can miss it), this far apart.
+PVP_REPEAT_LOOKS = 2
+PVP_REPEAT_LOOK_EVERY = 1.0
+PVP_REPEAT_RESULT_SECONDS = 5.0
 # The base covers 40 battles (30 s each), scaled by the count actually set;
 # one battle used to get only 30 s and a slow one stopped 一键日常 (audit
 # 2026-10-09).  That is only the longest a running chain may take: while
@@ -186,6 +230,16 @@ PVP_BATTLE_STUCK_SECONDS = STUCK_SECONDS
 # once the screen has stood still this long, look for one every this often
 # instead of waiting out the stuck limit (player report 2026-11-01 23:00).
 PVP_SERVER_ERROR_STILL_SECONDS = 2.0
+# Season settlement before a battle (繁中 4K, Leo 2026-11-08 Sunday): a press
+# on the pre-battle screen opens nothing; the game floats 「賽季結算時無法確認。」
+# at the top middle for a moment, and the season box at the top left reads
+# 「結束」.  Either one, seen only when the press opened nothing, means the
+# season is settling: 镜中之战 is skipped, not failed.  Reference 1920×1080.
+PVP_SEASON_SETTLING_TOAST_ROI = (480, 100, 960, 300)
+PVP_SEASON_SETTLING_TOAST_WORDS = ("赛季结算",)
+PVP_SEASON_ENDED_ROI = (225, 20, 200, 45)
+PVP_SEASON_ENDED_WORDS = ("结束",)
+PVP_SEASON_SETTLING_NOTE = "镜中之战赛季结算中，无法进行镜中之战"
 PVP_SERVER_ERROR_LOOK_EVERY = 2.0
 PVP_RESULT_WAIT_CAP_FACTOR = 2.0
 # After a timed-out wait, this many result labels read mean the result popup
@@ -268,7 +322,19 @@ def move_mode_note(task, used: str, first_still: bool) -> None:
         pass
 
 
-STAGE_WALK_MAX_STEPS = 14
+STAGE_WALK_MAX_STEPS = 24
+# A red patch after which the view stood still this many steps in a row is
+# out of reach (2K clone 11-18: the bar's carpet behind the counter).
+STAGE_BLOCKED_STEPS = 2
+# A red patch left out of the walk is known again within this distance.
+STAGE_IGNORE_RADIUS = 90.0
+STAGE_WALK_HISTORY = 8
+# 定位修正 watched (see _watch_stage_reset): the result words.
+STAGE_RESET_BATTLE = "已按，进了战前画面"
+STAGE_RESET_MOVED = "已按，角色走了"
+STAGE_RESET_STILL = "已按，角色没有动"
+STAGE_RESET_SETTLE_SECONDS = 1.5
+STAGE_RESET_NO_MOVE_SECONDS = 4.0
 # The stage gone from view: the pre-battle screen may still be loading.
 PVP_STAGE_LOADING_SECONDS = 6.0
 # 自动战斗弹窗（1920×1080 参考，2026-09-26 实测）。
@@ -278,19 +344,20 @@ PVP_MULTIPLIER_STEP_POINTS = {
     "plus": (1242, 637),
     "minus": (677, 637),
 }
-PVP_COUNT_MIN_POINT = (695, 636)
+# 2026-12-05 dialog: the count row moved 12 px down.
+PVP_COUNT_MIN_POINT = (694, 648)
 PVP_COUNT_STEP_POINTS = {
-    "big_plus": (1054, 636),
-    "big_minus": (874, 636),
-    "plus": (1305, 739),
-    "minus": (625, 739),
+    "big_plus": (1054, 648),
+    "big_minus": (874, 648),
+    "plus": (1304, 750),
+    "minus": (625, 750),
 }
 PVP_COUNT_ROI = (700, 665, 530, 55)
 # How long a 场数 press may take to change the number before it is pressed again.
 PVP_COUNT_CONFIRM_SECONDS = 1.0
 PVP_START_BUTTON_ROI = (880, 780, 340, 65)
 PVP_FREE_COCKTAIL_ROI = (1560, 30, 330, 60)
-PVP_DIALOG_CANCEL_POINT = (802, 811)
+PVP_DIALOG_CANCEL_POINT = (803, 823)
 # A real promotion flow shows the confirm text while the page is still fading
 # in. Waiting for a fresh frame avoids clicking a stale/transient OCR result.
 PVP_RANK_CONFIRM_SETTLE_SECONDS = 1.5
@@ -334,6 +401,32 @@ TEMPLATE_DIR = PROJECT_ROOT / "recognition-assets" / "template-assets"
 
 def _distance(a, b) -> float:
     return ((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2) ** 0.5
+
+
+def _keys_text(steps) -> str:
+    return "+".join(f"{step.key.upper()}{step.seconds:.2f}" for step in steps)
+
+
+# A two-key step should move the stage along both axes; one that moved it
+# less than this share of the expected way on an axis did not walk diagonally
+# (a game that normalises diagonal speed still gives about 0.7).
+DIAGONAL_MIN_SHARE = 0.3
+# An axis expected to move less than this is not checked: a short press
+# barely gets going (2K clone 11-18: S 0.15 s in A0.35+S0.15 moved 9 px of
+# 58, and the walk went back to one key although W+A did walk diagonally).
+DIAGONAL_CHECK_PIXELS = 70
+
+
+def _moved_both_ways(before, after, steps) -> bool:
+    predicted = predict_after_move(before, steps)
+    for axis in (0, 1):
+        want = predicted[axis] - before[axis]
+        if abs(want) < DIAGONAL_CHECK_PIXELS:
+            continue
+        got = after[axis] - before[axis]
+        if got * want <= 0 or abs(got) < DIAGONAL_MIN_SHARE * abs(want):
+            return False
+    return True
 
 
 class PVPTask(BaseBD2Task):
@@ -470,6 +563,13 @@ class PVPTask(BaseBD2Task):
         self.info_set("状态", "镜中之战启动。")
         self.info_set("目标倍率", target_multiplier)
         self.log_info(f"镜中之战：目标倍率 {target_multiplier}。")
+        self.background_pending = False
+        self._background_on = False
+        self._repeat_seen = None
+        self._repeat_total_seen = None
+
+        if self._repeat_before_start():
+            return True
 
         if not self._ensure_pvp_hub():
             self.info_set("状态", "镜中之战失败：未能进入 PVP 箱庭。")
@@ -509,6 +609,8 @@ class PVPTask(BaseBD2Task):
                 self._click_reference(*PVP_STAGE_BACK_REFERENCE_POINT, after_sleep=1.0)  # 不用确认：下一行 _ensure_pvp_hub_after_leave 确认回到大厅
                 self._ensure_pvp_hub_after_leave()
                 return self._return_home_from_pvp_hub()
+            if start_state == "season_settling":
+                return self._leave_season_settling()
             if start_state in ("ap_depleted", "ap_shortage"):
                 # Close the popup before any further stage click or return.
                 if not self._close_ap_shortage_popup():
@@ -529,6 +631,13 @@ class PVPTask(BaseBD2Task):
                 self.info_set("状态", "1 倍仍 AP 不足。")
                 self.log_completion("镜中之战：1 倍 AP 仍不足，流程结束。")
                 return True
+            if start_state == "started" and self._background_on:
+                # The press was confirmed some other way (the dialog gone):
+                # 背景模式 goes back to 主页, a battle in front shows 正在进行.
+                if self._background_home_seen():
+                    start_state = "background"
+            if start_state == "background":
+                return self._background_started(current_multiplier)
             if start_state != "started":
                 if self._close_server_error() is not None:
                     return self._leave_after_server_error()
@@ -751,7 +860,7 @@ class PVPTask(BaseBD2Task):
                 roi=BATTLE_GAMEPLAY_CATEGORY_OCR_ROI,
             )
             last_text = text or last_text
-            last_highlight_ratio = category_highlight_ratio(
+            last_highlight_ratio = lit_tab_ratio(
                 frame,
                 BATTLE_GAMEPLAY_CATEGORY_HIGHLIGHT_REGION,
             )
@@ -789,7 +898,7 @@ class PVPTask(BaseBD2Task):
             text = self._ocr_text(
                 frame, name="战斗玩法游戏卡带", roi=BATTLE_GAMEPLAY_CATEGORY_OCR_ROI
             )
-            ratio = category_highlight_ratio(frame, BATTLE_GAMEPLAY_CATEGORY_HIGHLIGHT_REGION)
+            ratio = lit_tab_ratio(frame, BATTLE_GAMEPLAY_CATEGORY_HIGHLIGHT_REGION)
             if not self._matches_any(text, [BATTLE_GAMEPLAY_CATEGORY_LABEL]):
                 return False
             if (ratio >= threshold) != highlighted:
@@ -994,21 +1103,15 @@ class PVPTask(BaseBD2Task):
         return False
 
     def _clear_pvp_hub_notice_if_present(self) -> None:
-        # The hub "!" is the field F button: it shows while the characters
-        # that follow the player after login are around, and they stand on
-        # the stage until it is pressed (Leo, 2026-10-03).  Leo 2026-10-20
-        # 「開局站的5秒 如果有成功點掉就繼續 沒成功點掉就先按一下f 然後等1秒 才走到
-        # 舞台」: looked for every time; unless a press is seen to clear it,
-        # the F key goes once anyway in case the icon was missed.
-        outcome = self.dismiss_field_followers(
-            appear_seconds=PVP_FOLLOWERS_STAND_SECONDS, even_if_done_today=True
-        )
-        if outcome == FOLLOWERS_DISMISSED:
-            # 「點掉也要等個1.5秒 才走」 (Leo 2026-10-20).
-            self.sleep(PVP_FOLLOWERS_DISMISSED_SETTLE_SECONDS)
-            return
-        self.log_info("镜中之战：开场 5 秒没确认赶走跟随角色，先按一次 F，等 1 秒再走去舞台。")
-        self.tap_key(FIELD_FOLLOWERS_KEY, after_sleep=PVP_FOLLOWERS_KEY_SETTLE_SECONDS)
+        # The hub "!" is the field F button: it shows while the 派遣
+        # characters that follow the player after login are around, and they
+        # stand on the stage until it is pressed (Leo, 2026-10-03).  Since the
+        # 2026-12-03 game update 派遣 is handed out by 每日结算 and the hub
+        # no longer has to wait for them (Leo 12-04 「現在鏡中之戰已經不用等
+        # 小精靈了」): the old 5 s stand and the blind F + 1 s are gone.  Only
+        # what is seen at once is sent away (the F "!", else a crowd of head
+        # balloons gets F once), so an old crowd still cannot block the stage.
+        self.clear_followers_in_way()
 
     def _click_pvp_stage_once(self, timeout: float, by_colour: bool = False) -> bool:
         # Standing on the stage hides it under the line-up, so the template
@@ -1064,61 +1167,164 @@ class PVPTask(BaseBD2Task):
         )
         return found
 
-    def _stage_in_view(self) -> tuple[int, int] | None:
+    def _stage_frame(self):
         frame = self.capture_frame()
-        reference = cv2.resize(
+        return cv2.resize(
             frame[:, :, :3],
             (FHD_1080.width, FHD_1080.height),
             interpolation=cv2.INTER_AREA,
         )
-        return find_stage(reference)
+
+    def _stage_in_view(
+        self, near: tuple[int, int] | None = None, ignore=()
+    ) -> tuple[int, int] | None:
+        reference = self._stage_frame()
+        candidates = [
+            patch
+            for patch in find_stages(reference)
+            if not any(_distance(patch.centre, spot) <= STAGE_IGNORE_RADIUS for spot in ignore)
+        ]
+        stage = pick_stage(candidates, near)
+        # Kept for the walk: did the last step move the view (scene_offset)?
+        self._stage_view = reference
+        self._stage_candidates = candidates
+        self.info_set("PVP 红色区块", describe_stages(candidates, stage))
+        return stage
+
+    def _note_walk(self, text: str) -> None:
+        """Step-by-step record of the walk for the problem summary (Leo
+        11-18: say whether it took the wrong red, was covered or blocked)."""
+        history = getattr(self, "_walk_history", None)
+        if history is None:
+            history = self._walk_history = []
+        history.append(text)
+        del history[:-STAGE_WALK_HISTORY]
+        self.info_set("PVP 走位记录", " | ".join(history))
 
     def _walk_onto_stage(self) -> bool:
         """WASD the character onto the red stage centre (closed loop).
 
         The camera keeps the character centred, so the stage's screen offset is
         the distance still to walk; each step is re-planned from a new frame.
+        Both keys toward the stage are held together (W+D walks the straight
+        line, Leo 11-18 「根據人物和舞台位置去調整方向鍵」); when two-key
+        steps are seen to move the view along one axis only, the walk goes
+        back to one key at a time.
 
-        The game's own 「定位修正」 is pressed first: it walks the character
-        onto the stage by itself (4K PC clone 11-05, also for the WASD walk).
-        Back home and F do not put the character back at the spawn, so the
-        stage can start far away, where a cut-off piece of the bar's red
-        carpet has the stage's size and shape (clone 11-05: W 1.2 s, the walk
-        went for (1430, 369) for 55 s).  So the walk also gives up on a red
-        patch that does not come nearer: no step closer for
-        STAGE_NO_PROGRESS_STEPS steps presses 定位修正 again, then fails.
+        Where to walk, first found wins:
+        1. the red ✕ over the stage (find_stage_marker), walked to
+           STAGE_MARKER_TARGET.  2K clone 11-18: after walking off, the stage
+           was off screen and a cut piece of the bar's red carpet had its
+           shape; the walk pushed into the bar for 60-100 s.  Next to the
+           stage the party covers its red top and the red centre reads 60-70
+           px off; the ✕ is never covered;
+        2. no ✕ and the minimap shows the character at the side of the hub
+           (floor_direction): toward the floor, red patches there are the
+           bar's carpet;
+        3. a stage-shaped red patch, the one nearest where the last step put
+           it (by the measured scene shift; player 11-18: the red curtain
+           under the top-right HUD was larger than the stage).  A red patch
+           the character is seen not to get onto (the view stood still for
+           STAGE_BLOCKED_STEPS steps, or STAGE_NO_PROGRESS_STEPS steps without
+           coming nearer, or stood on it and nothing opened) is left out for
+           the rest of the walk;
+        4. nothing red: toward the open floor on the minimap.
+        Without the ✕ and the minimap (another client's look) it is the red
+        patch walk as before.
 
-        Each step moves the stage by a known amount on screen; a red patch
-        far from where the stage should now be is not the stage (W 0.6 s ->
-        stage at (754, 962), largest red patch (1360, 366)).  Then, or when
-        nothing red is left, the last step is walked back.  Nothing red right
-        after a step that should have reached the stage is the line-up
-        hiding it: that is checked for the pre-battle screen, not walked back.
+        The game's own 「定位修正」 is pressed first: on click-to-move it walks
+        the character onto the stage by itself (4K PC clone 11-05).  Its
+        effect is watched (_recover_stage_position); a press that moved
+        nothing, or no button, is not tried again.  A step after which the
+        view did not move is written down (blocked, or the key was not taken).
         """
         self.info_set("当前阶段", "键盘走到 PVP 舞台")
+        self._walk_history = []
+        self._stage_view = None
+        self._stage_candidates = []
         if self._pre_battle_visible():
             self.info_set("PVP 舞台走位", "已在战前画面")
             return True
         resets_left = STAGE_RESETS_PER_WALK
-        if self._press_stage_reset("开始走之前"):
-            resets_left -= 1
+        resets_left = self._reset_before_walk(resets_left, "开始走之前")
         missing = 0
-        expected = None  # where the stage should be on screen now
-        last_step = None
-        best = None  # the nearest the stage has come to the target
+        expected = None  # where the stage should be on screen now (a red patch)
+        last_step = None  # the keys of the last step (tuple of WalkStep)
+        last_seen = None  # the red patch walked at by the last step
+        last_view = None
+        diagonal, diagonal_misses = True, 0
+        blocked_said = False
+        blocked = 0  # steps in a row after which the view stood still
+        ignore: list[tuple[float, float]] = []  # red patches not walked onto
+        best = None  # the nearest a red patch has come to the target
         since_best = 0
         for step_index in range(1, STAGE_WALK_MAX_STEPS + 1):
             if self._pre_battle_visible():
                 self.info_set("PVP 舞台走位", f"第{step_index}步前已进入战前画面")
                 return True
-            stage = self._stage_in_view()
+            stage = self._stage_in_view(expected, ignore)
+            view = getattr(self, "_stage_view", None)
+            if last_step is not None and last_view is not None and view is not None:
+                offset = scene_offset(last_view, view)
+                moved = (offset[0] ** 2 + offset[1] ** 2) ** 0.5
+                ignore = [(x + offset[0], y + offset[1]) for x, y in ignore]
+                if last_seen is not None:
+                    # Where the patch is now by how far the scene really
+                    # moved (a blocked step moves nothing), not by the keys.
+                    expected = (round(last_seen[0] + offset[0]), round(last_seen[1] + offset[1]))
+                    stage = pick_stage(getattr(self, "_stage_candidates", []), expected)
+                if moved < VIEW_MOVED_PIXELS:
+                    blocked += 1
+                    self._note_walk(f"{step_index} {_keys_text(last_step)}后画面没动")
+                    if not blocked_said:
+                        blocked_said = True
+                        self.log_info(
+                            f"镜中之战：按 {_keys_text(last_step)} 后画面没动（被挡住或按键没收到）。"
+                        )
+                else:
+                    blocked = 0
+                    self._note_walk(f"{step_index} 画面移动({offset[0]:.0f},{offset[1]:.0f})")
+                    if diagonal and len(last_step) > 1 and not _moved_both_ways((0, 0), offset, last_step):
+                        diagonal_misses += 1
+                        if diagonal_misses >= 2:
+                            diagonal = False
+                            self.log_info("镜中之战：同时按两个方向键没有斜着走，改回一次按一个方向键。")
+                            self._note_walk(f"{step_index} 改回单键")
+            last_view = view
             self.info_set("PVP 舞台位置", str(stage))
-            if stage is not None and expected is not None and _distance(stage, expected) > STAGE_JUMP_LIMIT:
+            source, target = "红色", STAGE_TARGET
+            marker = find_stage_marker(view) if view is not None else None
+            if marker is not None:
+                # The ✕ decides: never covered, unlike the red top next to
+                # the party, and never on the bar's carpet.
+                if stage is not None and _distance(stage, stage_from_marker(marker)) > MARKER_MATCH_PIXELS:
+                    self._note_walk(f"{step_index} 红色{stage}不在✕{marker}下面，不当成舞台")
+                stage, source, target = marker, "✕", STAGE_MARKER_TARGET
+            elif stage is not None and view is not None and floor_direction(view) is not None:
+                # No ✕, and the minimap shows the character at the side of
+                # the hub (floor on one side only): a red patch here is the
+                # bar's carpet, the stage lies toward the floor (2K clone
+                # 11-18, behind the pillar right of the bar: 64 s after
+                # carpet pieces).  At the stage the floor is all around.
+                self._note_walk(f"{step_index} 红色{stage}没有✕，人在场边，照小地图走")
+                stage, expected = None, None
+            elif stage is not None and expected is not None and _distance(stage, expected) > STAGE_JUMP_LIMIT:
                 self.info_set(
                     "PVP 舞台走位",
                     f"红色区块 {stage} 离预估位置 {expected} 太远，不当成舞台（多半是吧台红地毯）",
                 )
                 stage = None
+            if (
+                stage is not None
+                and source == "红色"
+                and blocked >= STAGE_BLOCKED_STEPS
+                and _distance(stage, STAGE_TARGET) > STAGE_HIDDEN_NEAR
+            ):
+                self.log_info(f"镜中之战：红色区块 {stage} 走不过去（画面没动），不当成舞台，改找别处。")
+                self._note_walk(f"{step_index} 红色{stage}走不过去，不算舞台")
+                ignore.append(stage)
+                stage, expected, best, since_best, blocked = None, None, None, 0, 0
+                last_step = None  # nothing to walk back: it never got nearer
             if stage is None:
                 if expected is not None and _distance(expected, STAGE_TARGET) <= STAGE_HIDDEN_NEAR:
                     # The last step should have put the character on it.
@@ -1126,11 +1332,15 @@ class PVPTask(BaseBD2Task):
                         return True
                     expected, last_step = None, None
                     continue
+                direction = floor_direction(view) if view is not None else None
+                if direction is not None:
+                    stage, source = search_point(direction), "小地图"
+            if stage is None:
                 missing += 1
                 if resets_left > 0 and (last_step is None or missing >= 2):
-                    resets_left -= 1
-                    self._press_stage_reset("画面里找不到舞台")
+                    resets_left = self._reset_before_walk(resets_left, "画面里找不到舞台")
                     expected, last_step, missing, best, since_best = None, None, 0, None, 0
+                    last_view = None
                     continue
                 if missing >= 3:
                     # Stepping on it opens the pre-battle screen behind a ~3 s
@@ -1144,44 +1354,67 @@ class PVPTask(BaseBD2Task):
                 if last_step is None:
                     self.sleep(0.5)
                     continue
-                back = WalkStep(OPPOSITE_KEYS[last_step.key], last_step.seconds)
+                back = tuple(WalkStep(OPPOSITE_KEYS[step.key], step.seconds) for step in last_step)
                 self.log_info("镜中之战：上一步把舞台走出画面，往回走一步再找。")
-                if not self.hold_key(back.key, back.seconds, after_sleep=0.5):
+                self._note_walk(f"{step_index} 舞台不见，往回 {_keys_text(back)}")
+                if not self.hold_keys(back, after_sleep=0.5):
                     return False
-                expected = predict_after_step(expected, back) if expected is not None else None
-                last_step = None
+                expected = predict_after_move(expected, back) if expected is not None else None
+                last_step, last_seen = back, None
                 continue
             missing = 0
-            distance = _distance(stage, STAGE_TARGET)
-            if best is None or distance < best - STAGE_PROGRESS_PIXELS:
-                best, since_best = distance, 0
-            elif distance > STAGE_HIDDEN_NEAR:
-                since_best += 1
-            if since_best >= STAGE_NO_PROGRESS_STEPS:
-                if resets_left <= 0:
+            if source == "红色":
+                distance = _distance(stage, STAGE_TARGET)
+                if best is None or distance < best - STAGE_PROGRESS_PIXELS:
+                    best, since_best = distance, 0
+                elif distance > STAGE_HIDDEN_NEAR:
+                    since_best += 1
+                if since_best >= STAGE_NO_PROGRESS_STEPS:
+                    if resets_left > 0:
+                        resets_left = self._reset_before_walk(
+                            resets_left, f"走了 {since_best} 步红色区块都没有靠近"
+                        )
+                        expected, last_step, missing, best, since_best = None, None, 0, None, 0
+                        last_view = None
+                        continue
                     self.log_info(
                         f"镜中之战：走了 {since_best} 步红色区块 {stage} 都没有靠近，"
-                        "多半不是舞台（吧台红地毯），按过「定位修正」也没用。"
+                        "多半不是舞台（吧台红地毯），改找别处。"
                     )
-                    return False
-                resets_left -= 1
-                self._press_stage_reset(f"走了 {since_best} 步红色区块都没有靠近")
-                expected, last_step, missing, best, since_best = None, None, 0, None, 0
-                continue
-            step = plan_step(stage)
-            if step is None:
+                    self._note_walk(f"{step_index} 红色{stage}走不近，不算舞台")
+                    ignore.append(stage)
+                    expected, last_step, best, since_best = None, None, None, 0
+                    continue
+            if diagonal:
+                steps = plan_move(stage, target)
+            else:
+                single = plan_step(stage, target)
+                steps = None if single is None else (single,)
+            if steps is None:
                 if self._nudge_until_pre_battle():
                     return True
-                if resets_left <= 0:
-                    return False
+                last_view = None
+                if source != "红色":
+                    expected, last_step = None, None
+                    continue
                 # Stood on the red patch and nothing opened: not the stage.
-                resets_left -= 1
-                self._press_stage_reset(f"走到红色区块 {stage} 上没进战前画面")
+                if resets_left > 0:
+                    resets_left = self._reset_before_walk(resets_left, f"走到红色区块 {stage} 上没进战前画面")
+                self._note_walk(f"{step_index} 站上红色{stage}没进战前画面")
+                ignore.append(stage)
                 expected, last_step, missing, best, since_best = None, None, 0, None, 0
                 continue
-            if not self.hold_key(step.key, step.seconds, after_sleep=0.5):
+            if blocked and len(steps) > 1:
+                # Stuck on something: one key at a time, the other one next.
+                steps = (steps[blocked % len(steps)],)
+            self._note_walk(f"{step_index} {source}{stage} 按{_keys_text(steps)}")
+            if not self.hold_keys(steps, after_sleep=0.5):
                 return False
-            expected, last_step = predict_after_step(stage, step), step
+            last_step = steps
+            last_seen = stage if source == "红色" else None
+            # Only a red patch is followed to where it should be next; the
+            # ✕ and the minimap are looked at again.
+            expected = predict_after_move(stage, steps) if source == "红色" else None
         return self._nudge_until_pre_battle()
 
     def _pre_battle_after_loading(self) -> bool:
@@ -1193,11 +1426,29 @@ class PVPTask(BaseBD2Task):
         )
         return found
 
+    def _reset_before_walk(self, resets_left: int, why: str) -> int:
+        """Press 定位修正 for the walk; what is left of the presses after it.
+        A press that moved nothing is not repeated (Leo 11-18: the player's
+        two presses did not bring the character to the stage), and no button
+        found is not looked for again (2K clone 11-18: each look took 8 s,
+        five looks in one walk)."""
+        if resets_left <= 0:
+            return 0
+        if not self._press_stage_reset(why):
+            return 0
+        if getattr(self, "_stage_reset_result", "") == STAGE_RESET_STILL:
+            self.log_info("镜中之战：按了「定位修正」角色没有动，不再按它，改用键盘自己走。")
+            return 0
+        return resets_left - 1
+
     def _press_stage_reset(self, why: str) -> bool:
         """The game's 「定位修正」, which walks the character onto the stage."""
         self.log_info(f"镜中之战：{why}，按游戏的「定位修正」让角色走回舞台。")
+        self._stage_reset_result = ""
         pressed = self._recover_stage_position()
-        self.info_set("PVP 定位修正", f"{why}：{'已按' if pressed else '没找到按钮'}")
+        result = getattr(self, "_stage_reset_result", "") or ("已按" if pressed else "没找到按钮")
+        self.info_set("PVP 定位修正", f"{why}：{result}")
+        self._note_walk(f"定位修正：{result}")
         return pressed
 
     def _nudge_until_pre_battle(self) -> bool:
@@ -1235,6 +1486,7 @@ class PVPTask(BaseBD2Task):
                 switched = True
 
         self.info_set("当前阶段", "打开自动战斗")
+        self._season_settling_seen = False
         menu_timeout = capped(self.config.get("PVP 菜单等待秒数", STUCK_SECONDS))
         found_auto = False
         text = ""
@@ -1291,6 +1543,8 @@ class PVPTask(BaseBD2Task):
         # nothing, so the menu is closed and opened once more before giving up.
         for switch_try in range(PVP_FREE_SWITCH_MENU_TRIES):
             if not self._open_auto_battle_menu():
+                if getattr(self, "_season_settling_seen", False):
+                    return "season_settling"
                 return "season_ended" if self._season_ended() else "failed"
             self._free_cocktails_short = False
             if self._ensure_free_ap_enabled():
@@ -1318,6 +1572,7 @@ class PVPTask(BaseBD2Task):
             self._save_flow_diagnostic("pvp_cost_check_failed")
             return "failed"
 
+        self._background_on = self._ensure_background_mode()
         self.info_set("当前阶段", "点击战斗开始")
         self.info_set("PVP 开始战斗 OCR", "跳过前置 OCR，按固定比例点击")
         return self._press_battle_start(multiplier)
@@ -1381,15 +1636,21 @@ class PVPTask(BaseBD2Task):
                 timeout=PVP_AUTO_BATTLE_MENU_VERIFY_SECONDS,
                 name="PVP 自动战斗菜单",
                 roi=menu_roi,
+                stop_when=self._season_settling_toast,
             )
             if found_menu:
                 break
+            if getattr(self, "_season_settling_seen", False):
+                return False
             if attempt < PVP_CLICK_VERIFY_ATTEMPTS:
                 self.log_info(
                     f"镜中之战：第{attempt}/{PVP_CLICK_VERIFY_ATTEMPTS}次点击"
                     "自动战斗后未确认菜单，重试。"
                 )
         self.info_set("PVP 自动战斗 OCR", menu_text or "-")
+        if not found_menu and self._season_ended_shown():
+            self._season_settling_seen = True
+            return False
         if not found_menu:
             self.log_info("镜中之战：多次点击后自动战斗菜单仍未出现。")
             self._save_flow_diagnostic("pvp_auto_battle_failed")
@@ -1467,6 +1728,7 @@ class PVPTask(BaseBD2Task):
             seen["state"] = self._battle_start_state(multiplier)
             return seen["state"]
 
+        self._season_settling_seen = False
         outcome = self.press_and_confirm(
             "镜中之战「战斗开始」",
             lambda: self._click_screen_reference(
@@ -1479,6 +1741,8 @@ class PVPTask(BaseBD2Task):
         )
         if outcome:
             return seen["state"]
+        if getattr(self, "_season_settling_seen", False) or self._season_ended_shown():
+            return "season_settling"
         if self._start_dialog_gone():
             self.log_warning(
                 "镜中之战：点击开始后未识别到战斗开始或 AP 不足信号，"
@@ -1508,11 +1772,21 @@ class PVPTask(BaseBD2Task):
             return "started"
 
         ap_text = self._ocr_text(frame, name="PVP AP不足")
+        if getattr(self, "_background_on", False) and started_toast_read(ap_text):  # 有备案：没读到提示就看主页的自动战斗图标
+            self.info_set("PVP 背景开打提示", ap_text)
+            return "background"
         if self._matches_any(ap_text, [PVP_AP_SHORTAGE_PATTERN]):
             self.info_set("PVP AP不足 OCR", ap_text)
             if multiplier > 1:
                 return "ap_shortage"
             return "ap_depleted"
+        if self._season_settling_toast(frame):
+            return "season_settling"
+        if getattr(self, "_background_on", False):
+            repeat = self._repeat_state_on(frame)
+            if repeat is not None:
+                self._repeat_seen = repeat
+                return "background"
         return None
 
     def _start_dialog_unchanged(self, multiplier: int) -> bool:
@@ -1606,30 +1880,81 @@ class PVPTask(BaseBD2Task):
         return self._free_ap_switch_ratio() > PVP_FREE_AP_SWITCH_ON_RATIO
 
     def _free_ap_switch_knob_side(self) -> str | None:
-        frame = self.capture_frame()
-        crop = self._crop_screen_reference(frame, FREE_AP_SWITCH_SCREEN_ROI)
-        if crop.size == 0:
-            return None
-        x, _y, w, _h = FREE_AP_SWITCH_SCREEN_ROI
-        middle = (PVP_FREE_AP_SWITCH_MIDDLE_X - x) / w * crop.shape[1]
-        side = switch_knob_side(crop, middle)
-        self.info_set("PVP 免费AP 圆点", side or "认不准")
-        return side
+        return self._switch_knob_side(FREE_AP_SWITCH_SCREEN_ROI, "PVP 免费AP 圆点")
 
     def _free_ap_switch_ratio(self) -> float:
+        return self._switch_ratio(FREE_AP_SWITCH_SCREEN_ROI, "PVP 免费AP", "免费AP开关")
+
+    def _switch_knob_side(self, roi, info_key: str) -> str | None:
         frame = self.capture_frame()
-        crop = self._crop_screen_reference(frame, FREE_AP_SWITCH_SCREEN_ROI)
+        crop = self._crop_screen_reference(frame, roi)
+        if crop.size == 0:
+            return None
+        x, _y, w, _h = roi
+        middle = (PVP_FREE_AP_SWITCH_MIDDLE_X - x) / w * crop.shape[1]
+        side = switch_knob_side(crop, middle)
+        self.info_set(info_key, side or "认不准")
+        return side
+
+    def _switch_ratio(self, roi, info_key: str, label: str) -> float:
+        frame = self.capture_frame()
+        crop = self._crop_screen_reference(frame, roi)
         if crop.size == 0:
             return 0.0
         # Capture backends produce 3-channel (BGR) or 4-channel (BGRA) frames;
         # only the first three channels carry the switch colour, and any other
         # shape must fail closed instead of raising.
         if crop.ndim != 3 or crop.shape[2] < 3:
-            self.log_info(f"镜中之战：免费AP开关区域帧形状异常 {crop.shape}。")
+            self.log_info(f"镜中之战：{label}区域帧形状异常 {crop.shape}。")
             return 0.0
         yellow_ratio = switch_yellow_ratio(crop)
-        self.info_set("PVP 免费AP", f"开关黄色占比 {yellow_ratio:.3f}")
+        self.info_set(info_key, f"开关黄色占比 {yellow_ratio:.3f}")
         return yellow_ratio
+
+    def _ensure_background_mode(self) -> bool:
+        """Turn 背景模式 on before 开始战斗 (Leo 2026-12-05 「現在鏡中之戰要用
+        這個背景模式」).  True once it reads on.
+
+        The switch is pressed only where its row (「背景模式」 or its 说明) is
+        read, at most once (same rule as 仅使用免费): an already-on switch is
+        left alone.  False means the battle runs in front as before, which
+        still works; it never stops the run.
+        """
+        self.info_set("当前阶段", "确认背景模式")
+        frame = self.capture_frame()
+        row_text = (
+            self._ocr_text(frame, name="PVP 背景模式", roi=PVP_BACKGROUND_ROW_REFERENCE_ROI)
+            if frame is not None
+            else ""
+        )
+        self.info_set("PVP 背景模式 OCR", row_text or "-")
+        if not background_row_read(row_text):  # 有备案：没读到这一行就不按，照旧在前台打完等结算
+            self.log_info(
+                f"镜中之战：开关位置没读到「背景模式」（读到：{row_text or '无'}），"
+                "不去按它，照旧在战斗画面等结算。"
+            )
+            return False
+        on = ensure_free_switch_on(
+            "镜中之战：背景模式开关",
+            lambda: self._switch_ratio(
+                PVP_BACKGROUND_SWITCH_SCREEN_ROI, "PVP 背景模式开关", "背景模式开关"
+            ),
+            lambda: self._click_screen_reference(  # 不用确认：开关只按一次，多按会关掉（同免费开关）
+                *PVP_BACKGROUND_SWITCH_SCREEN_POINT,
+                after_sleep=1.0,
+            ),
+            on_above=PVP_FREE_AP_SWITCH_ON_RATIO,
+            settle=PVP_FREE_AP_SWITCH_SETTLE_SECONDS,
+            sleep=self.sleep,
+            log=self.log_info,
+            knob_side=lambda: self._switch_knob_side(
+                PVP_BACKGROUND_SWITCH_SCREEN_ROI, "PVP 背景模式圆点"
+            ),
+        )
+        self.info_set("PVP 背景模式", "已开启" if on else "未开启")
+        if not on:
+            self.log_info("镜中之战：背景模式没能确认打开，照旧在战斗画面等结算。")
+        return on
 
     def _ensure_multiplier(self, multiplier: int) -> bool:
         self.info_set("当前阶段", "确认战斗倍率")
@@ -2278,6 +2603,257 @@ class PVPTask(BaseBD2Task):
             return False
         return self._return_home_from_pvp_hub()
 
+    # ---- 背景模式 / 重复战斗 on 主页 (game update 2026-12-05) ----
+
+    def _repeat_state_on(self, frame) -> RepeatState | None:
+        """The 重复战斗 icon (left grid) and the PVP card (bottom right) on one
+        frame: running, finished, or None when neither shows it."""
+        if frame is None:
+            return None
+        icon = self._ocr_text(frame, name="PVP 重复战斗图标", roi=PVP_REPEAT_ICON_REFERENCE_ROI)
+        card = self._ocr_text(frame, name="PVP 重复战斗卡带", roi=PVP_REPEAT_CARD_REFERENCE_ROI)
+        state = merge_states(parse_repeat_state(icon), parse_repeat_state(card))  # 有备案：图标和右下卡带两处任一读到即可
+        if state is not None:
+            self.info_set("PVP 重复战斗", f"{state.words()}（图标：{icon or '-'}；卡带：{card or '-'}）")
+        return state
+
+    def _repeat_now(self) -> RepeatState | None:
+        return self._repeat_state_on(self.capture_frame())
+
+    def _background_home_seen(self) -> bool:
+        """After 开始战斗 with 背景模式: 主页 with the 重复战斗 icon (True) or
+        the battle screen in front (False).  Loading only stretches the wait."""
+        self.info_set("当前阶段", "确认背景开打（回到主页）")
+        wait = ProgressWait(
+            monotonic(),
+            stuck=PVP_BACKGROUND_HOME_SECONDS,
+            cap=max(PVP_BACKGROUND_HOME_SECONDS, LOADING_MAX_SECONDS),
+        )
+        while True:
+            frame = self.capture_frame()
+            loading = is_loading_dark(frame)
+            if not loading:
+                repeat = self._repeat_state_on(frame)
+                if repeat is not None:
+                    self._repeat_seen = repeat
+                    return True
+                if started_toast_read(self._ocr_text(frame, name="PVP 背景开打提示")):
+                    return True
+                battle = self._ocr_text(
+                    frame,
+                    name="PVP 战斗中",
+                    roi=self._mf_roi(*PVP_BATTLE_ONGOING_OCR_REFERENCE_ROI),
+                )
+                if self._matches_any(battle, [PVP_BATTLE_ONGOING_PATTERN]):
+                    self.log_info("镜中之战：开了背景模式，游戏却在前台开打，照旧等结算。")
+                    return False
+            if wait.over(None, monotonic(), loading=loading):
+                self.log_info(
+                    "镜中之战：开了背景模式，按开始后没看到主页的「重复战斗」，照旧等结算。"
+                )
+                return False
+            self.sleep(0.5)
+
+    def _background_started(self, multiplier: int) -> bool:
+        """Leo 2026-12-05 「按下背景模式然後戰鬥後就可以放著不管進行下個動作了」:
+        the battles go on at 主页, so 镜中之战 is done here; the result is
+        opened later (finish_background_battle)."""
+        battles = getattr(self, "_verified_battles", None)
+        repeat = getattr(self, "_repeat_seen", None)
+        if repeat is not None and repeat.total:
+            battles = repeat.total
+        self.background_pending = True
+        self._background_battles = battles
+        self._background_started_at = monotonic()
+        count = f" {battles} 场" if battles else ""
+        if repeat is None and battles:
+            repeat = RepeatState(RUNNING, 0, battles)
+        self._report_progress(repeat)
+        self.info_set("状态", f"已用背景模式开打{count}，游戏在后台继续打。")
+        self.log_completion(
+            f"镜中之战：已用背景模式开打{count}（{multiplier} 倍），"
+            "游戏在主页后台继续打，不等结算，接着做下一项。"
+        )
+        return True
+
+    def _report_progress(self, repeat: RepeatState | None) -> None:
+        """「后台战斗 17/20」 on the report row; the latest look replaces the last."""
+        if repeat is None:
+            return
+        count = repeat.count_words()
+        if repeat.total:
+            self._repeat_total_seen = repeat.total
+        if repeat.done and not count:
+            # The finished icon reads only 「完成 自动战斗」, no N/M (Leo's 4K
+            # 简中 daily 2026-12-05: report showed 「后台战斗已打完」 without
+            # 28/28): fall back to the total seen earlier or the battles set
+            # at start, so the row still says how many were played.
+            total = getattr(self, "_repeat_total_seen", None) or getattr(
+                self, "_background_battles", None
+            )
+            if total:
+                count = f"{total}/{total}"
+        if repeat.done:
+            note = f"{PVP_REPORT_PREFIX}已打完" + (f" {count}" if count else "")
+        else:
+            note = f"{PVP_REPORT_PREFIX} {count}" if count else f"{PVP_REPORT_PREFIX}进行中"
+        try:
+            if not run_report.replace_note(PVP_REPORT_ROW, PVP_REPORT_PREFIX, note):
+                run_report.add_current_note(note)
+        except Exception:
+            pass
+
+    def _repeat_before_start(self) -> bool:
+        """At 主页 before going in: a 重复战斗 still running means today's
+        battles were started already (True = done, nothing else pressed); a
+        finished one is opened and closed first so it never stays behind."""
+        repeat = self._repeat_now()
+        if repeat is None:
+            return False
+        if repeat.running:
+            note = "游戏里的镜中之战重复战斗还在后台进行"
+            self.info_set("状态", f"{note}。")
+            self.log_info(f"镜中之战：{note}（{repeat.words()}），这次不再开打。")
+            self.done_already(note)
+            return True
+        self._open_repeat_result(repeat)
+        return False
+
+    def _repeat_result_patterns(self) -> list[str]:
+        # 简中 (live 2026-12-05): 反复战斗结果 胜利分2667 已完成3次的战斗。
+        # 攻击战绩 积分变化 斗魂奖牌总获得量; 繁中: 重複戰鬥結果 積分2610 …
+        # 攻擊戰績 積分變化 鬥志的獎牌總獲得量.
+        return [
+            r"反复战斗结果",
+            r"胜利分",
+            r"已完成.*次.*战斗",
+            r"攻击(成绩|战绩)",
+            r"积分变化",
+            r"(斗魂|斗志的?)奖牌.*获得量",
+        ]
+
+    def _repeat_result_up(self) -> bool:
+        roi = self._screen_reference_roi_to_reference_roi(PVP_RESULT_SCREEN_ROI)
+        text = self._ocr_text(self.capture_frame(), name="PVP 后台战斗结果", roi=roi)
+        hits = self._ocr_pattern_match_count(text, self._repeat_result_patterns())
+        if hits:
+            self.info_set("PVP 后台战斗结果 OCR", text)
+        return hits >= PVP_RESULT_PARTIAL_MATCHES
+
+    def _open_repeat_result(self, repeat: RepeatState) -> bool:
+        """Press the finished 重复战斗 icon, then the result's ✕ (Leo
+        2026-12-05 「打完後會顯示完成」「點下後會顯示結果」)."""
+        self.info_set("当前阶段", "打开后台战斗结果")
+        self.log_info(f"镜中之战：主页显示{repeat.words()}，点开看结果再关掉。")
+        opened = self.press_and_confirm(
+            "镜中之战「重复战斗完成」图标",
+            lambda: self._click_ocr_pattern_center(
+                PVP_REPEAT_ICON_PATTERNS,
+                name="PVP 重复战斗图标",
+                roi=PVP_REPEAT_ICON_REFERENCE_ROI,
+                after_sleep=1.0,
+            ),
+            self._repeat_result_up,
+            still_before=lambda: self._repeat_now() is not None and not self._repeat_result_up(),
+            timeout=PVP_REPEAT_RESULT_SECONDS,
+            poll=0.5,
+        )
+        if not opened:
+            self.log_info("镜中之战：点了「重复战斗」图标没看到结果，留给玩家自己点开。")
+            return False
+        closed = self.press_and_confirm(
+            "镜中之战「后台战斗结果」✕",
+            lambda: self._click_screen_reference(  # 不用确认：外层 press_and_confirm 看结果是否关掉
+                *PVP_RESULT_CLOSE_SCREEN_POINT,
+                after_sleep=1.0,
+            ),
+            lambda: not self._repeat_result_up(),
+            still_before=self._repeat_result_up,
+            timeout=PVP_REPEAT_RESULT_SECONDS,
+            poll=0.5,
+        )
+        if closed:
+            self.log_info("镜中之战：后台战斗结果已看过并关掉。")
+            self.background_pending = False
+        else:
+            self.log_warning("镜中之战：后台战斗结果按 ✕ 没关掉。")
+        return bool(closed)
+
+    def finish_background_battle(self, why: str = "") -> bool:
+        """一键日常 calls this before 领取任务奖励 and at its end: one look at
+        主页, and the result is opened only when the icon says 完成 (Leo
+        2026-12-05 「要看到完成才點開 不然都不用管」).  Nothing is waited for.
+        True when nothing is left."""
+        if not getattr(self, "background_pending", False):
+            return True
+        self.info_set("当前阶段", "看后台重复战斗完成没有")
+        try:
+            from src.tasks.recovery import recover_to_home
+
+            recover_to_home(self)
+        except (TaskDisabledException, FinishedException):
+            raise
+        except Exception as exc:
+            self.log_info(f"镜中之战：回主页出错：{exc!r}")
+        repeat = None
+        for look in range(PVP_REPEAT_LOOKS):
+            if look:
+                self.sleep(PVP_REPEAT_LOOK_EVERY)
+            repeat = self._repeat_now()
+            if repeat is not None:
+                break
+        if repeat is None:
+            self.log_info(f"镜中之战：{why or '收尾'}，主页没有「重复战斗」，不用管。")
+            self.background_pending = False
+            return True
+        self._report_progress(repeat)
+        if repeat.done:
+            return self._open_repeat_result(repeat)
+        self.log_info(f"镜中之战：{why or '收尾'}，{repeat.words()}，还没完成，不用管。")
+        return False
+
+    def _season_settling_toast(self, frame) -> bool:
+        """「賽季結算時無法確認。」 floating at the top middle (one look)."""
+        if frame is None:
+            return False
+        text = self._ocr_text(
+            frame, name="PVP 赛季结算提示", roi=PVP_SEASON_SETTLING_TOAST_ROI
+        )
+        if not self._matches_any(text, list(PVP_SEASON_SETTLING_TOAST_WORDS)):  # 有备案：没读到就看左上角「结束」，都没有照常认作没开打
+            return False
+        self.info_set("PVP 赛季结算提示 OCR", text)
+        self._season_settling_seen = True
+        return True
+
+    def _season_ended_shown(self) -> bool:
+        """The press opened nothing: the toast may have faded, so look for
+        it once more, then for 「結束」 in the season box at the top left."""
+        frame = self.capture_frame()
+        if frame is None:
+            return False
+        if self._season_settling_toast(frame):
+            return True
+        text = self._ocr_text(frame, name="PVP 赛季状态", roi=PVP_SEASON_ENDED_ROI)
+        if not self._matches_any(text, list(PVP_SEASON_ENDED_WORDS)):
+            return False
+        self.info_set("PVP 赛季状态 OCR", text)
+        return True
+
+    def _leave_season_settling(self) -> bool:
+        """Season settling: nothing was spent.  Close any dialog, step back to
+        the hub and go home; 一键日常 lists 镜中之战 as 跳过."""
+        note = PVP_SEASON_SETTLING_NOTE
+        self.info_set("状态", f"{note}。")
+        self.log_info(f"镜中之战：{note}，跳过，回主页。")
+        run_report.add_current_note(note)
+        self.done_already(note)
+        self._close_auto_battle_dialogs()
+        self._click_reference(*PVP_STAGE_BACK_REFERENCE_POINT, after_sleep=1.0)  # 不用确认：下面等箱庭，没回到箱庭就按 H 回主页
+        self._ensure_pvp_hub_after_leave()
+        if self._return_home_from_pvp_hub():
+            return True
+        return self.home_after_done("镜中之战")
+
     def _close_server_error(self, frame=None):
         """Close a server notice (「当前并非赛季。，error:100019」) with its
         确认, the only button on it.  Returns the notice, or None when none is
@@ -2762,24 +3338,64 @@ class PVPTask(BaseBD2Task):
         return confirmed, left_hits, p95_brightness, gacha_text
 
     def _recover_stage_position(self) -> bool:
-        if self._click_template_until(  # 不用确认：本身就是补救（定位修正）
-            PVP_LOC_RESET_TEMPLATE,
-            timeout=2.0,
-            name="PVP 定位修正",
-            target_offset=(0, 100),
-            after_sleep=6.0,
-        ):
-            return True
-
-        for spec in PVP_NO_FIND_TEMPLATES:
-            if self._click_template_until(  # 不用确认：本身就是补救（舞台搜索）
-                spec,
-                timeout=0.8,
-                name="PVP 舞台搜索",
-                after_sleep=5.0,
+        """Press 「定位修正」 (or the stage-search button) and watch what it
+        does instead of a fixed 6 s wait: the result goes to
+        ``_stage_reset_result`` (STAGE_RESET_*)."""
+        self._stage_reset_result = ""
+        for look in range(2):
+            if self._click_template_until(  # 不用确认：本身就是补救（定位修正），按后看画面
+                PVP_LOC_RESET_TEMPLATE,
+                timeout=2.0,
+                name="PVP 定位修正",
+                target_offset=(0, 100),
+                after_sleep=0.3,
             ):
+                self._stage_reset_result = self._watch_stage_reset()
                 return True
+            # The red ✕ hidden: a 派遣 crowd that came after the entry look
+            # stands in front of it (player via Leo 2026-11-27).  Send it
+            # away and look once more.
+            if look or not self.clear_followers_in_way():
+                break
+            self.log_info("镜中之战：舞台上方的红色交叉剑没看到，先领掉挡着的派遣再找一次。")
+        # No clicks on hub people any more: the old fallback clicked the
+        # seated man right of the bar (1080p ~(1295, 385), up-right of the
+        # spawn, far from the stage) whenever the ✕ was hidden, and the
+        # character ran to the top right (player via Leo 2026-11-27 「进去后
+        # 会自动往右上角跑」; Leo 「舞台的位置進卡帶時幾乎都是固定的」).
+        self.info_set("PVP 定位修正", "没看到舞台上方的红色交叉剑")
         return False
+
+    def _watch_stage_reset(self) -> str:
+        """After 定位修正 the character walks by itself: wait while the view
+        moves, at most STUCK_SECONDS.  It is done when the pre-battle screen
+        opens, when the view has stood still for STAGE_RESET_SETTLE_SECONDS
+        after moving, or when it has not moved at all for
+        STAGE_RESET_NO_MOVE_SECONDS."""
+        try:
+            last = self._stage_frame()
+        except Exception:
+            self.sleep(6.0)  # no frame to compare: the old fixed wait
+            return STAGE_RESET_MOVED
+        started = monotonic()
+        quiet_since = started
+        moved_any = False
+        while monotonic() - started < STUCK_SECONDS:
+            if self._pre_battle_visible():
+                return STAGE_RESET_BATTLE
+            self.sleep(0.4)
+            frame = self._stage_frame()
+            if view_shift(last, frame) >= VIEW_MOVED_PIXELS:
+                moved_any, quiet_since = True, monotonic()
+            last = frame
+            quiet = monotonic() - quiet_since
+            if moved_any and quiet >= STAGE_RESET_SETTLE_SECONDS:
+                break
+            if not moved_any and quiet >= STAGE_RESET_NO_MOVE_SECONDS:
+                break
+        if self._pre_battle_visible():
+            return STAGE_RESET_BATTLE
+        return STAGE_RESET_MOVED if moved_any else STAGE_RESET_STILL
 
     def _click_template_until(
         self,
@@ -2909,7 +3525,9 @@ class PVPTask(BaseBD2Task):
         interval: float = 0.5,
         normalize_multiplier: bool = False,
         extra_wait_patterns: list[tuple[str, tuple[int, int, int, int], str]] | None = None,
+        stop_when=None,
     ) -> tuple[bool, str]:
+        """``stop_when(frame)`` true ends the wait early, not found."""
         end_at = monotonic() + max(0.0, timeout)
         last_text = ""
         looked = False  # 至少看一次：时间已到也先看一眼再说没看到
@@ -2923,6 +3541,8 @@ class PVPTask(BaseBD2Task):
             self.info_set(f"{name} OCR", text or "-")
             if self._matches_any(text, patterns):
                 return True, text
+            if stop_when is not None and frame is not None and stop_when(frame):
+                return False, last_text
 
             for pattern, extra_roi, info_key in extra_wait_patterns or []:
                 extra_text = self._ocr_text(frame, name=info_key, roi=extra_roi)
@@ -3357,47 +3977,3 @@ PVP_LOC_RESET_TEMPLATE = TemplateSpec(
     default_threshold=0.76,
 )
 
-PVP_NO_FIND_TEMPLATES = [
-    TemplateSpec(
-        name="pvp_nofind_UT_bk",
-        file_name="image/pvp-nofind-UT-bk.png",
-        threshold_key="PVP 定位修正阈值",
-        default_threshold=0.76,
-    ),
-    TemplateSpec(
-        name="pvp_nofind_ut_bk2",
-        file_name="image/pvp-nofind-ut-bk2.png",
-        threshold_key="PVP 定位修正阈值",
-        default_threshold=0.76,
-    ),
-    TemplateSpec(
-        name="pvp_nofind_UT_ft",
-        file_name="image/pvp-nofind-UT-ft.png",
-        threshold_key="PVP 定位修正阈值",
-        default_threshold=0.76,
-    ),
-    TemplateSpec(
-        name="pvp_nofind_UT_Rt",
-        file_name="image/pvp-nofind-UT-Rt.png",
-        threshold_key="PVP 定位修正阈值",
-        default_threshold=0.76,
-    ),
-    TemplateSpec(
-        name="pvp_nofind_twoaudience",
-        file_name="image/pvp-nofind-twoaudience.png",
-        threshold_key="PVP 定位修正阈值",
-        default_threshold=0.76,
-    ),
-    TemplateSpec(
-        name="pvp_nofind_waiter_fr",
-        file_name="image/pvp-nofind-waiter-fr.png",
-        threshold_key="PVP 定位修正阈值",
-        default_threshold=0.76,
-    ),
-    TemplateSpec(
-        name="pvp_nofind_aman_sit",
-        file_name="image/pvp-nofind-aman-sit.png",
-        threshold_key="PVP 定位修正阈值",
-        default_threshold=0.76,
-    ),
-]

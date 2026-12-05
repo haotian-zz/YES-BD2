@@ -37,12 +37,13 @@ from src.tasks.DoomBookTask import (
     QUICK_SLOT_XS,
     CartridgeFieldTask,
 )
+from src.tasks import run_report
 from src.tasks.task_vision_mixin import REFERENCE_HEIGHT, REFERENCE_WIDTH
 from src.utils import image_io
 from src.utils.image_utils import template_match_response
 from src.utils.ocr_utils import keyword_match_count, normalize_ocr_text
 from src.utils.stage_walk import MARKER_TARGET, NUDGE_SEQUENCE, plan_step
-from src.utils.wait_limits import STUCK_SECONDS, StillTimer
+from src.utils.wait_limits import STUCK_SECONDS, HeldFor, StillTimer
 
 LABEL = "救赎之塔"
 ASSET_DIR = (
@@ -72,6 +73,39 @@ MARKER_HUD_MASKS = ((1540, 0, 380, 110), (115, 85, 220, 200))
 LEVEL_TICK_TEMPLATE = ASSET_DIR / "level_tick.png"
 LEVEL_LIST_ROI = (230, 100, 210, 980)
 LEVEL_TICK_MIN_SCORE = 0.7
+# The rows' ✓ sit one row pitch apart from LV.1's (top left of the match, at
+# 1080 reference: LV.1 y=138, LV.7 y=732 on Leo's 简中 and 繁中 frames).  The
+# row labels are too dark to read behind the character art (OCR misses LV.4,
+# LV.5, LV.7), so the row number comes from where the ✓ is, and the big badge
+# at the top (「LV 7」, readable) confirms it once the row is picked.
+LEVEL_FIRST_TICK_Y = 138
+LEVEL_ROW_PITCH = 99
+# Where a row is clicked to pick it: on its 「LV.N」 label, left of the ✓.
+LEVEL_LABEL_DX = -60
+LEVEL_LABEL_DY = 12
+# The big badge is two lines, 「LV」 over the number.  Read whole, 「LV」 over
+# a single digit came out as a digit too: 「LV 3」 read 「13」 or 「W3」 (player
+# v0.5.7 简中 1080p window 150%, 2026-12-05: 「页面开在 LV13」, and LV3 picked
+# with 快速战斗 lit was taken for 「not picked」 three days running).  Only the
+# number line is read: 「3」 and 「10」 on the player's and Leo's frames, also
+# with the page 4 px higher or lower.
+LEVEL_BADGE_ROI = (795, 153, 80, 42)
+# The picked row's 「LV.N」 label is drawn white, the others grey (player 简中
+# 1080p: LV.3 250, other rows at most 132; Leo's 繁中 2K: LV.10 255 vs 131).
+# Box from each row's ✓ height, where the character art never reaches.
+LEVEL_ROW_LABEL_X = (240, 330)
+LEVEL_ROW_LABEL_DY = (-8, 30)
+ROW_PICKED_SHARE = 0.75  # of the page's white
+ROW_OTHER_SHARE = 0.7  # every other row at most this share of the picked one
+
+# 快速战斗 is greyed until the picked level (the top one, picked on entry) is
+# cleared this season (Leo 2026-11-13, 繁中 2K: LV10 not cleared, LV1-7 ✓):
+# the button's own brightness, and next to the 开始挑战 button that is always
+# lit (Leo's frame: 84 vs 222; lit 222 vs 222).
+QUICK_BUTTON_BOX = (1345, 965, 200, 40)
+START_BUTTON_BOX = (1590, 965, 200, 40)
+BUTTON_LIT_SHARE = 0.75
+PAGE_WHITE_FLOOR = 176.0
 
 # Walking up (W): one hold at a time, each followed by a look.  From the
 # spawn the altar is a few seconds up; the cap only ends a walk that can
@@ -118,6 +152,8 @@ BATTLE_BUTTON_ROI = (885, 778, 315, 56)
 BATTLE_BUTTON_POINT = (1042, 806)
 BATTLE_KEYWORDS = ("战斗", "戰鬥")
 MAX_POINT = (1169, 543)
+# The 「-」 next to the count (one battle less); changes only the count.
+MINUS_POINT = (698, 611)
 DIALOG_CANCEL_POINT = (804, 805)
 # The 「攻略完毕」 result screen (Leo's 2K frame, 10-21): 「点击画面继续」 at
 # the bottom; Leo 「點空白處就好」.  The blank spot is the floor bottom left.
@@ -190,25 +226,126 @@ def find_castle_marker(frame_1080: np.ndarray) -> tuple[int, int] | None:
 _tick_cache: list = []
 
 
-def level_ticks(frame_1080: np.ndarray) -> int:
-    """How many level rows carry a ✓ on the 救赎之塔 page."""
+def level_tick_points(frame_1080: np.ndarray) -> list[tuple[int, int]]:
+    """The ✓ of each cleared level row on the 救赎之塔 page, top to bottom
+    (top left of each match, 1080 reference)."""
     if not _tick_cache:
         tick = image_io.read(LEVEL_TICK_TEMPLATE, cv2.IMREAD_GRAYSCALE)
         if tick is None:
-            return 0
+            return []
         _tick_cache.append(tick)
     tick = _tick_cache[0]
     x, y, w, h = LEVEL_LIST_ROI
     grey = cv2.cvtColor(frame_1080[y : y + h, x : x + w, :3], cv2.COLOR_BGR2GRAY)
     response = np.nan_to_num(template_match_response(grey, tick, zero_mean=True), nan=-1.0)
-    found = 0
+    found = []
     for _row in range(12):
         _low, score, _where, (px, py) = cv2.minMaxLoc(response)
         if score < LEVEL_TICK_MIN_SCORE:
             break
-        found += 1
+        found.append((x + px, y + py))
         response[max(0, py - 30) : py + 30, max(0, px - 30) : px + 30] = -1.0
-    return found
+    return sorted(found, key=lambda point: point[1])
+
+
+def level_ticks(frame_1080: np.ndarray) -> int:
+    """How many level rows carry a ✓ on the 救赎之塔 page."""
+    return len(level_tick_points(frame_1080))
+
+
+def level_of_row(tick_y: int) -> int:
+    """The level number of the row whose ✓ is at ``tick_y``."""
+    return max(1, round((tick_y - LEVEL_FIRST_TICK_Y) / LEVEL_ROW_PITCH) + 1)
+
+
+def highest_cleared(frame_1080: np.ndarray) -> tuple[int, tuple[int, int]] | None:
+    """The lowest row with a ✓ (the highest cleared level) and where to click it."""
+    points = level_tick_points(frame_1080)
+    if not points:
+        return None
+    x, y = points[-1]
+    return level_of_row(y), (x + LEVEL_LABEL_DX, y + LEVEL_LABEL_DY)
+
+
+# The thin line under each level row (Leo's 简中 and 繁中 frames: y=180, 279,
+# ... 972, one row pitch apart), seen left of the row labels where the
+# character art never reaches.
+ROW_LINE_X = (245, 300)
+ROW_LINE_BELOW_TICK = 42
+ROW_LINE_MIN_CONTRAST = 15.0
+LIST_BOTTOM_Y = 1080
+
+
+def row_below(frame_1080: np.ndarray, tick_y: int) -> bool:
+    """Another level row under the row whose ✓ is at ``tick_y``: the line
+    under that next row is drawn.  The last level (LV10 of 10) has no room
+    for one under it."""
+    line_y = tick_y + ROW_LINE_BELOW_TICK + LEVEL_ROW_PITCH
+    if line_y + 6 >= LIST_BOTTOM_Y:
+        return False
+    x0, x1 = ROW_LINE_X
+    grey = cv2.cvtColor(frame_1080[:, x0:x1, :3], cv2.COLOR_BGR2GRAY).astype(np.float32)
+    rows = grey.mean(axis=1)
+    for y in range(line_y - 4, line_y + 5):
+        if rows[y] - (rows[y - 4] + rows[y + 4]) / 2 >= ROW_LINE_MIN_CONTRAST:
+            return True
+    return False
+
+
+def picked_row(frame_1080: np.ndarray) -> int | None:
+    """The level whose row is the picked one (its label white, every other
+    row's grey), or None when no row stands out."""
+    value = frame_1080[::4, ::4, :3].max(axis=2)
+    white = max(float(np.percentile(value, 99)), PAGE_WHITE_FLOOR)
+    x0, x1 = LEVEL_ROW_LABEL_X
+    top, bottom = LEVEL_ROW_LABEL_DY
+    labels = []
+    while True:
+        y = LEVEL_FIRST_TICK_Y + len(labels) * LEVEL_ROW_PITCH
+        if y + bottom > min(LIST_BOTTOM_Y, frame_1080.shape[0]):
+            break
+        patch = frame_1080[y + top : y + bottom, x0:x1, :3].max(axis=2)
+        labels.append(float(np.percentile(patch, 95)))
+    if len(labels) < 2:
+        return None
+    best = int(np.argmax(labels))
+    others = max(v for i, v in enumerate(labels) if i != best)
+    if labels[best] < ROW_PICKED_SHARE * white or others > ROW_OTHER_SHARE * labels[best]:
+        return None
+    return best + 1
+
+
+def parse_level(text: str) -> int | None:
+    """The badge's number line 「10」 → 10 (a 「LV」 that slipped in is no number)."""
+    numbers = re.findall(r"\d+", normalize_ocr_text(text or ""))
+    if not numbers:
+        return None
+    value = int(numbers[-1])
+    return value if 1 <= value <= 99 else None
+
+
+def _box_value(frame_1080: np.ndarray, box) -> float:
+    x, y, w, h = box
+    value = frame_1080[y : y + h, x : x + w, :3].max(axis=2)
+    return float(np.median(value)) if value.size else 0.0
+
+
+def quick_battle_lit(frame_1080: np.ndarray) -> bool:
+    """快速战斗 is lit (not greyed): as bright as the page's white, or as
+    the 开始挑战 button beside it while that one is lit."""
+    value = frame_1080[::4, ::4, :3].max(axis=2)
+    white = max(float(np.percentile(value, 99)), PAGE_WHITE_FLOOR)
+    quick = _box_value(frame_1080, QUICK_BUTTON_BOX)
+    start = _box_value(frame_1080, START_BUTTON_BOX)
+    if quick >= BUTTON_LIT_SHARE * white:
+        return True
+    return start >= BUTTON_LIT_SHARE * white and quick >= BUTTON_LIT_SHARE * start
+
+
+def swept_note(level: int | None, count: int | None) -> str:
+    """The report line (Leo 2026-11-13 「已掃蕩救贖之塔LV7 9場」)."""
+    where = f"救赎之塔LV{level}" if level else "救赎之塔"
+    return f"已扫荡{where} {count}场" if count else f"已扫荡{where}"
 
 
 def marker_red_ratio(patch: np.ndarray, mask: np.ndarray) -> float:
@@ -260,7 +397,7 @@ class RedemptionTowerTask(CartridgeFieldTask):
             return self._claim_fail("打开游戏卡珍藏集")
         if (forced or not self._enter_cartridge()) and not self._enter_by_row():
             return self._claim_fail("进入恶魔城")
-        self.dismiss_field_followers()
+        self.clear_field_followers()  # 快速看一眼 F 键「!」，看到才领（不再等派遣）
         self._keys_refused = False
         if forced or not self._reach_marker():
             if self._keys_refused:
@@ -548,32 +685,40 @@ class RedemptionTowerTask(CartridgeFieldTask):
             self.log_info(f"{LABEL}：钥匙 0/10，今天不用打了。")
             return True
 
-        self.info_set("当前阶段", "快速战斗")
-        quick = self._box_with(
-            self._reference_boxes(self.capture_frame(), QUICK_BATTLE_ROI, "快速战斗"),
-            QUICK_BATTLE_KEYWORDS,
-        )
-        point = (
-            (round(quick.x + quick.width / 2), round(quick.y + quick.height / 2))
-            if quick
-            else QUICK_BATTLE_POINT
-        )
-        if not self.press_and_confirm(
-            f"{LABEL}「快速战斗」",
-            lambda: self._click_reference(*point, after_sleep=1.0),
-            lambda: self._dialog_visible(self.capture_frame()),
-            still_before=lambda: not self._dialog_visible(self.capture_frame()),
-            timeout=4.0,
-        ):
-            self._note_why("点了快速战斗没有出现场数窗口")
+        picked = self._pick_level()
+        if picked is None:
             return False
+        level, top = picked
+        if not self._open_dialog():
+            # The press opened nothing (the row pick not taken yet, a misread
+            # lit button): the row is picked once more and tried again.
+            self.log_info(f"{LABEL}：快速战斗按了没出现场数窗口，重新选 LV{level} 再按一次。")
+            picked = self._pick_level(always_click=True)
+            if picked is None:
+                return False
+            level, top = picked
+            if not self._open_dialog():  # 有备案：这已是重新选关后的第二次
+                return False
 
-        # Leo 2026-10-21 「就直接max 不管那麼多 不用對數字」「目標是完成任務」:
-        # MAX, then 战斗; the game itself caps MAX at the keys there are.
+        # Leo 2026-10-21 「就直接max」; 2026-11-13: on the top level MAX, on a
+        # lower (already cleared) level MAX-1 (「快速打(MAX-1)場」).
         self.info_set("当前阶段", "场数 MAX")
-        self._click_reference(*MAX_POINT, after_sleep=0.8)  # 不用确认：MAX 只改场数
+        self._click_reference(*MAX_POINT, after_sleep=0.8)  # 不用确认：下面读场数
+        count = self._dialog_count()
+        if not top:
+            count = self._one_less(count)
+            if count is None:
+                self._cancel_dialog()
+                return False
+            if count == 0:
+                note = f"救赎之塔只剩 1 把钥匙，留着打 LV{level} 以上，今天没扫荡"
+                self.log_info(f"{LABEL}：{note}。")
+                self._cancel_dialog()
+                self.done_already(note)
+                return True
         if bool(self.config.get(DRY_RUN_KEY, False)):
-            self.log_info(f"{LABEL}：试跑，已按 MAX，不按战斗，取消。")
+            self.save_frame("redemption_tower_dry_run_count", self.capture_frame())
+            self.log_info(f"{LABEL}：试跑，LV{level} 场数已设为 {count}，不按战斗，取消。")
             self._cancel_dialog()
             return True
 
@@ -590,7 +735,7 @@ class RedemptionTowerTask(CartridgeFieldTask):
         else:
             self._note_why("场数窗口不见了，没按战斗")
             return False
-        self.info_set("当前阶段", "战斗 MAX")
+        self.info_set("当前阶段", f"战斗 LV{level} {count or 'MAX'}场")
         # Spends keys: pressed once, never again (retries=0).
         if not self.press_and_confirm(
             f"{LABEL}「战斗」",
@@ -603,7 +748,141 @@ class RedemptionTowerTask(CartridgeFieldTask):
             if self._dialog_visible(self.capture_frame()):
                 self._cancel_dialog()
             return False
-        return self._after_battle()
+        if not self._after_battle():
+            return False
+        note = swept_note(level, count)
+        self.log_info(f"{LABEL}：{note}。")
+        run_report.add_current_note(note)
+        return True
+
+    # -- which level -----------------------------------------------------------------
+
+    def _badge_level(self) -> int | None:
+        """The big 「LV N」 badge at the top of the conditions."""
+        return parse_level(self._text_in(self.capture_frame(), LEVEL_BADGE_ROI, "救赎之塔难度"))
+
+    def _pick_level(self, always_click: bool = False) -> tuple[int, bool] | None:
+        """(level, top): the highest level with a ✓ is picked, and ``top``
+        says it is the last level of the list (MAX there, MAX-1 below it).
+
+        Leo 2026-11-13 「快速戰鬥有亮(代表LV10通關)，就直接掃蕩10場；沒亮的
+        話，就選擇已通關的最高難度，然後快速打(MAX-1)場」.  The page opens on
+        the level picked last time, not on the top one: after a LV7 sweep it
+        opens on LV7 with 快速战斗 lit, which v0.3.14 took for 「LV10
+        cleared」 and swept MAX (Leo 2026-11-14 「我現在推到LV7 但他全部消耗
+        掉了」).  So the opened level and its lit button decide nothing: the
+        ✓ rows and the rows under them do.  None: no lit level could be
+        picked (why noted)."""
+        frame = self._reference(self.capture_frame())
+        lowest = highest_cleared(frame)
+        if lowest is None:
+            self._note_why("左边没找到打过的关卡")
+            return None
+        level, point = lowest
+        top = not row_below(frame, point[1] - LEVEL_LABEL_DY)
+        opened_on = self._opened_level(frame)
+        lit = quick_battle_lit(frame)
+        if top:
+            self.log_info(f"{LABEL}：最高难度 LV{level} 已通关，扫荡 MAX 场。")
+        else:
+            self.log_info(
+                f"{LABEL}：最高难度还没通关，已通关的最高难度是 LV{level}"
+                f"（页面开在 LV{opened_on or '?'}，快速战斗{'亮' if lit else '灰'}），打 MAX-1 场。"
+            )
+        if opened_on == level and lit and not always_click:
+            return level, top
+        self.info_set("当前阶段", f"选择 LV{level}")
+
+        def picked() -> bool:
+            # Two cues: 快速战斗 lit, and LV{level} is the picked row (its
+            # white label; the badge's number only where no row stands out).
+            shown = self._reference(self.capture_frame())
+            return quick_battle_lit(shown) and self._opened_level(shown) in (level, None)
+
+        # Picking a row only changes the page shown: a second press is harmless.
+        if not self.press_and_confirm(
+            f"{LABEL} LV{level}",
+            lambda: self._click_reference(*point, after_sleep=0.8),
+            picked,
+            timeout=3.0,
+        ):
+            self._save_flow_diagnostic("redemption_tower_level_pick_failed")
+            shown = self._reference(self.capture_frame())
+            if not quick_battle_lit(shown):
+                self._note_why(f"点了 LV{level} 后快速战斗还是灰的")
+            else:
+                on = self._opened_level(shown)
+                self._note_why(f"点了 LV{level} 后选中的是 LV{on or '?'}，不是 LV{level}")
+            return None
+        return level, top
+
+    def _opened_level(self, frame_1080) -> int | None:
+        """The level the page shows: the white row in the list, else the
+        badge's number."""
+        row = picked_row(frame_1080)
+        return row if row is not None else self._badge_level()
+
+    # -- the dialog ------------------------------------------------------------------
+
+    def _open_dialog(self) -> bool:
+        self.info_set("当前阶段", "快速战斗")
+        quick = self._box_with(
+            self._reference_boxes(self.capture_frame(), QUICK_BATTLE_ROI, "快速战斗"),
+            QUICK_BATTLE_KEYWORDS,
+        )
+        point = (
+            (round(quick.x + quick.width / 2), round(quick.y + quick.height / 2))
+            if quick
+            else QUICK_BATTLE_POINT
+        )
+        if self.press_and_confirm(
+            f"{LABEL}「快速战斗」",
+            lambda: self._click_reference(*point, after_sleep=1.0),
+            lambda: self._dialog_visible(self.capture_frame()),
+            still_before=lambda: not self._dialog_visible(self.capture_frame()),
+            timeout=4.0,
+        ):
+            return True
+        self._note_why("点了快速战斗没有出现场数窗口")
+        return False
+
+    def _dialog_count(self) -> int | None:
+        """「战斗N次奖励」 read the same on two looks; None when unread."""
+
+        def read() -> int | None:
+            return parse_reward_count(
+                self._text_in(self.capture_frame(), REWARD_LINE_ROI, "快速战斗奖励")
+            )
+
+        for _attempt in range(3):
+            first = read()
+            self.sleep(0.3)
+            second = read()
+            if first is not None and first == second:
+                return first
+        return None
+
+    def _one_less(self, count: int | None) -> int | None:
+        """MAX-1: one 「-」 after MAX, the count read back.  None: the count
+        could not be set or read (why noted, 战斗 not pressed: it spends keys)."""
+        if count is None:
+            self._save_flow_diagnostic("redemption_tower_count_unread")
+            self._note_why("场数窗口里读不到场数，没按战斗")
+            return None
+        if count <= 1:
+            return 0
+        wanted = count - 1
+        self.info_set("当前阶段", f"场数 {wanted}")
+        for _attempt in range(2):
+            self._click_reference(*MINUS_POINT, after_sleep=0.6)  # 不用确认：「-」只改场数，下面读回来
+            now = self._dialog_count()
+            if now == wanted:
+                return wanted
+            if now is not None and now < wanted:
+                break
+        self._save_flow_diagnostic("redemption_tower_minus_failed")
+        self._note_why(f"场数没能从 {count} 改成 {wanted}，没按战斗")
+        return None
 
     def _after_battle(self) -> bool:
         """Tap the 「攻略完毕」 screen away until the 救赎之塔 page is back.
@@ -615,7 +894,8 @@ class RedemptionTowerTask(CartridgeFieldTask):
         still = StillTimer()
         taps = 0
         seen_result = False
-        page_since = None
+        # One misread look does not start the settle over (HeldFor).
+        page_held = HeldFor()
         end_at = monotonic() + AFTER_BATTLE_MAX_SECONDS
         while True:
             frame = self.capture_frame()
@@ -630,15 +910,13 @@ class RedemptionTowerTask(CartridgeFieldTask):
                     self.tap_escape(after_sleep=1.2)
                 still.reset()
                 continue
-            if self._tower_page_visible(frame):
-                # Without the result screen, the page must stay a moment: the
-                # result may still be on its way.
-                page_since = page_since or monotonic()
-                if seen_result or monotonic() - page_since >= TOWER_PAGE_SETTLE_SECONDS:
-                    self.log_info(f"{LABEL}：快速战斗完成。")
-                    return True
-            else:
-                page_since = None
+            # Without the result screen, the page must stay a moment: the
+            # result may still be on its way.
+            page_visible = self._tower_page_visible(frame)
+            page_for = page_held.look(page_visible, monotonic())
+            if page_visible and (seen_result or page_for >= TOWER_PAGE_SETTLE_SECONDS):
+                self.log_info(f"{LABEL}：快速战斗完成。")
+                return True
             if self.close_known_popup(LABEL):
                 still.reset()
                 continue

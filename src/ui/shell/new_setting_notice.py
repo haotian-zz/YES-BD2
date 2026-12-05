@@ -19,7 +19,7 @@ from PySide6.QtWidgets import QFrame, QWidget
 
 from src.ui.shell import cover, data, theme
 from src.ui.shell.safe import guarded
-from src.ui.shell.widgets import Button, Text, hbox, vbox
+from src.ui.shell.widgets import Button, Text, hbox, tf, vbox
 
 CARD_WIDTH = 300
 HOLE_PAD = 8  # air between the lit control and the ring
@@ -416,6 +416,75 @@ def status_bar_steps(shell) -> list[Step]:
     ]
 
 
+def favorites_steps(shell) -> list[Step]:
+    """Leo 2026-11-19 「更新後提醒用戶去打開新的收藏清單」: the chart now
+    stripes the dear goods that may be unfavourited, and links his video."""
+
+    def trade_item():
+        return shell.sidebar.items.get("trade")
+
+    def favorites_row():
+        return getattr(shell.pages.get("trade"), "favorites_row", None)
+
+    return [
+        Step(
+            trade_item,
+            "收藏清单更新了",
+            "跑商改版了：高价的蘑菇、虾、袋装鸡胸肉，做完料理还剩很多时可以取消收藏。",
+        ),
+        Step(
+            favorites_row,
+            "打开收藏清单",
+            "点这里打开，斜线格就是可以取消收藏的。里面也有新规则的影片可以看。",
+            before=lambda: shell.navigate("trade"),
+        ),
+    ]
+
+
+TALOS_NEWS = "塔洛斯战术教材换新的一期了，工具里的轴也更新好了（共 {n} 关）。"
+
+
+def talos_steps(shell) -> list[Step]:
+    """Leo 2026-11-19 「更新後提醒一下更新了塔洛斯」「提醒用戶」: 塔洛斯战术教材
+    changed period and the tool's records followed (第十赛季, 16 关)."""
+    from src.tasks.talos import stages
+
+    def talos_item():
+        return shell.sidebar.items.get("talos")
+
+    def start_button():
+        return getattr(shell.pages.get("talos"), "start_button", None)
+
+    return [
+        Step(
+            talos_item,
+            "塔洛斯更新了",
+            tf(TALOS_NEWS, n=stages.STAGE_COUNT),
+        ),
+        Step(
+            start_button,
+            "在这里开始打",
+            "勾选要打的关，游戏停在主页时按这里就会照顺序打，打过的关会自己跳过。",
+            before=lambda: shell.navigate("talos"),
+        ),
+    ]
+
+
+def show_talos_notice(shell, on_done: Callable[[], None] = lambda: None) -> bool:
+    """Walk the player to the 塔洛斯教材 page once after an update that
+    brought another period's records (one time per period)."""
+    task = data.task_by_class_name("TalosTask")
+    news = getattr(task, "season_news", None)
+    if getattr(task, "config", None) is None or news is None or not news():
+        return False
+    # Shown once, however it is closed.
+    task.season_told()
+    tour = CoachMarks(shell.window, talos_steps(shell), on_done)
+    shell._coach_marks = tour
+    tour.start()
+    return True
+
+
 def _show_once(shell, class_name: str, key: str, steps, on_done: Callable[[], None]) -> bool:
     task = data.task_by_class_name(class_name)
     config = getattr(task, "config", None)
@@ -492,7 +561,16 @@ def show_status_bar_notice(shell, on_done: Callable[[], None] = lambda: None) ->
     return _show_once(shell, "DailyBatchTask", STATUS_BAR_NOTICE_KEY, status_bar_steps, on_done)
 
 
+def show_favorites_notice(shell, on_done: Callable[[], None] = lambda: None) -> bool:
+    """Show 跑商's updated 收藏清单 once after this update."""
+    from src.tasks.MapTradeTask import FAVORITES_NOTICE_KEY
+
+    return _show_once(shell, "MapTradeTask", FAVORITES_NOTICE_KEY, favorites_steps, on_done)
+
+
 NOTICES = (
+    show_talos_notice,
+    show_favorites_notice,
     show_new_dailies_notice,
     show_quick_hunt_notice,
     show_event_battle_notice,
@@ -532,6 +610,18 @@ def schedule(shell, delay_ms: int = 2500) -> None:
         if not _ready():
             QTimer.singleShot(RETRY_MS, guarded("new setting notice", check))
             return
-        show_pending(shell)
+        if not show_game_version_card(shell, lambda: show_pending(shell)):
+            show_pending(shell)
 
     QTimer.singleShot(delay_ms, guarded("new setting notice", check))
+
+
+def show_game_version_card(shell, on_done: Callable[[], None]) -> bool:
+    """The 原版 / 独立客户端 card before the walk-throughs, while no version was
+    picked (Leo 2026-12-03 「不要藏在設定裡 彈一張卡片出來 讓用戶二選一」)."""
+    from src.ui.shell import game_version_picker
+
+    if not game_version_picker.needs_asking():
+        return False
+    window = getattr(shell, "window", None)
+    return game_version_picker.ask(window, lambda _saved: on_done()) is not None

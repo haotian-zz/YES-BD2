@@ -113,8 +113,6 @@ TASK_POLICIES: dict[str, SchedulePolicy] = {
     "领取通关礼包": SchedulePolicy("daily"),
     "天赋升星": SchedulePolicy("daily"),
     "每周跑图": SchedulePolicy("daily"),
-    "浏览街机菜单": SchedulePolicy("weekly"),
-    "小屋增加人气": SchedulePolicy("weekly"),
     "每周制作装备": SchedulePolicy("weekly"),
     "末日之书": SchedulePolicy("weekly"),
 }

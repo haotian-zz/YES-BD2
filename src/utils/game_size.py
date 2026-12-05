@@ -8,11 +8,29 @@ cartridge bar and clicked the map's back button for minutes on end.  Leo
 warned about (the player's window was 1467x824).  So a run first sets the
 game to 1920x1080 itself, the way 首页「游戏视窗大小」「调整」 does, and
 warns only when that cannot be done (a screen smaller than 1920x1080).
+
+A player on 2026-11-27: 「开自动会自己把窗口变成全屏，能不能窗口」.  On a
+1920x1080 screen a framed 1920x1080 window does not fit above the taskbar,
+so the resize takes the title bar off and the game covers the whole screen
+(a maximised game window there is 1920x1009 or so, also too small).  The
+size is still needed for the run, so when the run ends the window is put
+back exactly as it was (``fixed_for_run``), and the notice says so.
+
+A player on 2026-12-04: 「自选分辨率能加一个记忆功能吗」.  They keep the game
+at 2K in a window and had to pick 2K and press 「调整」 again and again: the
+tool kept no choice (the list started at 1080p each time) and a game opened
+again comes up at its own size.  So a size set with 「调整」 is saved here
+(``remember_size``) and the 首页 card sets each newly opened game window to
+it once (``SavedSizeWatch``).
 """
 
 from __future__ import annotations
 
+import contextlib
+import itertools
+import json
 import time
+from pathlib import Path
 
 SUPPORTED_SIZES = ((1920, 1080), (2560, 1440), (3840, 2160))
 # The smallest supported size: the one most screens fit, and it takes the
@@ -30,6 +48,88 @@ NOTIFY_GAP_SECONDS = 600.0
 _last_notified = {"at": 0.0}
 # A resize that failed is not tried again for each child of the same batch.
 _last_failed_fix = {"at": 0.0}
+# The last resize a run made: what to put back when that run ends.
+_to_restore: dict = {}
+_restore_ids = itertools.count(1)
+
+# The size the player last set with 首页「游戏视窗大小」「调整」; a PC setting,
+# shared by every game account.
+SAVED_SIZE_FILE = Path(__file__).resolve().parents[2] / "configs" / "game_window_size.json"
+
+
+def saved_size() -> tuple[int, int] | None:
+    """The size last set with 「调整」, None when none was (or the file is broken)."""
+    try:
+        saved = json.loads(SAVED_SIZE_FILE.read_text(encoding="utf-8"))
+        width, height = (int(value) for value in saved["size"])
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+    return (width, height) if supported(width, height) else None
+
+
+def remember_size(size: tuple[int, int]) -> None:
+    """Keep ``size`` for the next game window and the next tool start."""
+    width, height = int(size[0]), int(size[1])
+    if not supported(width, height) or saved_size() == (width, height):
+        return
+    try:
+        SAVED_SIZE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        SAVED_SIZE_FILE.write_text(json.dumps({"size": [width, height]}), encoding="utf-8")
+    except OSError:
+        pass
+
+
+class SavedSizeWatch:
+    """When to set a game window to the saved size: once per window, after it
+    has been open ``SETTLE_SECONDS`` (the game sets its own size while it
+    starts) and kept one size ``STEADY_SECONDS``, and only while nothing runs.
+
+    Once a window has had its turn it is left alone, so a size the player
+    sets by hand afterwards stays.
+    """
+
+    SETTLE_SECONDS = 10.0
+    STEADY_SECONDS = 3.0
+
+    def __init__(self):
+        self._hwnd = 0
+        self._seen_at = 0.0
+        self._size: tuple[int, int] | None = None
+        self._size_at = 0.0
+        self._done_hwnd = 0
+
+    def done(self, hwnd: int) -> None:
+        """This window has had its turn (set by hand or by the watch)."""
+        self._done_hwnd = int(hwnd or 0)
+
+    def due(
+        self,
+        hwnd: int,
+        size: tuple[int, int] | None,
+        saved: tuple[int, int] | None,
+        idle: bool,
+        now: float,
+    ) -> bool:
+        hwnd = int(hwnd or 0)
+        if not hwnd or size is None:
+            self._hwnd = 0
+            return False
+        if hwnd != self._hwnd:
+            self._hwnd, self._seen_at = hwnd, now
+            self._size, self._size_at = size, now
+        elif size != self._size:
+            self._size, self._size_at = size, now
+        if hwnd == self._done_hwnd or saved is None:
+            return False
+        if now - self._seen_at < self.SETTLE_SECONDS or now - self._size_at < self.STEADY_SECONDS:
+            return False
+        if (
+            abs(size[0] - saved[0]) <= TOLERANCE and abs(size[1] - saved[1]) <= TOLERANCE
+        ):
+            # Already the saved size: nothing to do for this window.
+            self._done_hwnd = hwnd
+            return False
+        return idle
 
 
 def supported(width: int, height: int) -> bool:
@@ -84,11 +184,26 @@ def unsupported_size(executor) -> tuple[int, int] | None:
     return size
 
 
+def stream_hint(size: tuple[int, int]) -> str:
+    """For a game that is not 16:9: a stream to a tablet or phone turns the
+    PC screen into that device's shape, and the game with it (player v0.4.26
+    2026-12-02: Sunshine 基地版 to an iPad, game 1296×972 = 4:3, then 跑商's
+    shop back did nothing).  "" for a 16:9 size."""
+    width, height = size
+    if not width or not height or abs(width / height - 16 / 9) <= 0.02:
+        return ""
+    return (
+        "画面不是 16:9：如果正在用 Sunshine、Moonlight 之类串流到 iPad 或手机，"
+        "串流会把电脑屏幕改成那台设备的比例，请在串流软件里把分辨率设成 16:9"
+        "（例如 1920×1080），或结束串流后再跑。"
+    )
+
+
 def message(size: tuple[int, int], reason: str = "") -> str:
     head = (
         f"游戏画面是 {size[0]}×{size[1]}，不是 1920×1080、2560×1440、3840×2160，"
         "很容易认不准、卡住，任务很可能失败。"
-    )
+    ) + stream_hint(size)
     if "窗口模式" in reason:
         # The game's own 全屏 keeps it at the screen's size (a 16:10 screen,
         # 2026-10-12): the reason already says what to change in the game,
@@ -101,11 +216,18 @@ def message(size: tuple[int, int], reason: str = "") -> str:
     )
 
 
-def fixed_message(size: tuple[int, int]) -> str:
-    return (
+def fixed_message(size: tuple[int, int], covers_screen: bool = False) -> str:
+    text = (
         f"游戏画面原本是 {size[0]}×{size[1]}，这个大小容易认不准，"
-        "已自动调成 1920×1080。"
+        "已自动调成 1920×1080"
     )
+    if covers_screen:
+        text += "（屏幕放不下带标题栏的 1920×1080 窗口，跑的时候会铺满屏幕）"
+    return text + "，跑完会改回原来的窗口。"
+
+
+def restored_message() -> str:
+    return "跑完了，游戏窗口已改回原来的大小。"
 
 
 def resize_to_fix(executor, size: tuple[int, int] = FIX_SIZE) -> str:
@@ -120,10 +242,31 @@ def resize_to_fix(executor, size: tuple[int, int] = FIX_SIZE) -> str:
     try:
         # executor=None: this runs at the start of the run itself, before it
         # clicks anything, so the 「任务正在运行」 check does not apply.
-        resize_game_window(manager, size, executor=None)
+        result = resize_game_window(manager, size, executor=None)
     except Exception as exc:
         return str(exc) or type(exc).__name__
+    # A snap to the size it nearly had (_snap_to) is not put back afterwards.
+    if getattr(result, "changed", False) and tuple(size) == FIX_SIZE:
+        _to_restore.clear()
+        _to_restore.update(
+            id=next(_restore_ids),
+            manager=manager,
+            result=result,
+            borderless=bool(getattr(result, "borderless", False)),
+        )
     return ""
+
+
+def put_back(entry: dict) -> str:
+    """Give the window back the size and frame it had before ``entry``'s resize."""
+    try:
+        from src.ui.manual_resolution import restore_game_window
+    except Exception as exc:  # pragma: no cover - Windows-only imports
+        return str(exc) or type(exc).__name__
+    try:
+        return restore_game_window(entry["manager"], entry["result"])
+    except Exception as exc:
+        return str(exc) or type(exc).__name__
 
 
 def _refresh_capture(executor) -> None:
@@ -184,7 +327,7 @@ def fix_or_warn(task, *, resize=None, sleep=time.sleep, monotonic=time.monotonic
         reason = (resize or resize_to_fix)(executor)
     if not reason:
         if _wait_for_supported(executor, sleep, monotonic):
-            text = fixed_message(size)
+            text = fixed_message(size, bool(_to_restore.get("borderless")))
             task.info_set(NOTICE_KEY, text)
             task.log_info(text, notify=True)
             return False
@@ -222,3 +365,40 @@ def _snap_to(task, executor, target, *, resize, sleep, monotonic) -> None:
         f"游戏画面是 {size[0]}×{size[1]}，想调成 {target[0]}×{target[1]} 没成功"
         f"（{reason or '调整后大小没变'}），照常执行。"
     )
+
+
+@contextlib.contextmanager
+def fixed_for_run(task, *, restore=None, **fix_kwargs):
+    """``fix_or_warn`` before the run; the window put back when the run ends.
+
+    Only the run that resized puts it back: 一键日常's children find the
+    size already fixed and leave it to the batch.  The run's end includes a
+    Stop and an error.
+    """
+    before = _to_restore.get("id")
+    fix_or_warn(task, **fix_kwargs)
+    mine = _to_restore.get("id")
+    owner = mine is not None and mine != before
+    try:
+        yield
+    finally:
+        if owner and _to_restore.get("id") == mine:
+            give_back_now(task, restore=restore)
+
+
+def give_back_now(task, *, restore=None) -> None:
+    """Put a run's resized window back now, e.g. before 做完关闭游戏 closes
+    the game, so the game keeps the player's own size for its next start."""
+    if not _to_restore:
+        return
+    entry = dict(_to_restore)
+    _to_restore.clear()
+    why = (restore or put_back)(entry)
+    try:
+        if not why:
+            task.info_set(NOTICE_KEY, restored_message())
+            task.log_info(restored_message())
+        else:
+            task.log_info(f"游戏窗口没有改回原来的大小：{why}")
+    except Exception:
+        pass

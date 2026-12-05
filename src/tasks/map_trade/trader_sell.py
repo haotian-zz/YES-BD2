@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import replace
 from difflib import SequenceMatcher
@@ -11,9 +12,19 @@ import numpy as np
 
 from src.tasks import run_report
 from src.tasks.map_trade import trade_detail
+from src.tasks.map_trade.asset_keep import (
+    CONTRACT_ALIASES,
+    CONTRACT_SHOP,
+    CONTRACT_TIERS,
+    SLIME_ALIASES,
+    SLIME_SHOP,
+    contract_plan,
+    contract_recruits,
+    slime_keep_range,
+    slime_sale_plan,
+)
 from src.tasks.map_trade.calendar import (
     SALE_PRICE_REFRESH_HOUR,
-    parse_calendar_payload,
     sale_price_calendar_date,
 )
 from src.tasks.map_trade.data import (
@@ -22,6 +33,7 @@ from src.tasks.map_trade.data import (
     shop_purchase_reference,
 )
 from src.tasks.map_trade.models import (
+    KNOWN_SHOPS,
     CalendarEntry,
     ScreenState,
 )
@@ -29,11 +41,12 @@ from src.tasks.map_trade.phase_ledger import PhaseDeferred
 from src.tasks.map_trade.sale_days import (
     apply_sale_checklist,
     bundled_sale_days,
+    carry_checklists_over,
     describe_entry,
+    every_bundled_entry,
 )
 from src.tasks.map_trade.sold_today import SoldToday
 from src.tasks.map_trade.trader_constants import (
-    CALENDAR_DIR,
     OWNED_NAME_FUZZY_MIN_CHARS,
     OWNED_NAME_FUZZY_RATIO,
     SALE_120_PERCENT_MARKER_MAX_RESULTS,
@@ -42,12 +55,12 @@ from src.tasks.map_trade.trader_constants import (
     SALE_AVAILABLE_PATTERN,
     SALE_CANDIDATE_SETTLE_RETRIES,
     SALE_CANDIDATE_STILL_MIN,
-    SALE_CLOSE_POINT,
-    SALE_COMPLETION_INTERVAL,
     SALE_CARD_STOCK_BOTTOM_LINES,
     SALE_CARD_STOCK_LEFT_LINES,
     SALE_CARD_STOCK_RIGHT_SLACK_LINES,
     SALE_CARD_STOCK_TOP_LINES,
+    SALE_CLOSE_POINT,
+    SALE_COMPLETION_INTERVAL,
     SALE_COMPLETION_STABLE_HITS,
     SALE_COMPLETION_TIMEOUT,
     SALE_CONFIRM_POINT,
@@ -58,6 +71,8 @@ from src.tasks.map_trade.trader_constants import (
     SALE_DIALOG_TITLE_STABLE_HITS,
     SALE_EMPTY_NAME_STABLE_HITS,
     SALE_FULL_PAGE_OCR_LOOKS,
+    SALE_GOLD_PATTERN,
+    SALE_GOLD_REGION,
     SALE_ITEM_LIST_REGION,
     SALE_LIST_DRAG_BOTTOM,
     SALE_LIST_DRAG_SECONDS,
@@ -65,6 +80,9 @@ from src.tasks.map_trade.trader_constants import (
     SALE_LIST_DRAG_X,
     SALE_LIST_END_DIFF,
     SALE_LIST_MAX_SCROLLS,
+    SALE_LIST_PULL_FROM_Y,
+    SALE_LIST_PULL_TO_Y,
+    SALE_LIST_PULL_X,
     SALE_LIST_SCROLL_WAIT_TIMEOUT,
     SALE_LIST_SETTLE_SECONDS,
     SALE_LIST_TOP_ATTEMPTS,
@@ -76,13 +94,20 @@ from src.tasks.map_trade.trader_constants import (
     SALE_MARKER_VERTICAL_PADDING,
     SALE_MAX_POINT,
     SALE_MIN_POINT,
+    SALE_MINUS_ONE_POINT,
+    SALE_MINUS_TEN_POINT,
     SALE_NAME_FRAGMENT_MIN_CHARS,
     SALE_OCR_INTERVAL,
+    SALE_ONE_UNIT_POINT,
     SALE_OWNED_PATTERN,
+    SALE_PLUS_ONE_POINT,
+    SALE_PLUS_TEN_POINT,
     SALE_RESERVE_ADJUST_ATTEMPTS,
     SALE_RESERVE_MIN_SLACK,
     SALE_RESERVE_SLACK_RATIO,
     SALE_SLIDER_REGION,
+    SALE_STEP_MAX_DELTA,
+    SALE_STEP_ROUNDS,
     SALE_TOAST_ID_PATTERN,
     SELL_MODE_POINT,
     SHOP_MODE_INTERVAL,
@@ -95,7 +120,7 @@ from src.tasks.map_trade.trader_constants import (
 from src.tasks.map_trade.vision import normalize_text
 from src.utils.calibration import FHD_1080
 from src.utils.image_utils import relative_roi_frame, template_match_response, to_gray
-from src.utils.press_confirm import press_and_confirm, wait_for
+from src.utils.press_confirm import SLOW_PC_GRACE_SECONDS, press_and_confirm, wait_for
 
 # 等待单个日历条目全部可售卡片 OCR 确认的总时长与轮询间隔。
 SALE_ITEM_CANDIDATES_WAIT_TIMEOUT = 8.0
@@ -195,6 +220,10 @@ class SellFlowMixin:
     _last_sale_reason = ""
     _last_sale_name_seen = False
     _last_sale_ocr_output = False
+    # The sell list was re-opened (another cartridge and back) on this visit.
+    _sale_cartridge_reopened = False
+    # That re-open could not come back to the item's cartridge.
+    _sale_cartridge_lost = False
     _last_sale_page_empty = False
     _sale_entries_override: list[CalendarEntry] | None = None
     _last_sale_toast_id: int | None = None
@@ -247,11 +276,19 @@ class SellFlowMixin:
     def _keep_owned_at_max_rate(self, entries: list[CalendarEntry]) -> list[CalendarEntry]:
         """Drop planned items the 价目表 does not show at ↑120% in the bag."""
 
+        # 史莱姆 / 招募契约书 are decided in their shop, from the sale dialog:
+        # the 价目表 misread their rows (frames 2026-11-10: 一般契約書 read as
+        # 「一」), and a misread there must not keep them from being sold.
+        all_assets = [entry for entry in entries if entry.asset]
+        assets = self._drop_sold_today(all_assets)
+        entries = [entry for entry in entries if not entry.asset]
+        if not entries:
+            return assets
         owned = self.owned_items_at_max_rate()
         if owned is None:
             # Unreadable list: search the shops as before, minus what this
             # price day already sold (YES-BD2 #60).
-            return self._drop_sold_today(entries)
+            return [*self._drop_sold_today(entries), *assets]
         owned_names = {self._normal(name) for name in owned}
         goods = self._known_goods(entries)
         exact_only = confusable_goods(goods)
@@ -266,10 +303,54 @@ class SellFlowMixin:
         if missing:
             self._status("价目表未见", "、".join(missing))
             self.task.log_info(f"卖：背包里没有今天120%的{'、'.join(missing)}，不去它们的商店。")
-        extra = sorted(name for name, owner in owners.items() if owner not in planned)
+            self._say_why_price_list_dropped(missing, goods, exact_only)
+        # The assets are on today's list too (live 4K 2026-11-10: the three
+        # slimes were logged as 「不卖」 and then sold).
+        listed = planned | {self._normal(entry.item) for entry in all_assets}
+        extra = sorted(
+            name for name, owner in owners.items() if owner not in listed and name not in listed
+        )
         if extra:
             self.task.log_info(f"卖：价目表另有120%但不在今日清单的：{'、'.join(extra)}（不卖）。")
-        return keep
+        return [*keep, *assets]
+
+    def _say_why_price_list_dropped(
+        self,
+        missing: list[str],
+        goods: dict[str, tuple[str, ...]],
+        exact_only: frozenset[str],
+    ) -> None:
+        """Put on the report why a planned item was not sold.
+
+        A player's run ended 「完成」 for half a month with nothing sold
+        (B站 2026-12-04: 「进商店看一眼已拥有的可售物品就退出了」): the
+        价目表 dropped every planned item and only the log said so.
+        """
+
+        rates = getattr(self, "_price_list_rates", None) or {}
+        shown: dict[str, str] = {}
+        for name, at_max in rates.items():
+            owner = owned_name_owner(self._normal(name), goods, exact_only)
+            if owner is not None:
+                shown.setdefault(owner, str(name))
+        day = getattr(self, "_sale_calendar_date", None)
+        table = f"{day.month}月{day.day}号出售日历" if day is not None else "今天的出售日历"
+        lower = [item for item in missing if self._normal(item) in shown]
+        absent = [item for item in missing if self._normal(item) not in shown]
+        if lower:
+            run_report.add_current_note(
+                f"卖：{table}上的{'、'.join(lower)}，价目表显示今天不是↑120%，所以没卖"
+            )
+        if absent:
+            run_report.add_current_note(
+                f"卖：{table}上的{'、'.join(absent)}，价目表（仅显示已拥有）里没看到，所以没卖"
+            )
+        if rates:
+            listed = "、".join(
+                f"{name}{'↑120' if at_max else ('↑?' if at_max is None else '')}"
+                for name, at_max in rates.items()
+            )
+            self.task.log_info(f"卖：价目表读到的已拥有道具：{listed}。")
 
     def _sale_day_key(self) -> str:
         day = getattr(self, "_sale_calendar_date", None)
@@ -297,10 +378,7 @@ class SellFlowMixin:
         """Every good's names (bundled 价表, aliases, today's plan), so a
         价目表 name is matched against all goods, not only the planned ones."""
 
-        bundled = parse_calendar_payload(
-            (CALENDAR_DIR / "price_calendar.v1.json").read_text(encoding="utf-8")
-        )
-        sources = [item for items in bundled.days.values() for item in items]
+        sources = every_bundled_entry()
         sources.extend(CalendarEntry(item, "") for item in ITEM_ALIASES)
         sources.extend(self._sale_title_entries)
         sources.extend(entries)
@@ -380,6 +458,10 @@ class SellFlowMixin:
         try:
             market_now = self._current_market_time()
             calendar_date = sale_price_calendar_date(market_now)
+            # The game's 2026-11-19 update has its own bundled table.
+            pick_table = getattr(self.calendar_client, "use_table_for", None)
+            if callable(pick_table):
+                pick_table(calendar_date)
             calendar = self.calendar_client.load(
                 use_bundled=bool(
                     self.task.config.get("使用程序默认价表", True)
@@ -430,6 +512,12 @@ class SellFlowMixin:
                 allowed_entries.append(entry)
             entries = allowed_entries
         entries = self._apply_day_checklist(calendar_date.day, entries)
+        assets = self._asset_sale_entries(calendar_date.day)
+        if assets:
+            # Not on the price table: their own switch and keep amounts decide.
+            self._sale_title_entries = (*self._sale_title_entries, *assets)
+            self._sale_title_catalog_cache = None
+            return [*entries, *assets]
         if not entries:
             # Said on the report, so a run that sold nothing says why
             # (Leo 2026-10-28 「29 30 31 沒有東西賣 報表要寫清楚 例如 29號不販售」).
@@ -449,12 +537,157 @@ class SellFlowMixin:
 
         return entries
 
+    def _asset_sale_entries(self, day: int) -> list[CalendarEntry]:
+        """史莱姆 the player switched on, each with what must be left of it.
+
+        Leo 2026-11-10: an account asset, so nothing is sold unless the
+        player turned the switch on AND typed how many to keep; what is left
+        after the slider may be 5% under to 10% over that amount.
+        """
+
+        plan, skipped = slime_sale_plan(self.task.config, day)
+        for detail in skipped:
+            self.task.log_info(f"卖：{detail}，不卖。")
+            run_report.add_current_note(f"卖：{detail}，所以没卖")
+        entries = []
+        for item, keep in plan:
+            low, high = slime_keep_range(keep)
+            entries.append(
+                CalendarEntry(
+                    item=item,
+                    shop=KNOWN_SHOPS[SLIME_SHOP],
+                    aliases=SLIME_ALIASES.get(item, ()),
+                    reserve=keep,
+                    keep_low=low,
+                    keep_high=high,
+                    asset=True,
+                )
+            )
+            if keep == 0:
+                # The page warns 「填 0 代表全賣，請謹慎設置」 when 0 is typed.
+                self.task.log_info(f"卖：{item}保留数量填了0，全部卖出。")
+            else:
+                self.task.log_info(
+                    f"卖：{item}要留{keep}个（剩{low}～{high}个都算对），多的才卖。"
+                )
+        self._contract_recruits, why = contract_recruits(self.task.config, day)
+        self._contract_plan = None
+        if why:
+            self.task.log_info(f"卖：{why}，不卖。")
+            run_report.add_current_note(f"卖：{why}，所以没卖")
+        if self._contract_recruits is not None:
+            # How many of each tier is decided in the shop, after all three
+            # were counted (_planned_contract).
+            entries.extend(self._contract_entry(item) for item in CONTRACT_TIERS)
+            self.task.log_info(
+                f"卖：招募契约书要留到至少能招募{self._contract_recruits}个5星，"
+                "先数三种各有几本再决定卖哪些。"
+            )
+        return entries
+
+    @staticmethod
+    def _contract_entry(item: str) -> CalendarEntry:
+        return CalendarEntry(
+            item=item,
+            shop=KNOWN_SHOPS[CONTRACT_SHOP],
+            aliases=CONTRACT_ALIASES.get(item, ()),
+            asset=True,
+        )
+
+    def _planned_contract(self, entry: CalendarEntry) -> CalendarEntry | None:
+        """The tier with its exact keep amount; None when none of it is sold.
+
+        Leo 2026-11-10: keep enough to recruit N 5-star characters, the top
+        tier first, then the middle, then the lowest; when everything together
+        is worth fewer than N, not one book is sold.  All three tiers are
+        counted (and each count checked against MAX) before anything is sold.
+        """
+
+        if getattr(self, "_contract_plan", None) is None:
+            self._contract_plan = self._count_contracts_and_plan()
+        planned = self._contract_plan.get(entry.item)
+        if planned is None:
+            return None
+        owned, keep = planned
+        return replace(
+            entry, reserve=keep, keep_low=keep, keep_high=keep, expect_owned=owned
+        )
+
+    def _count_contracts_and_plan(self) -> dict[str, tuple[int, int]]:
+        recruits = int(getattr(self, "_contract_recruits", 0) or 0)
+        counted: dict[str, int] = {}
+        self._contract_counting = counted
+        try:
+            for item in CONTRACT_TIERS:
+                self._sell_entry_with_retry(self._contract_entry(item))
+                if getattr(self, "_sale_drag_refused", False) or self._sale_dialog_shown():
+                    # The list cannot be moved, or a dialog is still up: the
+                    # counts cannot be trusted, so no book is sold.
+                    self.task.log_warning("卖：招募契约书没能数完三种的数量，这次一本都不卖。")
+                    run_report.add_current_note("卖：招募契约书没能数完数量，所以没卖")
+                    return {}
+        finally:
+            self._contract_counting = None
+            self._last_sale_unavailable = False
+            self._last_sale_reason = ""
+        plan, owned, keep = contract_plan(counted, recruits)
+        unread = [item for item in CONTRACT_TIERS if item not in counted]
+        names = ("顶级", "高级", "普通")
+        counts = (owned.top, owned.middle, owned.low)
+        have = "、".join(
+            f"{name}{'没读到' if item in unread else f'{count}本'}"
+            for name, item, count in zip(names, CONTRACT_TIERS, counts)
+        )
+        if unread:
+            self.task.log_info(
+                f"卖：{'、'.join(unread)}没在出售列表里读到，当作0本，也不会卖它。"
+            )
+        if not plan:
+            short = owned.worth < recruits * 100
+            why = (
+                f"加起来不够招募{recruits}个5星，一本都不卖"
+                if short
+                else f"刚好够招募{recruits}个5星，没有多的可卖"
+            )
+            self.task.log_info(f"卖：招募契约书 {have}，{why}。")
+            run_report.add_current_note(f"卖：招募契约书（{have}）{why}")
+            return {}
+        stay = "、".join(
+            f"{name}{count}本"
+            for name, count in zip(names, (keep.top, keep.middle, keep.low))
+            if count
+        ) or "0本"
+        sell = "、".join(
+            f"{name}{plan[item][0] - plan[item][1]}本"
+            for name, item in zip(names, CONTRACT_TIERS)
+            if item in plan
+        )
+        self.task.log_info(
+            f"卖：招募契约书 {have}；要留到能招募{recruits}个5星：留{stay}，卖{sell}。"
+        )
+        return plan
+
+    def _kept_range(self, entry: CalendarEntry) -> tuple[int, int]:
+        """What may be left of an entry with a reserve: (fewest, most)."""
+
+        low = entry.reserve if entry.keep_low is None else entry.keep_low
+        high = (
+            entry.reserve + self._reserve_slack(entry.reserve)
+            if entry.keep_high is None
+            else entry.keep_high
+        )
+        return low, max(low, high)
+
     def _apply_day_checklist(
         self, day: int, entries: list[CalendarEntry]
     ) -> list[CalendarEntry]:
         """Drop what the user unticked for this date and say what will be sold."""
 
-        bundled = bundled_sale_days().get(day, ())
+        sale_date = getattr(self, "_sale_calendar_date", None)
+        # The app may have been open since before the table changed.
+        for key in carry_checklists_over(self.task.config, sale_date):
+            self.task.log_info(f"卖：出售日历换成新的了，{key}的勾选已经跟着更新。")
+        bundled = bundled_sale_days(sale_date).get(day, ())
         keep, dropped = apply_sale_checklist(self.task.config, day, entries, bundled)
         for entry in dropped:
             self.task.log_info(f"卖：{entry.item}在{day}号出售清单中未勾选，不卖。")
@@ -491,15 +724,37 @@ class SellFlowMixin:
                 self.task.log_warning(f"卖：出售途中价表已刷新，剩余商品不再出售：{rest}。")
                 break
             if entry.shop != selected_shop:
-                if not self.select_shop_tab(entry.shop):
-                    failed.append(entry)
-                    not_sold_details.append(f"{entry.item}（商店卡带选择失败）")
+                if not self._select_sale_cartridge(entry):
+                    # A cartridge the player has not unlocked is never in the
+                    # shop (player v0.3.16 2026-11-14: 芥末 in 剧情游戏卡16).
+                    # Counted as a failure it sent the whole 卖 home and back
+                    # to search every item again, the same way, so the
+                    # player watched the shop open, think and close over and
+                    # over.  It is skipped with the reason instead, the rest
+                    # are still sold.
+                    detail = f"{entry.item}（{self._cartridge_missing_reason(entry)}）"
+                    unavailable.append(detail)
+                    not_sold_details.append(detail)
                     self._status("未出售商品", "、".join(not_sold_details))
                     selected_shop = ""
                     continue
                 selected_shop = entry.shop
-            if self._sell_entry_with_retry(entry):
-                if self._sale_day_key():
+                # A new cartridge visit: its list may be re-opened once.
+                self._sale_cartridge_reopened = False
+            if entry.asset and entry.item in CONTRACT_TIERS:
+                entry = self._planned_contract(entry)
+                if entry is None:
+                    continue  # nothing of this tier to sell (the plan said why)
+            sold_ok = self._sell_entry_with_retry(entry)
+            if getattr(self, "_sale_cartridge_lost", False):
+                # The re-open could not come back to this cartridge: the next
+                # item picks its own cartridge again instead of selling from
+                # whatever is selected now.
+                self._sale_cartridge_lost = False
+                selected_shop = ""
+                self._sell_cartridge_page = None
+            if sold_ok:
+                if self._sale_day_key() and not self._sale_is_a_test():
                     self._sold_record().add(self._sale_day_key(), entry.item)
             else:
                 if self._last_sale_unavailable:
@@ -528,6 +783,8 @@ class SellFlowMixin:
         if failed:
             self.task.log_warning("最高价出售失败：" + "、".join(entry.item for entry in failed))
             return False
+        if self._sale_is_a_test():
+            return PhaseDeferred("只看不卖的测试，不记为今日已卖")
         unconfirmed = [
             detail for detail in unavailable if UNCONFIRMED_MARKER_REASON in detail
         ]
@@ -540,6 +797,34 @@ class SellFlowMixin:
             )
         return True
 
+    def _select_sale_cartridge(self, entry: CalendarEntry) -> bool:
+        """Pick the item's cartridge; once more from the top of the list.
+
+        The step's own start is the top of the cartridge list: a scroll that
+        landed wrong is fixed there, in the shop, instead of from home.
+        """
+
+        if self.select_shop_tab(entry.shop):
+            return True
+        self.task.log_info(f"卖：{entry.item}的商店卡带没选到，回卡带清单最上面再找一次。")
+        # Where the list stands is not known after a miss.
+        self._sell_cartridge_page = None
+        if self.select_shop_tab(entry.shop):
+            return True
+        self._sell_cartridge_page = None
+        self.task.log_warning(
+            f"卖：{entry.item}：{self._cartridge_missing_reason(entry)}，跳过它，继续卖下一项。"
+        )
+        return False
+
+    @staticmethod
+    def _cartridge_missing_reason(entry: CalendarEntry) -> str:
+        try:
+            label = shop_purchase_reference(entry.shop).label
+        except KeyError:
+            label = str(entry.shop)
+        return f"商店左边的卡带清单里找不到「{label}」，可能还没解锁"
+
     def _sell_entry_with_retry(self, entry: CalendarEntry) -> bool:
         """Sell one entry; after a failure, retry it once on the spot.
 
@@ -549,35 +834,156 @@ class SellFlowMixin:
         """
 
         self._unconfirmed_sale = None
+        self._unconfirmed_clear_all = None
         if self._sell_selected_entry(entry):
             return True
         if self._last_sale_unavailable or getattr(self, "_sale_drag_refused", False):
             return False  # skipped, or the retry could not move the list either
-        if self._sale_dialog_shown() and not self._close_sale_dialog():
-            return False
-        self.task.log_info(f"卖：{entry.item}出错，已关闭弹窗，当场重试一次。")
+        if self._sale_dialog_shown():
+            if not self._close_sale_dialog():  # 有备案：✕按两次，再按 Esc
+                return False
+            self.task.log_info(f"卖：{entry.item}出错，已关闭弹窗，当场重试一次。")
+        elif getattr(self, "_unconfirmed_sale", None):
+            self.task.log_info(
+                f"卖：{entry.item}按了出售但没确认到成交，当场再找一次，"
+                "看它还在不在、还剩多少。"
+            )
+        else:
+            self.task.log_info(f"卖：{entry.item}出错，当场重试一次。")
         return self._sell_selected_entry(entry)
 
     def _sell_selected_entry(self, entry: CalendarEntry) -> bool:
+        return self._sell_selected_entry_here(entry)
+
+    def _reopen_sale_cartridge(self, entry: CalendarEntry) -> bool:
+        """Select a neighbouring cartridge and this one again; True when done.
+
+        The first time a cartridge's sell list opens, the game sometimes shows
+        only the 食物 section, without 料理食材 and the rest, and the pull
+        down does not bring them (player via Leo 2026-11-24: the item was
+        taken as not owned and skipped; clicking another cartridge and back
+        showed the full list).  The tool does the same, once per cartridge
+        visit, before it calls an item missing.  Harmless presses only: a
+        cartridge click sells nothing.
+        """
+
+        if getattr(self, "_sale_cartridge_reopened", False):
+            return False
+        self._sale_cartridge_reopened = True
+        try:
+            target = shop_purchase_reference(entry.shop).shop_id
+        except KeyError:
+            return False
+        frame = self.vision.capture()
+        confirmed = self._confirmed_shop_cartridge_detections(frame)
+        if target not in confirmed:
+            self._status("重开卡带", f"{entry.item}：画面上没认到本卡带，不切换")
+            return False
+        target_y = confirmed[target].best.result.center[1]
+        others = sorted(
+            (shop_id for shop_id in confirmed if shop_id != target),
+            key=lambda shop_id: abs(confirmed[shop_id].best.result.center[1] - target_y),
+        )
+        if not others:
+            self._status("重开卡带", f"{entry.item}：画面上没有别的卡带可切换")
+            return False
+        other = others[0]
+        self.task.log_info(
+            f"卖：{entry.item}在出售清单里没找到，清单可能只显示了食物；"
+            "先点别的卡带再点回来，重新找一遍。"
+        )
+        self._status("重开卡带", f"{entry.item}：切到{other}再切回{target}")
+        self._recent_shop_scan = (monotonic(), frame, confirmed)
+        if not self._select_purchase_cartridge(other):
+            # Still on this cartridge (the click did nothing): nothing to redo.
+            self._status("重开卡带", f"{entry.item}：别的卡带没点上，照旧判断")
+            return False
+        if self._select_purchase_cartridge(target):
+            return True
+        # Away from the item's cartridge: find it again from the list top.
+        self._sell_cartridge_page = None
+        if self.select_shop_tab(entry.shop):
+            return True
+        self._sale_cartridge_lost = True
+        self._last_sale_unavailable = True
+        self._last_sale_reason = "切换卡带重新载入清单后没切回本卡带"
+        self.task.log_warning(
+            f"卖：{entry.item}切到别的卡带后没切回「{self._cartridge_label(entry)}」，跳过它。"
+        )
+        return False
+
+    @staticmethod
+    def _cartridge_label(entry: CalendarEntry) -> str:
+        try:
+            return shop_purchase_reference(entry.shop).label
+        except KeyError:
+            return str(entry.shop)
+
+    def _start_sale_search(self, entry: CalendarEntry) -> int:
+        """Put the list where this item's search starts; returns the direction.
+
+        Normal goods: from the top, dragging down.  史莱姆 / 招募契约书 sit at
+        the end of their shop's list (Leo 2026-11-10): from the bottom,
+        dragging up.  The game puts the list back at the top after every sale
+        (Leo by hand, every item), so from the top each slime cost ~30 s.
+        """
+
+        if getattr(entry, "asset", False):
+            self._scroll_sale_list_to_end(-1, SALE_LIST_MAX_SCROLLS)
+            self._status("出售列表", f"{entry.item}：先滑到清单最底，再往上找")
+            return 1
+        self._scroll_sale_list_to_top()
+        return -1
+
+    def _sell_selected_entry_here(self, entry: CalendarEntry) -> bool:
         self._last_sale_unavailable = False
         self._last_sale_reason = ""
         self._last_sale_page_empty = False
         sold_count = 0
         settle_retries = 0
         previous_owned: int | None = None
+        # Cards whose dialog showed another item; skipped until a sale reflows the list.
+        wrong_cards: list[tuple[int, int]] = []
         self._sale_drag_refused = False
-        self._scroll_sale_list_to_top()
+        self._sale_cartridge_lost = False
+        reopened_here = False
+        from_bottom = self._start_sale_search(entry) > 0
         while True:
-            located = None if self._sale_drag_refused else self._find_sale_item_candidates(entry)
+            if self._sale_drag_refused:
+                located = None
+            elif from_bottom:
+                located = self._find_sale_item_candidates(entry, direction=1, settled=True)
+            else:
+                located = self._find_sale_item_candidates(entry)
+            if (
+                located is None
+                and from_bottom
+                and not sold_count
+                and not self._sale_drag_refused
+                and not getattr(self, "_last_sale_name_seen", False)
+            ):
+                # 有备案：最底往上没找到，再照旧从最上面往下找一遍
+                self._status("出售列表", f"{entry.item}：从最底往上没找到，改从最上面往下找")
+                self._scroll_sale_list_to_top()
+                from_bottom = False
+                continue
             if located is None and self._sale_drag_refused:
                 # Not "item missing": the list could not be moved, and every
                 # later item needs it too, so the sell stops as a failure.
+                # Going home and coming back finds the same window in the
+                # way (player v0.3.20 2026-11-17: 单独运行 went round for 23
+                # minutes), so it is not redone: the run ends saying why.
+                why = str(getattr(self.task, "drag_refused_why", "") or "游戏窗口不在最前面")
                 self._last_sale_unavailable = False
-                self._last_sale_reason = "游戏窗口不在最前面，无法拖动出售列表"
+                self._last_sale_reason = f"出售列表拖不动（{why}）"
                 self.task.log_warning(
-                    f"卖：{entry.item}需要拖动出售列表，但游戏窗口不在最前面，停止出售。",
+                    f"卖：{entry.item}要拖动出售列表才找得到，但拖不动：{why}。"
+                    "停止出售，请让游戏留在最前面、不要被其他窗口盖住后再跑一次。",
                     notify=True,
                 )
+                no_redo = getattr(self.task, "no_redo", None)
+                if callable(no_redo):
+                    no_redo(f"卖：出售列表拖不动（{why}）")
                 return False
             if located is None:
                 if sold_count and self._last_sale_page_empty:
@@ -602,6 +1008,22 @@ class SellFlowMixin:
                         f"已出售{sold_count}组，继续下一项。"
                     )
                     return True
+                if self._earlier_clear_all_went_through(entry):
+                    return True
+                if not getattr(self, "_last_sale_name_seen", False) and (
+                    self._reopen_sale_cartridge(entry)
+                ):
+                    # The list read without this name marks the item
+                    # unavailable (_locate_sale_items), so that flag must not
+                    # gate the re-open: it did, and the re-open of v0.4.16
+                    # never ran after a real read (found 2026-11-25).
+                    # 有备案：清单可能只载入了「食物」，切别的卡带再切回来后重找一遍
+                    from_bottom = self._start_sale_search(entry) > 0
+                    wrong_cards.clear()
+                    reopened_here = True
+                    continue
+                if getattr(self, "_sale_cartridge_lost", False):
+                    return False  # skipped with the reason the re-open gave
                 if not self._last_sale_unavailable:
                     self.task.log_warning(
                         f"卖：{entry.item}商品名与左侧120%局部定位失败："
@@ -613,9 +1035,25 @@ class SellFlowMixin:
                     self._last_sale_reason = (
                         f"{UNCONFIRMED_MARKER_REASON}：{self._last_sale_reason or '未知原因'}"
                     )
+                if reopened_here:
+                    self._last_sale_reason += "（已切别的卡带再切回来重找过）"
                 return False
 
             candidates, frame = located
+            candidates = [
+                item
+                for item in candidates
+                if not self._near_any_point(item.center, wrong_cards, frame.shape)
+            ]
+            if not candidates:
+                self.task.log_warning(
+                    f"卖：{entry.item}可见的卡片点开都是别的商品，跳过此项。"
+                )
+                if sold_count:
+                    return True
+                self._last_sale_unavailable = True
+                self._last_sale_reason = "点开的出售窗口是别的商品"
+                return False
             candidate = candidates[0]
             if not self._candidate_unmoved(candidate, frame):
                 settle_retries += 1
@@ -632,12 +1070,25 @@ class SellFlowMixin:
                 previous_owned=previous_owned,
             )
             if outcome is None:
-                return False
+                if not self._sale_dialog_rejected:
+                    return False
+                # Nothing was sold: the dialog title was another item's.  Close
+                # it and try the next card with the name instead of stopping.
+                if self._sale_dialog_shown() and not self._close_sale_dialog():
+                    self.task.log_warning(f"卖：{entry.item}点到别的商品，弹窗无法关闭，停止出售。")
+                    return False
+                self._sale_dialog_rejected = False
+                wrong_cards.append(candidate.center)
+                self.task.log_info(
+                    f"卖：{entry.item}点到别的商品{candidate.center}，已关闭弹窗，试下一张卡片。"
+                )
+                continue
             owned, sold = outcome
             if not sold:
                 return True
             sold_count += 1
             previous_owned = owned
+            wrong_cards.clear()
             if getattr(self, "_reserve_reached", False):
                 # The slider sold down to the reserve: this item is done.
                 self._status("出售完成确认", f"{entry.item}:已出售{sold_count}组，留到保留量")
@@ -656,6 +1107,23 @@ class SellFlowMixin:
                 # unit at a time for hours.
                 self.task.log_info(f"卖：出售保险开启，{entry.item}只出售一次。")
                 return True
+            if from_bottom:
+                # More of this item to sell, and the sale put the list back at
+                # the top: down to the bottom again (only now, when the item is
+                # not done: live 2026-11-10 the drags ran after the last sale).
+                self._start_sale_search(entry)
+
+    @staticmethod
+    def _near_any_point(
+        point: tuple[int, int],
+        others: list[tuple[int, int]],
+        frame_shape: tuple[int, ...],
+    ) -> bool:
+        height, width = frame_shape[:2]
+        reach_x, reach_y = width * 0.02, height * 0.02
+        return any(
+            abs(point[0] - x) <= reach_x and abs(point[1] - y) <= reach_y for x, y in others
+        )
 
     def _sell_one_candidate(
         self,
@@ -669,6 +1137,7 @@ class SellFlowMixin:
 
         before_signature = self._sale_name_signature(entry, frame)
         before_toast_id = self._sale_toast_id(frame)
+        before_gold = self._settled_gold(frame)
         known_toast_id = self._last_sale_toast_id
         if known_toast_id is not None:
             before_toast_id = max(before_toast_id or 0, known_toast_id)
@@ -719,7 +1188,19 @@ class SellFlowMixin:
             f"卖：{entry.item}出售弹窗记录库存{owned}个，当前组可购买{available}个。"
         )
         self._reserve_reached = False
-        if entry.reserve and owned <= entry.reserve + self._reserve_slack(entry.reserve):
+        counting = getattr(self, "_contract_counting", None)
+        if counting is not None:
+            # Counting the books before the plan: MAX must select what was
+            # read as owned, then the dialog is closed without selling.
+            verified = self._owned_matches_sale_max(entry, owned, available)
+            if not self._close_sale_dialog():  # 有备案：✕按两次，再按 Esc
+                self.task.log_warning(f"卖：{entry.item}出售弹窗关闭失败，停止出售。")
+                return None
+            if verified:
+                counting[entry.item] = owned
+                self.task.log_info(f"卖：{entry.item}数到{owned}本。")
+            return owned, False
+        if entry.reserve and owned <= self._kept_range(entry)[1]:
             # Within the slack the slider would sell one at a time, over and
             # over (live 2026-10-07: 10137 -> 10136 -> 10135 ... of 兽肉).
             self.task.log_info(
@@ -729,6 +1210,19 @@ class SellFlowMixin:
                 self.task.log_warning(f"卖：{entry.item}出售弹窗关闭失败，停止出售。")
                 return None
             return owned, False
+        if (
+            entry.expect_owned is not None
+            and previous_owned is None
+            and owned != entry.expect_owned
+        ):
+            self.task.log_warning(
+                f"卖：{entry.item}现在是{owned}本，和刚才数到的{entry.expect_owned}本不一样，"
+                "为了不卖错，这次不卖它。"
+            )
+            self._close_sale_dialog()
+            self._last_sale_unavailable = True
+            self._last_sale_reason = "数量和刚才数到的不一样"
+            return None
         if not self._choose_sale_quantity(entry, owned, available):
             return None
         expected_selected = None
@@ -746,10 +1240,54 @@ class SellFlowMixin:
                 f"当前组上限{available}），停止确认。"
             )
             return None
+        if entry.asset:
+            # Last check before the press: never leave fewer than may be kept.
+            chosen = getattr(self, "_last_selected_sale_quantity", None)
+            lowest = self._kept_range(entry)[0]
+            if chosen is None or owned - chosen < lowest:
+                self.task.log_warning(
+                    f"卖：{entry.item}已选{chosen}个会剩不到{lowest}个，不出售。"
+                )
+                self._close_sale_dialog()
+                return None
+        one_unit_items = self._sale_one_unit_items()
+        if self._sale_look_only() or (one_unit_items and entry.item not in one_unit_items):
+            chosen = getattr(self, "_last_selected_sale_quantity", None)
+            self.task.log_info(
+                f"卖：【只看不卖】{entry.item}拥有{owned}个，已选{chosen}个，"
+                f"会剩{owned - chosen if chosen is not None else '?'}个；不按出售，关闭弹窗。"
+            )
+            self._status("只看不卖", f"{entry.item}:拥有{owned} 已选{chosen}")
+            if not self._close_sale_dialog():  # 有备案：✕按两次，再按 Esc
+                self.task.log_warning(f"卖：{entry.item}出售弹窗关闭失败，停止出售。")
+                return None
+            return owned, False
+        if one_unit_items:
+            # Developer test: the amount above was chosen and checked the real
+            # way, then only ONE is sold, once.
+            only_one = False
+            for _press in range(2):  # a dropped MIN press is pressed once more
+                self.task.operate_click(*SALE_ONE_UNIT_POINT, after_sleep=0.5)  # 不用确认：读回
+                if self._wait_selected_sale_quantity(1):
+                    only_one = True
+                    break
+            if not only_one:
+                self.task.log_warning(
+                    f"卖：【只卖1个的测试】{entry.item}按MIN后没读到已选1个，不出售。"
+                )
+                self._close_sale_dialog()
+                return None
+            self.task.log_info(
+                f"卖：【只卖1个的测试】{entry.item}拥有{owned}个，只出售1个。"
+            )
         self.task.operate_click(*SALE_CONFIRM_POINT, after_sleep=0.5)
+        if one_unit_items:
+            self._reserve_reached = True  # one unit, once: never loop on this item
         # MAX of a group that covers everything owned leaves nothing to sell;
         # searching the list for more cost ~25 s of drags (live 2026-09-27).
-        self._last_sale_cleared = expected_selected == available and available >= owned > 0
+        self._last_sale_cleared = (
+            not one_unit_items and expected_selected == available and available >= owned > 0
+        )
         self.task.log_info(
             f"卖：{entry.item}已点击出售，本组最大可出售{available}个，等待交易完成。"
         )
@@ -762,10 +1300,18 @@ class SellFlowMixin:
             owned=owned,
             selected=selected_quantity,
             name_box=getattr(candidate, "name_box", None),
+            before_gold=before_gold,
         ):
             # The sale may still have gone through (a partial sale leaves the
             # card in place); the retry's dialog count settles it.
             self._unconfirmed_sale = (entry.item, owned, selected_quantity)
+            if self._last_sale_cleared and getattr(
+                self, "_sale_dialog_closed_after_press", False
+            ):
+                # Everything owned was chosen and the dialog went away after
+                # 出售: if it went through, the card is gone and the retry
+                # finds no dialog to read; the empty list settles it instead.
+                self._unconfirmed_clear_all = (entry.item, selected_quantity)
             return None
         confirmed = getattr(self, "_confirmed_sale_quantity", None)
         trade_detail.note_sale(
@@ -776,6 +1322,34 @@ class SellFlowMixin:
             else getattr(self, "_last_selected_sale_quantity", None),
         )
         return owned, True
+
+    @staticmethod
+    def _sale_look_only() -> bool:
+        """Developer test switch: do everything but the 出售 press.
+
+        Leo 2026-11-10 「測試不要賣我的東西喔」.  Set only from a test shell
+        (YES_BD2_SELL_LOOK_ONLY=1); it can only stop a sale, never cause one.
+        """
+
+        return os.environ.get("YES_BD2_SELL_LOOK_ONLY", "") == "1"
+
+    @staticmethod
+    def _sale_one_unit_items() -> frozenset[str]:
+        """Developer test switch: really sell ONE unit of each named item.
+
+        Leo 2026-11-10 「史萊姆…你可以賣很小量」「你史萊姆測試用一隻一隻賣沒關係的」.
+        YES_BD2_SELL_ONE_UNIT=<item>[,<item>...] sells one unit of each named
+        item once and treats every other item as look only, so it can only make
+        a sale smaller, never bigger.
+        """
+
+        raw = os.environ.get("YES_BD2_SELL_ONE_UNIT", "")
+        return frozenset(part.strip() for part in raw.replace("，", ",").split(",") if part.strip())
+
+    def _sale_is_a_test(self) -> bool:
+        """A look-only or one-unit run is not the day's real sale."""
+
+        return self._sale_look_only() or bool(self._sale_one_unit_items())
 
     @staticmethod
     def _in_sale_item_list(box, frame_shape) -> bool:
@@ -800,19 +1374,27 @@ class SellFlowMixin:
         grey = cv2.cvtColor(crop[:, :, :3], cv2.COLOR_BGR2GRAY)
         return cv2.resize(grey, (96, 64), interpolation=cv2.INTER_AREA).astype(np.int16)
 
-    def _move_sale_list(self, direction: int) -> bool:
+    def _move_sale_list(self, direction: int, *, from_first_card: bool = False) -> bool:
         """Drag the list: direction < 0 shows lower items, > 0 higher ones.
 
-        The drag uses the real mouse, so it only happens with the game in
-        front (returns False otherwise).
+        ``from_first_card``: pressed in the left column of item cards instead
+        (the pull down on the first card, see SALE_LIST_PULL_X).  The drag
+        uses the real mouse, so it only happens with the game in front
+        (returns False otherwise).
         """
 
         frame = self.vision.capture()
         height, width = frame.shape[:2]
-        x = round(SALE_LIST_DRAG_X * width)
-        top = round(SALE_LIST_DRAG_TOP * height)
-        bottom = round(SALE_LIST_DRAG_BOTTOM * height)
-        start, end = ((x, bottom), (x, top)) if direction < 0 else ((x, top), (x, bottom))
+        if from_first_card and direction > 0:
+            x = round(SALE_LIST_PULL_X * width)
+            start = (x, round(SALE_LIST_PULL_FROM_Y * height))
+            end = (x, round(SALE_LIST_PULL_TO_Y * height))
+        else:
+            # The left column: every row of cards fills it first.
+            x = round((SALE_LIST_PULL_X if from_first_card else SALE_LIST_DRAG_X) * width)
+            top = round(SALE_LIST_DRAG_TOP * height)
+            bottom = round(SALE_LIST_DRAG_BOTTOM * height)
+            start, end = ((x, bottom), (x, top)) if direction < 0 else ((x, top), (x, bottom))
         if self.task.drag_client(
             start,
             end,
@@ -821,7 +1403,8 @@ class SellFlowMixin:
         ):
             return True
         self._sale_drag_refused = True
-        self._status("出售列表滚动", "游戏窗口不在最前面，未拖动列表")
+        why = str(getattr(self.task, "drag_refused_why", "") or "游戏窗口不在最前面")
+        self._status("出售列表滚动", f"未拖动列表：{why}")
         return False
 
     def _scroll_sale_list_to_top(self) -> None:
@@ -831,31 +1414,69 @@ class SellFlowMixin:
         2026-09-26: the next shop was searched from the bottom).
         """
 
-        for _attempt in range(SALE_LIST_TOP_ATTEMPTS):
-            before = self._sale_list_view()
-            if not self._move_sale_list(1):
-                return
-            if float(np.mean(np.abs(self._sale_list_view() - before))) < SALE_LIST_END_DIFF:
+        self._scroll_sale_list_to_end(1, SALE_LIST_TOP_ATTEMPTS)
+
+    def _drag_sale_list(self, direction: int) -> float | None:
+        """Drag the list once; how much it moved (None: the drag was refused).
+
+        The usual drag stays first (it works for nearly every player, Leo
+        2026-11-15).  When it did not move the list at all, it is made once
+        more from the first item card: the usual spot can be empty space, in
+        a shop of a few cards (葡萄 never shown, player v0.3.16 2026-11-15)
+        or in a row of two or three cards met half way down the list (咖啡豆
+        missed, Leo's 4K 2026-11-15).  Only both still means an end.
+        """
+
+        before = self._sale_list_view()
+        if not self._move_sale_list(direction):
+            return None
+        moved = float(np.mean(np.abs(self._sale_list_view() - before)))
+        if moved >= SALE_LIST_END_DIFF:
+            return moved
+        way = "下拉" if direction > 0 else "上拉"
+        self._status("出售列表滚动", f"{way}没动，改从第一列商品卡再拉一次")
+        before = self._sale_list_view()
+        if not self._move_sale_list(direction, from_first_card=True):
+            return None
+        moved = float(np.mean(np.abs(self._sale_list_view() - before)))
+        self._status("出售列表滚动", f"从第一列商品卡{way}，变化={moved:.1f}")
+        return moved
+
+    def _scroll_sale_list_to_end(self, direction: int, attempts: int) -> None:
+        """Drag without reading names until the list stops moving
+        (direction > 0: to the top, < 0: to the bottom)."""
+
+        for _attempt in range(attempts):
+            moved = self._drag_sale_list(direction)
+            if moved is None or moved < SALE_LIST_END_DIFF:
                 return
 
     def _find_sale_item_candidates(
-        self, entry: CalendarEntry
+        self, entry: CalendarEntry, direction: int = -1, settled: bool = False
     ) -> tuple[list[SaleItemCandidate], np.ndarray] | None:
-        """Look for the item on the current view, then scroll down the list.
+        """Look for the item on the current view, then scroll the list on
+        (direction < 0: down, > 0: up).
 
         The name only counts as absent once the list stops moving; a name that
         is on screen but fails the marker check stays a recognition failure.
+        ``settled``: the list was just dragged and has stopped, so one read
+        without the name is enough, as on every later page.
         """
 
-        located = self._wait_sale_item_candidates(entry)
+        if settled:
+            located = self._wait_sale_item_candidates(
+                entry, timeout=SALE_LIST_SCROLL_WAIT_TIMEOUT, empty_hits=1
+            )
+        else:
+            located = self._wait_sale_item_candidates(entry)
         if located is not None or self._last_sale_name_seen or not self._last_sale_ocr_output:
             return located
         for page in range(1, SALE_LIST_MAX_SCROLLS + 1):
-            before = self._sale_list_view()
-            if not self._move_sale_list(-1):
+            moved = self._drag_sale_list(direction)
+            if moved is None:
                 break
-            moved = float(np.mean(np.abs(self._sale_list_view() - before)))
-            self._status("出售列表滚动", f"{entry.item}：第{page}次，变化={moved:.1f}")
+            way = "往上" if direction > 0 else "往下"
+            self._status("出售列表滚动", f"{entry.item}：{way}第{page}次，变化={moved:.1f}")
             if moved < SALE_LIST_END_DIFF:
                 break
             # After a drag the list has settled: one read without the name is
@@ -907,6 +1528,69 @@ class SellFlowMixin:
         self._last_sale_page_empty = empty_name_hits >= empty_hits
         self._last_sale_reason = last_reason
         return None
+
+    def _is_another_goods_name(self, entry: CalendarEntry, normalized: str) -> bool:
+        """The card text names a different good, or could be one.
+
+        Player 2026-11-12 (v0.3.11): selling 巧克力, the card 巧克力鸡尾酒 held
+        the name and was clicked first; the dialog check then stopped the whole
+        sale.  A text counts as another good when it is exactly another good's
+        name, when the longest known name inside it is another good's
+        (巧克力鸡尾酒, 土豆汤 for 土豆), or when it is a cut piece of another,
+        longer name (巧克力鸡尾 for 巧克力).
+        """
+
+        if not normalized:
+            return False
+        try:
+            catalog = self._sale_title_catalog(entry)
+        except (AttributeError, OSError, ValueError):
+            return False
+        expected = self._normal(entry.item)
+        owners = catalog.get(normalized)
+        if owners:
+            return expected not in owners
+        own_names = [name for name, ids in catalog.items() if expected in ids]
+        own_inside = [name for name in own_names if name in normalized]
+        longest = 0
+        longest_owners: set[str] = set()
+        for name, ids in catalog.items():
+            if len(name) < 2:
+                continue
+            if (
+                own_inside
+                and expected not in ids
+                and any(own in name and own != name for own in own_inside)
+                and (
+                    SequenceMatcher(None, normalized, name).ratio()
+                    > max(SequenceMatcher(None, normalized, own).ratio() for own in own_inside)
+                    or (
+                        # One Chinese character off; a stray digit or mark
+                        # in front of this good's own name is noise, not that.
+                        len(normalized) == len(name)
+                        and [
+                            "\u4e00" <= a <= "\u9fff"
+                            for a, b in zip(normalized, name)
+                            if a != b
+                        ] == [True]
+                    )
+                )
+            ):
+                # One character of the longer name misread (巧克力鸡尾洒): the
+                # text is still closer to it than to this good.
+                return True
+            if name in normalized:
+                if len(name) > longest:
+                    longest, longest_owners = len(name), set(ids)
+                elif len(name) == longest:
+                    longest_owners |= ids
+            elif (
+                expected not in ids
+                and len(normalized) >= SALE_NAME_FRAGMENT_MIN_CHARS
+                and normalized in name
+            ):
+                return True
+        return bool(longest_owners) and expected not in longest_owners
 
     @staticmethod
     def _sale_name_matches(
@@ -995,7 +1679,17 @@ class SellFlowMixin:
             search_roi=search_roi,
             gray_frame=gray_frame,
         )
-        if not matches and ocr_boxes:
+        if matches and ocr_boxes:
+            # The digit-free template also fits ↑110% (player 2026-11-12:
+            # 巧克力鸡尾酒 ↑110% counted as ↑120%).  A badge the page OCR reads
+            # clearly as another rate needs the badge alone to read 120.
+            matches = tuple(
+                result
+                for result in matches
+                if not self._marker_reads_other_rate(result, ocr_boxes)
+                or self._badge_crop_reads_120(frame, result)
+            )
+        elif not matches and ocr_boxes:
             relaxed = replace(
                 SALE_120_PERCENT_MARKER_TEMPLATE,
                 min_pixel_score=SALE_MARKER_RELAXED_PIXEL_SCORE,
@@ -1076,6 +1770,19 @@ class SellFlowMixin:
                 # A clear read of another rate (116, 117…): not 120.
                 return False
         return False
+
+    @classmethod
+    def _marker_reads_other_rate(cls, result, ocr_boxes) -> bool:
+        """OCR over the badge reads a clear rate from 100 to 119 and no 120.
+
+        The arrow reads as a stray 1 or 4 (4117%), so the last three digits
+        are the rate; above 120 (4129) is a misread, not another rate.
+        """
+
+        digits = [value for value in cls._marker_digits(result, ocr_boxes) if value]
+        if any(SALE_MARKER_OCR_DIGITS in value for value in digits):
+            return False
+        return any(len(value) >= 3 and 100 <= int(value[-3:]) < 120 for value in digits)
 
     @classmethod
     def _marker_reads_120(cls, result, ocr_boxes) -> bool:
@@ -1218,6 +1925,8 @@ class SellFlowMixin:
                 text = str(getattr(box, "name", ""))
                 normalized = self._normal(text)
                 if self._sale_name_matches(normalized, normalized_names):
+                    if self._is_another_goods_name(entry, normalized):
+                        continue
                     name_boxes.append(box)
 
             if not name_boxes:
@@ -1391,7 +2100,8 @@ class SellFlowMixin:
 
         The card list can reflow after a sale.  Including all matching name
         boxes lets completion detection notice that a card disappeared even
-        when OCR temporarily misses one or more 120% markers.
+        when OCR temporarily misses one or more 120% markers.  Only boxes in
+        the item list count, as for the locator (SALE_ITEM_LIST_REGION).
         """
 
         names = (entry.item, *entry.aliases, *ITEM_ALIASES.get(entry.item, ()))
@@ -1399,9 +2109,18 @@ class SellFlowMixin:
         signature = []
         matching_boxes = []
         for box in self._sale_page_boxes(frame):
+            if not self._in_sale_item_list(box, frame.shape):
+                # The shop keeper's line above the list names the item too
+                # (「这里好像正在购入巧克力面包」) and OCR cuts it differently
+                # on every read; counted, two reads in a row never matched
+                # and a sale that went through was taken as failed (player
+                # v0.4.16 2026-11-25).  Only the cards say what was sold.
+                continue
             text = str(getattr(box, "name", ""))
             normalized = self._normal(text)
             if not self._sale_name_matches(normalized, normalized_names):
+                continue
+            if self._is_another_goods_name(entry, normalized):
                 continue
             matching_boxes.append(box)
         for box in self._deduplicate_ocr_boxes(matching_boxes):
@@ -1432,10 +2151,19 @@ class SellFlowMixin:
         owned: int | None = None,
         selected: int | None = None,
         name_box=None,
+        before_gold: int | None = None,
     ) -> bool:
         """Wait until the sale dialog closes and the page advances.
 
-        Three cues, any one confirms: the transaction toast; two consecutive
+        First, and fastest: the gold count at the top right higher than
+        before the press, on two reads in a row (it counts up, never down).
+        Only a sale raises it in the shop, and the small area reads in a few
+        hundredths of a second (Leo's own 2K run 2026-12-04: every sale
+        waited ~8 s on whole-page reads, ~3 s each, so the second card of
+        an item and leaving the shop came ~10 s late).  Gold unread: the
+        page cues below, as before.
+
+        Three page cues, any one confirms: the transaction toast; two consecutive
         post-sale OCR signatures that differ from the pre-sale page (the card
         moved or vanished); or, for a partial sale that leaves the card in
         place, the card's own stock number dropping below owned into the
@@ -1463,8 +2191,31 @@ class SellFlowMixin:
         stock_hits = 0
         last_stock: int | None = None
         stock_candidate: int | None = None
+        gold_hits = 0
+        last_gold: int | None = None
+        self._sale_dialog_closed_after_press = False
         while True:
             frame = self.vision.capture()
+            if before_gold is not None:
+                gold = self._sale_gold(frame)
+                if self._gold_shows_sale(before_gold, gold, last_gold):
+                    gold_hits += 1
+                    last_gold = gold
+                    if gold_hits >= SALE_COMPLETION_STABLE_HITS:
+                        # The game closes the dialog with the sale.
+                        self._sale_dialog_closed_after_press = True
+                        self._status(
+                            "出售完成确认",
+                            f"{entry.item}:金币{before_gold}→{gold}",
+                        )
+                        return True
+                    if monotonic() >= end_at:
+                        break
+                    # One more small read settles it: no page read meanwhile.
+                    self.task.sleep(SALE_COMPLETION_INTERVAL)
+                    continue
+                gold_hits = 0
+                last_gold = None
             if not dialog_closed:
                 # The dialog never reopens by itself, so once it is gone only
                 # the page needs reading.
@@ -1478,6 +2229,7 @@ class SellFlowMixin:
                 dialog_closed = (
                     "拥有" not in normalized_dialog and "可购买" not in normalized_dialog
                 )
+                self._sale_dialog_closed_after_press = dialog_closed
             if dialog_closed:
                 full_text = self._sale_page_text(frame)
                 normalized_full = self._normal(full_text)
@@ -1541,6 +2293,67 @@ class SellFlowMixin:
         )
         return False
 
+    def _sale_gold(self, frame: np.ndarray) -> int | None:
+        """The gold count at the shop's top right, None when unread.
+
+        A 「+N」 popup of the sale beside it is not the count: a box with the
+        plus is left out, and one that lost it is smaller than the count
+        (the larger number is kept).  Digits only, so 简中 and 繁中 alike.
+        """
+
+        try:
+            boxes = self.vision.ocr_boxes(frame, "出售金币", relative_roi=SALE_GOLD_REGION)
+        except (AttributeError, TypeError):
+            return None  # test stand-ins without a reader
+        values = []
+        for box in boxes or ():
+            text = re.sub(r"\s", "", str(getattr(box, "name", "")))
+            if not SALE_GOLD_PATTERN.fullmatch(text):
+                continue
+            values.append(int(re.sub(r"\D", "", text)))
+        gold = max(values) if values else None
+        self._status("出售金币", "-" if gold is None else str(gold))
+        return gold
+
+    def _settled_gold(self, frame: np.ndarray) -> int | None:
+        """The gold count before a sale, once it stands still; None if unread.
+
+        The count climbs for a few seconds after a sale (2K 2026-12-04:
+        219,579,631 -> 219,624,252 -> ... 220,686,807).  Taken while the last
+        sale's climb runs, that climb would pass for this sale's, so the
+        count must read the same twice in a row: on the list frame the card
+        was found on, then on a fresh one.  Not settled: the page cues only.
+        """
+
+        reads = [self._sale_gold(frame)]
+        if reads[0] is None:
+            return None
+
+        def still() -> bool:
+            reads.append(self._sale_gold(self.vision.capture()))
+            return reads[-1] is not None and reads[-1] == reads[-2]
+
+        if wait_for(
+            still,
+            SLOW_PC_GRACE_SECONDS,
+            sleep=self.task.sleep,
+            poll=SALE_OCR_INTERVAL,
+            clock=monotonic,
+        ):
+            return reads[-1]
+        return None
+
+    @staticmethod
+    def _gold_shows_sale(before: int, gold: int | None, last: int | None) -> bool:
+        """Gold above the count before the press, and not below the last read.
+
+        A read with one digit too many (219483995 -> 2194839950) is no sale.
+        """
+
+        if gold is None or gold <= before or _with_one_extra_digit(gold, before):
+            return False
+        return last is None or gold >= last
+
     @staticmethod
     def _stock_shows_sale(owned: int, stock: int | None, lowest_left: int) -> bool:
         """The card's stock is lower than before, by no more than was chosen.
@@ -1553,6 +2366,37 @@ class SellFlowMixin:
             return False
         return not _with_one_extra_digit(owned, stock)
 
+    def _earlier_clear_all_went_through(self, entry: CalendarEntry) -> bool:
+        """An unconfirmed sale of everything owned, and now the item is gone.
+
+        Player v0.4.16 2026-11-25: 巧克力面包 400 of 400 sold, the tool missed
+        the result, and the retry searched the list up and down for a card
+        that no longer existed, then left the item as 「未出售」.  The dialog closed after 出售 and the whole list, read to its end,
+        has no card with the name: the earlier press sold it all.
+        """
+
+        pending = getattr(self, "_unconfirmed_clear_all", None)
+        if not pending or pending[0] != entry.item:
+            return False
+        if (
+            getattr(self, "_last_sale_name_seen", False)
+            or not getattr(self, "_last_sale_ocr_output", False)
+            or getattr(self, "_sale_drag_refused", False)
+        ):
+            return False  # the list was not read: absence proves nothing
+        self._unconfirmed_clear_all = None
+        self._unconfirmed_sale = None
+        _, selected = pending
+        self._last_sale_unavailable = False
+        self._last_sale_reason = ""
+        self._status("出售完成确认", f"{entry.item}:重试时清单里已没有这项")
+        self.task.log_info(
+            f"卖：{entry.item}重试时整个出售清单都找不到它了，"
+            f"上次按出售已全部卖出{f'（{selected}个）' if selected else ''}，记入报表，继续下一项。"
+        )
+        trade_detail.note_sale(self, entry.item, selected)
+        return True
+
     def _settle_unconfirmed_sale(self, entry: CalendarEntry, owned: int) -> None:
         """Count an earlier unconfirmed sale once the dialog shows fewer owned.
 
@@ -1564,6 +2408,7 @@ class SellFlowMixin:
         if not pending or pending[0] != entry.item:
             return
         self._unconfirmed_sale = None
+        self._unconfirmed_clear_all = None
         _, owned_before, selected = pending
         if owned_before is None or owned >= owned_before:
             self.task.log_info(
@@ -1710,10 +2555,7 @@ class SellFlowMixin:
     def _sale_title_catalog(self, entry: CalendarEntry) -> dict[str, set[str]]:
         if self._sale_title_catalog_cache is not None:
             return self._sale_title_catalog_cache
-        bundled = parse_calendar_payload(
-            (CALENDAR_DIR / "price_calendar.v1.json").read_text(encoding="utf-8")
-        )
-        entries = [item for items in bundled.days.values() for item in items]
+        entries = every_bundled_entry()
         entries.extend(CalendarEntry(item, "") for item in ITEM_ALIASES)
         entries.extend(self._sale_title_entries)
         entries.append(entry)
@@ -1891,7 +2733,8 @@ class SellFlowMixin:
     def _choose_sale_quantity(
         self, entry: CalendarEntry, owned: int, available: int | None = None
     ) -> bool:
-        if entry.reserve > 0:
+        if entry.reserve > 0 or entry.asset:
+            # An asset sold completely (keep 0) still has its count checked.
             if not self._owned_matches_sale_max(entry, owned, available):
                 return False
             if available is not None and owned - available >= entry.reserve:
@@ -1904,7 +2747,9 @@ class SellFlowMixin:
                     f"还保留{owned - available}个（目标至少{entry.reserve}个）。"
                 )
                 return True
-            return self._choose_reserved_quantity(entry, owned, available)
+            # MAX is selected now (the count check pressed it and read it back).
+            most = min(owned, available) if available else owned
+            return self._choose_reserved_quantity(entry, owned, available, selected_now=most)
         if bool(self.task.config.get("出售保险", False)):
             self.task.operate_click(*SALE_MIN_POINT, after_sleep=0.5)
         else:
@@ -1935,8 +2780,40 @@ class SellFlowMixin:
         )
         return False
 
+    def _step_to_quantity(self, selected: int, target: int) -> int | None:
+        """Press -10/+10 and −/+ until ``target`` is selected; what is selected
+        afterwards (read back), or None when it cannot be read.
+
+        The slider's pixels cannot hit every count; 招募契约书 are sold by exact
+        counts (Leo 2026-11-10), and a slime slider a few off is corrected the
+        same way.  Only for the last few (SALE_STEP_MAX_DELTA).
+        """
+
+        for _round in range(SALE_STEP_ROUNDS):
+            delta = target - selected
+            if delta == 0 or abs(delta) > SALE_STEP_MAX_DELTA:
+                break
+            tens, ones = divmod(abs(delta), 10)
+            ten = SALE_PLUS_TEN_POINT if delta > 0 else SALE_MINUS_TEN_POINT
+            one = SALE_PLUS_ONE_POINT if delta > 0 else SALE_MINUS_ONE_POINT
+            # The presses are not confirmed one by one: the amount is read
+            # back below and the difference pressed again (SALE_STEP_ROUNDS).
+            for _press in range(tens):
+                self.task.operate_click(*ten, after_sleep=0.2)  # 不用确认：按完读回已选数量
+            for _press in range(ones):
+                self.task.operate_click(*one, after_sleep=0.2)  # 不用确认：按完读回已选数量
+            read = self._read_selected_quantity()
+            if read is None:
+                return None
+            selected = read
+        return selected
+
     def _choose_reserved_quantity(
-        self, entry: CalendarEntry, owned: int, available: int | None = None
+        self,
+        entry: CalendarEntry,
+        owned: int,
+        available: int | None = None,
+        selected_now: int | None = None,
     ) -> bool:
         """Sell all but about ``entry.reserve``, never keeping fewer.
 
@@ -1944,14 +2821,15 @@ class SellFlowMixin:
         2000: 39879 were sold and 366 kept, Leo 2026-10-05).  The selected
         count is read back after each click and the next click corrected
         from the clicks so far, until the kept amount lies in
-        [reserve, reserve + slack]; otherwise nothing is sold.
+        [reserve, reserve + slack] (or the entry's own keep_low..keep_high);
+        otherwise nothing is sold.
         """
 
         reserve = entry.reserve
-        slack = self._reserve_slack(reserve)
-        if owned <= reserve:
+        low, high = self._kept_range(entry)
+        if owned <= low:
             return False
-        target = max(1, owned - reserve - slack // 2)  # amount to sell
+        target = max(1, owned - (low + high) // 2)  # amount to sell
         left, top, right, bottom = SALE_SLIDER_REGION
         y = (top + bottom) / 2
         # (x, selected) pairs; the right end sells the whole group.
@@ -1959,6 +2837,24 @@ class SellFlowMixin:
         observed: list[tuple[float, int]] = [(right, most)]
         x = left + (right - left) * max(0.0, min(1.0, (target - 1) / max(1, most - 1)))
         self._status("出售保留量", f"{entry.item}:约{reserve}")
+
+        def stepped_into_range(selected: int) -> bool:
+            """A few off: the dialog's ± buttons finish it exactly."""
+            if abs(target - selected) > SALE_STEP_MAX_DELTA:
+                return False
+            after = self._step_to_quantity(selected, target)
+            if after is None or not low <= owned - after <= high:
+                return False
+            self.task.log_info(
+                f"卖：{entry.item}拥有{owned}个，用加减按钮选到出售{after}个，"
+                f"保留{owned - after}个（目标{reserve}个，{low}～{high}都算对）。"
+            )
+            self._status("出售已选数量", f"{after}（保留{owned - after}）")
+            self._reserve_reached = True
+            return True
+
+        if selected_now is not None and stepped_into_range(selected_now):
+            return True
         for attempt in range(1, SALE_RESERVE_ADJUST_ATTEMPTS + 1):
             self.task.operate_click(x, y, after_sleep=0.4)
             selected = self._read_selected_quantity()
@@ -1967,10 +2863,12 @@ class SellFlowMixin:
                 return False
             kept = owned - selected
             self._status("出售已选数量", f"{selected}（保留{kept}）")
-            if reserve <= kept <= reserve + slack:
+            if not low <= kept <= high and stepped_into_range(selected):
+                return True
+            if low <= kept <= high:
                 self.task.log_info(
                     f"卖：{entry.item}拥有{owned}个，选择出售{selected}个，"
-                    f"保留{kept}个（目标至少{reserve}个）。"
+                    f"保留{kept}个（目标{reserve}个，{low}～{high}都算对）。"
                 )
                 self._reserve_reached = True
                 return True
@@ -1981,15 +2879,15 @@ class SellFlowMixin:
             )
         # Not within the slack: the click that kept the least, still at
         # least the reserve, is good enough (keeping more is safe).
-        safe = [(x_, s_) for x_, s_ in observed[1:] if owned - s_ >= reserve]
+        safe = [(x_, s_) for x_, s_ in observed[1:] if owned - s_ >= low]
         if safe:
             best_x, _best = max(safe, key=lambda point: point[1])
             self.task.operate_click(best_x, y, after_sleep=0.4)
             selected = self._read_selected_quantity()
-            if selected is not None and owned - selected >= reserve:
+            if selected is not None and owned - selected >= low:
                 self.task.log_info(
                     f"卖：{entry.item}拥有{owned}个，选择出售{selected}个，"
-                    f"保留{owned - selected}个（目标至少{reserve}个）。"
+                    f"保留{owned - selected}个（目标{reserve}个，比它多留一些）。"
                 )
                 self._reserve_reached = True
                 return True

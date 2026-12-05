@@ -12,26 +12,44 @@ from ok.util.file import get_relative_path
 from qfluentwidgets import FluentIcon
 
 from src.tasks import problem_report, run_report
-from src.tasks.BaseBD2Task import BaseBD2Task
+from src.tasks.BaseBD2Task import BaseBD2Task, stuck_reason
 from src.tasks.map_trade import trade_detail
-from src.tasks.map_trade.models import OPTIONAL_COOKING_RECIPES
+from src.tasks.map_trade.asset_keep import (
+    CONTRACT_KEEP_KEY,
+    SELL_CONTRACTS_KEY,
+    SELL_SLIMES_KEY,
+    SLIME_KEEP_KEYS,
+)
+from src.tasks.map_trade.models import (
+    EXTRA_COOKING_FIRST_SIX,
+    EXTRA_COOKING_KEY,
+    EXTRA_COOKING_RECIPES,
+    OPTIONAL_COOKING_RECIPES,
+)
 from src.tasks.map_trade.navigator import Navigator
 from src.tasks.map_trade.phase_ledger import ONLY_INCOMPLETE_KEY, PhaseDeferred, PhaseLedger
 from src.tasks.map_trade.progress import ProgressStore
 from src.tasks.map_trade.sale_days import (
+    OLD_TABLE,
+    SALE_TABLE_KEY,
     bundled_sale_days,
+    carry_checklists_over,
     day_items,
     describe_entry,
+    every_sale_day,
     sale_day_key,
+    table_for,
 )
+from src.tasks.map_trade.trade_place import DEFAULT_TRADE_PLACE, TRADE_PLACE_KEY, TRADE_PLACES
 from src.tasks.map_trade.trader import Trader
+from src.tasks.map_trade.trader_constants import split_items
 from src.tasks.map_trade.trader_cooking import (
     MAIN_COOKING_RECIPES,
     PRACTICE_COOKING_DEFAULT,
     PRACTICE_COOKING_KEY,
 )
 from src.tasks.map_trade.vision import Vision
-from src.utils.frozen_screen import FROZEN_SCREEN_SECONDS, FrozenScreen, FrozenWatch
+from src.utils.frozen_screen import FrozenScreen, FrozenWatch
 from src.utils.wait_limits import LOADING_MAX_SECONDS
 
 LEGACY_VISION_THRESHOLD_KEY = "跑图跑商识图阈值"
@@ -40,6 +58,9 @@ TRADE_VISION_THRESHOLD_KEY = "跑商识图阈值"
 TRADE_OCR_THRESHOLD_KEY = "跑商 OCR 阈值"
 MAP_VISION_THRESHOLD_KEY = "跑图识图阈值"
 MAP_OCR_THRESHOLD_KEY = "跑图 OCR 阈值"
+# How much of a failed phase's reason the 状态 line carries; the 问题摘要
+# keeps the whole of it.
+STATUS_WHY_CHARS = 120
 
 def _config_path(name: str) -> Path:
     return Path(get_relative_path(Config.config_folder, f"{name}.json"))
@@ -63,6 +84,38 @@ def _trade_section_migration_values(legacy: dict) -> dict[str, bool]:
     if "卖" not in legacy and ({"执行跑商", "最高价出售"} & legacy.keys()):
         migrated["卖"] = trade_enabled and bool(legacy.get("最高价出售", True))
     return migrated
+
+
+# Hidden setting (ok-script hides "_" keys): the 额外料理 the saved ticks were
+# chosen from, so a dish added later starts ticked like the first ones did.
+EXTRA_COOKING_OPTIONS_KEY = "_额外料理选项"
+# 收藏清单 got striped 「有剩可取消」 cells and a video link (2026-11-19): players
+# who had the tool before are walked to it once after the update (Leo
+# 2026-11-19 「更新後提醒用戶去打開新的收藏清單」; src/ui/shell/new_setting_notice.py).
+FAVORITES_NOTICE_KEY = "_收藏清单更新提示"
+
+
+def _tick_new_extra_dishes(legacy: dict, config) -> None:
+    """Tick the 额外料理 added since the player's settings were saved.
+
+    The setting stores the TICKED dishes, so 三文鱼芥末寿司 (Leo's sheet of
+    2026-11-19) would read as switched off for everyone who saved the first
+    six and never be cooked.  Once per added dish: a dish the player
+    unticked stays unticked, and a dish unticked after this stays so.
+    """
+
+    known = legacy.get(EXTRA_COOKING_OPTIONS_KEY)
+    if not isinstance(known, list):
+        known = list(EXTRA_COOKING_FIRST_SIX) if EXTRA_COOKING_KEY in legacy else None
+    saved = legacy.get(EXTRA_COOKING_KEY)
+    if known is not None and isinstance(saved, (list, str)):
+        raw = saved if isinstance(saved, str) else tuple(saved)
+        # The saved order is the order the player ticked them = the cooking
+        # order (2026-12-01): kept, the newly added dishes go at the end.
+        ticked = [dish for dish in split_items(raw) if dish in EXTRA_COOKING_RECIPES]
+        ticked += [dish for dish in EXTRA_COOKING_RECIPES if dish not in known]
+        config[EXTRA_COOKING_KEY] = list(dict.fromkeys(ticked))
+    config[EXTRA_COOKING_OPTIONS_KEY] = list(EXTRA_COOKING_RECIPES)
 
 
 def _migrate_collection_config(legacy: dict) -> None:
@@ -126,9 +179,10 @@ class MapAutomationTaskBase(BaseBD2Task):
         held: list[str] = []
         # Home was not reached after a failed phase: nothing more is tried.
         stranded = False
-        # bd2 会话 2026-10-22: 料理 failed (no cooking skill) but the
-        # summary gave 卖's last line as the reason; the first failed
-        # phase's own reason is kept for it.
+        # Why the first failed phase failed, for the 状态 line (and the
+        # batch summary's ``_why``: bd2 会话 2026-10-22, 料理 failed but the
+        # summary gave 卖's last line as the reason).
+        first_why = ""
         self._why = ""
         self.info_set("状态", f"{self.task_log_name}启动。")
         try:
@@ -167,7 +221,8 @@ class MapAutomationTaskBase(BaseBD2Task):
                         (completed if success else failed).append(name)
                     if not success:
                         message = message or self._last_warning_since(phase_since)
-                        self._why = self._why or (f"{name}：{message}" if message else name)
+                        if message and not first_why:
+                            first_why = message if len(phases) == 1 else f"{name}：{message}"
                         self._note_phase_problem("fail", f"{name}：{message}" if message else name)
                         self._save_diagnostic(f"{self.diagnostic_prefix}_{name}_failed")
                 except (TaskDisabledException, FinishedException):
@@ -177,19 +232,18 @@ class MapAutomationTaskBase(BaseBD2Task):
                     # error it gave the 问题摘要 「买：」 with no reason, and the
                     # fired watch failed every later phase (a player's 1080p
                     # run, 2026-10-16).  Say why, start the watch over, go on.
-                    why = str(exc) or (
-                        f"画面 {FROZEN_SCREEN_SECONDS:.0f} 秒没有变化（点了没反应或认不出画面）"
-                    )
+                    why = stuck_reason(self, exc)
                     if getattr(self, "_frozen_watch", None) is not None:
                         self._frozen_watch = FrozenWatch()
                     failed.append(name)
-                    self._why = self._why or f"{name}：{why}"
+                    first_why = first_why or f"{name}：{why}"
                     self._note_phase_problem("fail", f"{name}：{why}")
                     self.log_warning(f"{name}：{why}。")
                     self._save_diagnostic(f"{self.diagnostic_prefix}_{name}_frozen")
                 except Exception as exc:
                     failed.append(name)
-                    self._why = self._why or f"{name}：{exc}"
+                    # No code text on the 状态 line; the 问题摘要 keeps it.
+                    first_why = first_why or f"{name}出了程序错误（详情见问题摘要）"
                     self._note_phase_problem("error", f"{name}：{exc}")
                     self.log_error(f"{self.task_log_name}子流程失败：{name}。", exc)
                     self._save_diagnostic(f"{self.diagnostic_prefix}_{name}_error")
@@ -215,7 +269,21 @@ class MapAutomationTaskBase(BaseBD2Task):
         self.info_set("失败", "、".join(failed) or "-")
         self.info_set("跳过", "、".join(skipped) or "-")
         if failed:
-            self.info_set("状态", f"{self.task_log_name}部分流程未完成。")
+            # With the reason: 「跑图部分流程未完成。」 alone was all a player
+            # saw (Leo 2026-11-20 「傳送門沒開 要說」); the run log row and a
+            # batch's summary show this line.
+            if not first_why and "返回章节主页" in failed:
+                first_why = "做完后回不到章节主页"
+            self._why = first_why
+            why = " ".join(first_why.split()).rstrip("。.；;")
+            if len(why) > STATUS_WHY_CHARS:
+                why = why[: STATUS_WHY_CHARS - 1] + "…"
+            self.info_set(
+                "状态",
+                f"{self.task_log_name}部分流程未完成：{why}。"
+                if why
+                else f"{self.task_log_name}部分流程未完成。",
+            )
             return False
         if held:
             # Not 「所有已开启流程完成」: something the player turned on was not
@@ -251,9 +319,7 @@ class MapAutomationTaskBase(BaseBD2Task):
             # (a player's v0.2.27 run logged it as 「返回章节主页异常。
             # Traceback」), and start the watch over, or the fired watch failed
             # the screenshot and the phase run again from home at once.
-            why = str(exc) or (
-                f"画面 {FROZEN_SCREEN_SECONDS:.0f} 秒没有变化（点了没反应或认不出画面）"
-            )
+            why = stuck_reason(self, exc)
             self.log_warning(f"{self.task_log_name}：返回章节主页时{why}，改用通用返回。")
             self._save_diagnostic(f"{self.diagnostic_prefix}_return_home_frozen")
             if getattr(self, "_frozen_watch", None) is not None:
@@ -267,6 +333,12 @@ class MapAutomationTaskBase(BaseBD2Task):
             return True
         self.log_warning(returned.message)
         self._save_diagnostic(f"{self.diagnostic_prefix}_return_home_error")
+        from src.tasks.recovery import note_navigator_changed_nothing
+
+        # Its presses changed nothing here: the generic way home goes on
+        # with H and Esc instead of the same presses (player v0.4.6
+        # 2026-11-20, 41 minutes on the 出售 page).
+        note_navigator_changed_nothing(self, navigator)
         return self._recover_home_after_trade()
 
     def _note_phase_problem(self, how: str, note: str) -> None:
@@ -356,11 +428,26 @@ class MapTradeTask(MapAutomationTaskBase):
                 "料理清单": list(MAIN_COOKING_RECIPES),
                 "5星料理": [],
                 PRACTICE_COOKING_KEY: PRACTICE_COOKING_DEFAULT,
+                # Cooked last, from the game's 2026-11-19 update on.
+                EXTRA_COOKING_KEY: list(EXTRA_COOKING_RECIPES),
+                EXTRA_COOKING_OPTIONS_KEY: list(EXTRA_COOKING_RECIPES),
+                FAVORITES_NOTICE_KEY: False,
                 # 收藏重建周期 and 出售保险 were removed from the settings (Leo,
                 # 2026-10-05: 「用處不大」); a saved value is dropped on load and
                 # the trader falls back to never rebuilding / selling MAX.
+                # Where to meet the merchant (Leo 2026-11-18): 广场 or 第一章;
+                # the other place is the way out when the picked one fails.
+                TRADE_PLACE_KEY: DEFAULT_TRADE_PLACE,
                 "买": True,
                 "卖": True,
+                # 史莱姆 are an account asset: off, and no keep amount, until
+                # the player says so (Leo 2026-11-10 「預設讓玩家自己填
+                # 就算打開介面 沒有填就當不賣」).
+                SELL_SLIMES_KEY: False,
+                **{key: "" for key in SLIME_KEEP_KEYS},
+                # 招募契约书 the same: off, and no number.
+                SELL_CONTRACTS_KEY: False,
+                CONTRACT_KEEP_KEY: "",
                 TRADE_VISION_THRESHOLD_KEY: 0.72,
                 TRADE_OCR_THRESHOLD_KEY: 0.20,
                 "加载页面等待秒数": LOADING_MAX_SECONDS,
@@ -375,14 +462,31 @@ class MapTradeTask(MapAutomationTaskBase):
                     "选中的料理一道都做不了时（还没学到食谱或材料不够），先做列表里第一道亮着的料理这么多份，"
                     "攒料理技能经验；每份花 2 个天赋神药。0 为不做。"
                 ),
+                EXTRA_COOKING_KEY: "2026-11-19 改版后开始出售的料理，排在最后制作；取消勾选的不做。",
                 "买": (
-                    "按每日08:00库存批次到梦幻广场的商人洛兹处砍价（进不了广场时改去第一章商人无聊收集狂大叔），"
+                    "按每日08:00库存批次到跑商地点选的商人处砍价（梦幻广场的洛兹或第一章的无聊收集狂大叔，"
+                    "选的地方进不去时改去另一处），"
                     "然后直接按「一键购买全部收藏」，买游戏里已收藏的商品。"
                 ),
                 "卖": (
                     "按每日23:00刷新后的日期，出售出售日历里当天已勾选的商品"
                     "（见下方每日出售清单）。"
                 ),
+                SELL_CONTRACTS_KEY: (
+                    "每月1号（↑120%）在剧情游戏卡1卖掉多出来的招募契约书；默认不卖。"
+                ),
+                CONTRACT_KEEP_KEY: (
+                    "至少要留到能招募几个5星角色（10本低一级可合成1本高一级，1本顶级招募1个5星）。"
+                    "先留顶级，再留高级，最后留普通；加起来不够就一本都不卖。空着=不卖，填0=全卖。"
+                ),
+                SELL_SLIMES_KEY: (
+                    "每月10号史莱姆涨到120%时，卖掉多出来的史莱姆。"
+                    "只卖填了保留数量的颜色；没填的不卖。"
+                ),
+                **{
+                    key: "这种史莱姆要留多少只；卖完剩下的数量会在这个数的-5%到+10%之间。不填就不卖。"
+                    for key in SLIME_KEEP_KEYS
+                },
                 TRADE_VISION_THRESHOLD_KEY: "商店、导航与料理模板的最低匹配可信度。",
                 TRADE_OCR_THRESHOLD_KEY: "商店文字和按钮识别的最低可信度。",
                 "加载页面等待秒数": "进入卡带或传送后等待加载完成的最长秒数。",
@@ -390,8 +494,16 @@ class MapTradeTask(MapAutomationTaskBase):
         )
         # One checklist per date of the bundled price table, all ticked by
         # default; unticked items are not sold that day (user, 2026-09-26).
+        # Two tables are bundled (the game's 2026-11-19 update): the one that
+        # sells now gives the options; a date only the other one has still
+        # gets its setting, so its saved ticks are not dropped as unknown.
         self._sale_day_keys = []
-        for day, entries in bundled_sale_days().items():
+        today = bundled_sale_days()
+        # Unreadable right now: no checklist at all (load_config keeps the
+        # saved ones), never an empty one that would read as "sell nothing".
+        sale_days = every_sale_day() if today else []
+        for day in sale_days:
+            entries = today.get(day, ())
             key = sale_day_key(day)
             self._sale_day_keys.append(key)
             self.default_config[key] = day_items(entries)
@@ -399,19 +511,34 @@ class MapTradeTask(MapAutomationTaskBase):
                 "、".join(describe_entry(entry) for entry in entries)
                 + "。取消勾选的物品当天不卖。"
             )
+        self.default_config[SALE_TABLE_KEY] = table_for()
         self.config_type.update(
             {
-                "制作料理": {"sub_configs": {True: ["料理清单", "5星料理", PRACTICE_COOKING_KEY]}},
+                "制作料理": {"sub_configs": {True: ["料理清单", "5星料理", EXTRA_COOKING_KEY, PRACTICE_COOKING_KEY]}},
                 PRACTICE_COOKING_KEY: {"min": 0, "max": 500, "step": 10},
+                TRADE_PLACE_KEY: {"type": "drop_down", "options": list(TRADE_PLACES)},
+                EXTRA_COOKING_KEY: {
+                    "type": "multi_selection",
+                    "options": list(EXTRA_COOKING_RECIPES),
+                },
                 "料理清单": {"type": "multi_selection", "options": list(MAIN_COOKING_RECIPES)},
                 "5星料理": {
                     "type": "multi_selection",
                     "options": list(OPTIONAL_COOKING_RECIPES),
                 },
-                "卖": {"sub_configs": {True: list(self._sale_day_keys)}},
+                "卖": {
+                    "sub_configs": {
+                        True: [*self._sale_day_keys, SELL_CONTRACTS_KEY, SELL_SLIMES_KEY]
+                    }
+                },
+                SELL_CONTRACTS_KEY: {"sub_configs": {True: [CONTRACT_KEEP_KEY]}},
+                SELL_SLIMES_KEY: {"sub_configs": {True: list(SLIME_KEEP_KEYS)}},
                 **{
-                    sale_day_key(day): {"type": "multi_selection", "options": day_items(entries)}
-                    for day, entries in bundled_sale_days().items()
+                    sale_day_key(day): {
+                        "type": "multi_selection",
+                        "options": day_items(today.get(day, ())),
+                    }
+                    for day in sale_days
                 },
                 TRADE_VISION_THRESHOLD_KEY: {"min": 0.50, "max": 0.95, "step": 0.01},
                 TRADE_OCR_THRESHOLD_KEY: {"min": 0.05, "max": 0.95, "step": 0.01},
@@ -430,6 +557,13 @@ class MapTradeTask(MapAutomationTaskBase):
         section_values = _trade_section_migration_values(legacy)
         _migrate_collection_config(legacy)
         super().load_config()
+        if legacy and SALE_TABLE_KEY not in legacy:
+            # Saved before there were two tables: its ticks fit the old one.
+            self.config[SALE_TABLE_KEY] = OLD_TABLE
+        carry_checklists_over(self.config)
+        _tick_new_extra_dishes(legacy, self.config)
+        if legacy and FAVORITES_NOTICE_KEY not in legacy:
+            self.config[FAVORITES_NOTICE_KEY] = True
         for key, value in section_values.items():
             self.config[key] = value
         key_map = {
@@ -452,14 +586,18 @@ class MapTradeTask(MapAutomationTaskBase):
         except FrozenScreen as exc:
             # str(exc): the exception itself is always true, so an empty
             # one logged 「买：。」 (player v0.2.13 2026-10-25).
-            why = str(exc) or (
-                f"画面 {FROZEN_SCREEN_SECONDS:.0f} 秒没有变化（点了没反应或认不出画面）"
-            )
+            why = stuck_reason(self, exc)
             self.log_warning(f"{name}：{why}。")
             if getattr(self, "_frozen_watch", None) is not None:
                 self._frozen_watch = FrozenWatch()
             result = False
         if bool(getattr(result, "success", result)):
+            return result
+        no_redo = str(getattr(self, "_no_redo_why", "") or "")
+        if no_redo:
+            # Home and back meets the same window in the way (player v0.3.20
+            # 2026-11-17: 卖 failed, went home, failed the same, round and round).
+            self.log_warning(f"{name}：没有成功（{no_redo}），回主页重来也一样，不再重来。")
             return result
         self.log_info(f"{name}：没有成功，回主页{again}。")
         if self._return_home_after_phases(navigator):
@@ -468,6 +606,7 @@ class MapTradeTask(MapAutomationTaskBase):
         return result
 
     def run(self):
+        self._no_redo_why = ""
         vision = Vision(self)
         navigator = Navigator(self, vision)
         progress = ProgressStore()

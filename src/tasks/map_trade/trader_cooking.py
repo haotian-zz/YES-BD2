@@ -11,16 +11,20 @@ from src.tasks.map_trade import trade_detail
 from src.tasks.map_trade.action_icons import (
     COOKING_ICON,
     SKILL_GROUP_CENTERS_REFERENCE,
-    selected_skill_group,
+    read_skill_group_waiting,
 )
 from src.tasks.map_trade.models import (
     COOKING_RECIPE_TEMPLATES,
     DEFAULT_COOKING_RECIPES,
+    EXTRA_COOKING_KEY,
+    EXTRA_COOKING_RECIPES,
     FINAL_COOKING_RECIPE,
     OPTIONAL_COOKING_RECIPES,
     MatchResult,
     TemplateSpec,
 )
+from src.tasks.map_trade.calendar import sale_price_calendar_date
+from src.tasks.map_trade.sale_days import NEXT_TABLE, table_for
 from src.tasks.map_trade.trader_constants import (
     COOK_SUBMENU_TEMPLATE,
     COOKING_BACK_POINT,
@@ -84,6 +88,19 @@ COOKING_RESULT_ROI = (
     660 / FHD_1080.width,
     575 / FHD_1080.height,
 )
+# 「製作中.. 6%」 under the chef-hat ring in the middle of a detail page while
+# a batch cooks (2K clone 2026-11-19 rec_141412 / rec_141418).
+COOKING_PROGRESS_ROI = (
+    820 / FHD_1080.width,
+    540 / FHD_1080.height,
+    1100 / FHD_1080.width,
+    650 / FHD_1080.height,
+)
+# A result bar stays on screen a few seconds (2K 2026-11-19: read at
+# 14:14:09.9, still there 12.6, gone by 18).  Past this since 开始, a bar
+# with the earlier count is the new one (a quick batch of the same size).
+COOKING_EARLIER_BAR_HOLD_SECONDS = 8.0
+COOKING_IN_PROGRESS_PATTERN = re.compile(r"[制製]作中|\d{1,3}\s*%")
 COOKING_BACK_ROI = (
     120 / FHD_1080.width,
     10 / FHD_1080.height,
@@ -129,6 +146,10 @@ COOKING_MAX_FIXED_POINT = (480, 588)
 # page) failed the whole phase; after this long with the pre-click screen
 # still read on 2 frames the same press is repeated once.
 COOKING_RECLICK_AFTER = 3.0
+# One batch makes 10000 at most (Leo 2026-11-10 「料理有一次做10000個的上限」):
+# a dish whose card is still bright after a batch is cooked again.  The screen
+# decides when to stop; this only ends a loop that should never happen.
+COOKING_BATCH_LIMIT = 60
 COOKING_RECLICK_HITS = 2
 COOKING_OWNED_PATTERN = re.compile(r"拥有\D{0,3}(\d+)")
 
@@ -192,6 +213,17 @@ COOKING_BACK_TEMPLATE = TemplateSpec(
 
 
 MAIN_COOKING_RECIPES = (*DEFAULT_COOKING_RECIPES, FINAL_COOKING_RECIPE)
+
+
+def _ticked_in_click_order(raw, known) -> tuple[str, ...]:
+    """The known dishes in ``raw``, in the order they were saved (= ticked).
+
+    A dish saved twice counts once, at its first place; names the game no
+    longer has are dropped.
+    """
+
+    values = split_items(raw if isinstance(raw, str) else tuple(raw or ()))
+    return tuple(dict.fromkeys(dish for dish in values if dish in known))
 
 
 
@@ -341,7 +373,11 @@ class CookingFlowMixin:
                     if outcome is CookingRecipeOutcome.COOKED:
                         cooked.append(recipe)
                         self._status("料理进度", f"已完成：{'、'.join(cooked)}")
-                        continue
+                        if self._cook_remaining_batches(recipe):
+                            continue
+                        self.task.log_warning(f"料理：{recipe} 接着再做时没完成，停止后续料理。")
+                        flow_success = False
+                        break
                     if outcome is CookingRecipeOutcome.UNAVAILABLE:
                         unavailable.append(recipe)
                         continue
@@ -376,24 +412,63 @@ class CookingFlowMixin:
                 self._status("料理状态", "失败")
         return flow_success
 
-    def _selected_cooking_recipes(self) -> tuple[str, ...]:
-        raw = self.task.config.get("5星料理", [])
-        values = (
-            split_items(raw)
-            if isinstance(raw, str)
-            else split_items(tuple(raw or ()))
+    def _cook_remaining_batches(self, recipe: str) -> bool:
+        """After a batch: cook the same dish again while its card stays bright.
+
+        One batch is 10000 at most, so plenty of ingredients leave the card
+        bright.  Grey (or gone from the list) ends it; False only when a
+        further batch failed halfway.
+        """
+
+        for batch in range(2, COOKING_BATCH_LIMIT + 1):
+            outcome = self._cook_one_recipe(recipe, again=True)
+            if outcome is CookingRecipeOutcome.COOKED:
+                self.task.log_info(f"料理：{recipe} 材料还够，已做第{batch}次。")
+                self._status("料理进度", f"{recipe} 第{batch}次")
+                continue
+            return outcome is not CookingRecipeOutcome.FAILED
+        self.task.log_warning(
+            f"料理：{recipe} 已连续做了{COOKING_BATCH_LIMIT}次图标还是亮的，先做下一道。"
         )
-        optional = tuple(recipe for recipe in OPTIONAL_COOKING_RECIPES if recipe in values)
+        return True
+
+    def _extra_cooking_recipes(self) -> tuple[str, ...]:
+        """额外料理 the player left ticked, once the 2026-11-19 update sells them.
+
+        Before that the old sale table still sells their ingredients (Leo
+        2026-11-10 「賣的部分先維持舊的直到19號」), so they are not cooked yet.
+        """
+
+        try:
+            sale_date = sale_price_calendar_date(self._current_market_time())
+        except AttributeError:
+            sale_date = None  # no run clock (a bare helper): today's date
+        if table_for(sale_date) != NEXT_TABLE:
+            return ()
+        # The setting's default ticks them all (a dish added later is ticked on
+        # load, MapTradeTask._tick_new_extra_dishes); a config without it cooks none.
+        return _ticked_in_click_order(
+            self.task.config.get(EXTRA_COOKING_KEY) or (), EXTRA_COOKING_RECIPES
+        )
+
+    def _selected_cooking_recipes(self) -> tuple[str, ...]:
+        # Each group is cooked in the order the player ticked its dishes (a
+        # player 2026-12-01 「按照自己点的顺序」, Leo 「按照分類 一樣最上面那塊先
+        # 只是可以在分類中微調」): the groups keep their order (regular dishes,
+        # 5 星料理, 街头烤鸡肉串 last, then 额外料理), only the dishes inside
+        # one move.  The page saves a ticked dish at the end of its list; the
+        # default lists and every list saved before are in the old order.
+        optional = _ticked_in_click_order(
+            self.task.config.get("5星料理", []), OPTIONAL_COOKING_RECIPES
+        )
         # Each regular dish can be unticked (review 2026-09-27: players keep
-        # different ingredients); the priority order and 街头烤鸡肉串 last stay.
+        # different ingredients); 街头烤鸡肉串 stays last.
         raw_main = self.task.config.get("料理清单", list(MAIN_COOKING_RECIPES))
-        if isinstance(raw_main, str):
-            chosen = set(split_items(raw_main))
-        else:
-            chosen = set(split_items(tuple(raw_main or ())))
-        main = tuple(recipe for recipe in DEFAULT_COOKING_RECIPES if recipe in chosen)
+        main = _ticked_in_click_order(raw_main, DEFAULT_COOKING_RECIPES)
+        chosen = _ticked_in_click_order(raw_main, MAIN_COOKING_RECIPES)
         final = (FINAL_COOKING_RECIPE,) if FINAL_COOKING_RECIPE in chosen else ()
-        return (*main, *optional, *final)
+        # 额外料理 have the lowest priority: after everything else.
+        return (*main, *optional, *final, *self._extra_cooking_recipes())
 
     def _enter_cooking_list(self) -> bool:
         arrived = self.navigator.go_to_trade_merchant()
@@ -445,10 +520,12 @@ class CookingFlowMixin:
         return False
 
     def _read_skill_group(self) -> int | None:
+        """The selected group on the field; an unclear read (a toast over the
+        buttons) is looked at again for a few seconds."""
         capture = getattr(self.vision, "capture", None)
         if not callable(capture):
             return None
-        return selected_skill_group(capture())
+        return read_skill_group_waiting(capture, self.task.sleep)
 
     def _restore_skill_group(self, *, stopped: bool = False, on_field: bool = True) -> None:
         """Back to the group the player had before cooking switched it."""
@@ -485,6 +562,12 @@ class CookingFlowMixin:
         self.task.operate_click(*point, after_sleep=0.0)  # 不用确认：下面读技能组确认
         self.task.sleep(COOKING_SKILL_GROUP_SWITCH_SETTLE_SECONDS)
         after = self._read_skill_group()
+        if after is not None and after != before:
+            # Read clearly as another group: the press was swallowed (or
+            # landed on a toast).  The group button is harmless: once more.
+            self.task.operate_click(*point, after_sleep=0.0)  # 不用确认：下面读技能组确认
+            self.task.sleep(COOKING_SKILL_GROUP_SWITCH_SETTLE_SECONDS)
+            after = self._read_skill_group()
         if after == before:
             self.task.log_info(f"料理：做完料理，技能组从第{now or '?'}组切回原本的第{before}组。")
         else:
@@ -525,6 +608,8 @@ class CookingFlowMixin:
     def _cook_one_recipe(
         self,
         recipe: str,
+        *,
+        again: bool = False,
     ) -> CookingRecipeOutcome:
         # Skipping a grey or absent recipe changes nothing on screen, so the
         # same list frame serves the next recipe: re-reading it for each one
@@ -578,7 +663,10 @@ class CookingFlowMixin:
             self.task.log_warning(f"料理：{recipe} 图标亮度状态不明确。")
             return CookingRecipeOutcome.FAILED
         if not enabled:
-            self.task.log_info(f"料理：{recipe} 列表图标变灰，跳过。")
+            if again:
+                self.task.log_info(f"料理：{recipe} 材料用完了（图标变灰），做下一道。")
+            else:
+                self.task.log_info(f"料理：{recipe} 列表图标变灰，跳过。")
             self._list_snapshot_cache = list_snapshot
             return CookingRecipeOutcome.UNAVAILABLE
         self._status(
@@ -623,6 +711,10 @@ class CookingFlowMixin:
             ),
         )
         self._owned_before = ready.owned
+        # The bar of the batch before stays a few seconds after it, also
+        # over the next batch's 制作中 (2K 2026-11-19: 「水果冰沙×10000」 of
+        # batch 1 was taken for batch 2, 返回 pressed while it cooked).
+        earlier_bar = self._cooking_result_bar(ready.frame, recipe, f"料理-{recipe}开始前结果条")
         self.vision.click_client(
             ready.start_match.center,
             ready.frame.shape,
@@ -633,7 +725,9 @@ class CookingFlowMixin:
             self._recover_cooking_list()
             return CookingRecipeOutcome.FAILED
         if not self._cooked_by_count(recipe) and (
-            self._wait_for_cooking_result(recipe, COOKING_COMPLETION_TIMEOUT) is None
+            self._wait_for_cooking_result(
+                recipe, COOKING_COMPLETION_TIMEOUT, earlier_bar=earlier_bar
+            ) is None
         ):
             self.task.log_warning(f"料理：{recipe} 制作超时，未确认结果条。")
             self._recover_cooking_list()
@@ -1011,33 +1105,103 @@ class CookingFlowMixin:
         self._last_cooking_result_text = f"{recipe}×{gain}"
         return True
 
-    def _wait_for_cooking_result(self, recipe: str, timeout: float):
-        end_at = monotonic() + max(0.0, timeout)
+    def _cooking_result_bar(self, frame, recipe: str, name: str) -> str:
+        """The result bar's text when it names ``recipe`` with a count, else ""."""
+        text = self.vision.ocr_text(
+            frame,
+            name,
+            relative_roi=COOKING_RESULT_ROI,
+            target_height=ocr_size.READ_HEIGHT,
+        )
+        # What OCR read, kept for the warning when nothing matched: since
+        # #582 the warning said only 「OCR=-」 (player v0.4.3 2026-11-19).
+        self._last_result_bar_raw = str(text or "").strip()
+        simplified = self.vision.simplify(text)
+        if (
+            _has_positive_quantity(simplified)
+            and _character_coverage(recipe, simplified) >= COOKING_TEXT_CHARACTER_COVERAGE
+        ):
+            return text
+        return ""
+
+    def _cooking_progress(self, frame, recipe: str) -> str:
+        """「製作中.. N%」 as read (normalized), "" when it does not show."""
+        text = normalize_text(
+            self.vision.simplify(
+                self.vision.ocr_text(
+                    frame,
+                    f"料理-{recipe}制作中",
+                    relative_roi=COOKING_PROGRESS_ROI,
+                    target_height=ocr_size.READ_HEIGHT,
+                )
+            )
+        )
+        return text if COOKING_IN_PROGRESS_PATTERN.search(text) else ""
+
+    def _cooking_in_progress(self, frame, recipe: str) -> bool:
+        """「製作中.. N%」 shows: this batch is still cooking."""
+        return bool(self._cooking_progress(frame, recipe))
+
+    def _wait_for_cooking_result(self, recipe: str, timeout: float, *, earlier_bar: str = ""):
+        """The result bar of the batch just started, with its detail page.
+
+        Two checks, either one keeps waiting (2K 2026-11-19, two 10000
+        batches): the bar is the one already on screen before 开始 (same
+        count, not gone since, at most COOKING_EARLIER_BAR_HOLD_SECONDS), or
+        「製作中」 still shows.  返回 does nothing while a batch cooks.
+        """
+        started = monotonic()
+        end_at = started + max(0.0, timeout)
         last_text = ""
         still = StillTimer()
+        earlier_count = trade_detail.result_quantity(earlier_bar, recipe) if earlier_bar else None
+        noted = set()
+        last_progress = ""
+        raw_bar = ""
         while True:
             frame = self.vision.capture()
             stuck = still.still_for(frame, monotonic()) >= STUCK_SECONDS
-            text = self.vision.ocr_text(
-                frame,
-                f"料理-{recipe}结果",
-                relative_roi=COOKING_RESULT_ROI,
-                target_height=ocr_size.READ_HEIGHT,
-            )
+            if stuck:
+                # A big batch cooks longer than STUCK_SECONDS and only the
+                # small 「製作中.. N%」 changes: the picture looks still
+                # (player v0.4.3 1080p 2026-11-19: 巧克力面包 given up after
+                # 10 s, 返回 then ignored because it still cooked).  A new
+                # percentage is the game working: keep waiting, up to timeout.
+                progress = self._cooking_progress(frame, recipe)
+                if progress and progress != last_progress:
+                    if not last_progress:
+                        self._status("料理状态", f"{recipe} 还在制作中（{progress}），画面少动，继续等")
+                    last_progress = progress
+                    still.reset()
+                    stuck = False
+            text = self._cooking_result_bar(frame, recipe, f"料理-{recipe}结果")
+            raw_bar = getattr(self, "_last_result_bar_raw", "") or raw_bar
             last_text = text or last_text
-            simplified = self.vision.simplify(text)
-            result_confirmed = (
-                _has_positive_quantity(simplified)
-                and _character_coverage(recipe, simplified)
-                >= COOKING_TEXT_CHARACTER_COVERAGE
-            )
-            if result_confirmed and self._cooking_detail_snapshot(recipe, frame) is not None:
+            if not text or monotonic() - started >= COOKING_EARLIER_BAR_HOLD_SECONDS:
+                earlier_count = None  # the earlier bar is gone: the next one is new
+            if not text:
+                pass  # no bar yet
+            elif (
+                earlier_count is not None
+                and trade_detail.result_quantity(text, recipe) == earlier_count
+            ):
+                if "earlier" not in noted:
+                    noted.add("earlier")
+                    self._status("料理状态", f"{recipe} 结果条还是上一批的（{text}），等这一批做完")
+            elif self._cooking_in_progress(frame, recipe):
+                if "cooking" not in noted:
+                    noted.add("cooking")
+                    self._status("料理状态", f"{recipe} 还在制作中，结果条（{text}）不是这一批的")
+            elif self._cooking_detail_snapshot(recipe, frame) is not None:
                 self._status("料理状态", f"{recipe} 结果已确认：{text}")
                 self._last_cooking_result_text = text
                 return frame
             if monotonic() >= end_at or stuck:
                 self.task.log_warning(
-                    f"料理：{recipe} 未识别到含料理名和数量的结果条，OCR={last_text or '-'}"
+                    f"料理：{recipe} 未识别到含料理名和数量的结果条，OCR={last_text or raw_bar or '-'}"
+                    + ("（只看到上一批的结果条）" if "earlier" in noted else "")
+                    + ("（还显示制作中）" if "cooking" in noted else "")
+                    + (f"（最后看到{last_progress}）" if last_progress else "")
                     + (f"（画面 {STUCK_SECONDS:.0f} 秒没动）" if stuck else "")
                     + "。"
                 )
@@ -1096,10 +1260,14 @@ class CookingFlowMixin:
         return bool(tap_escape(after_sleep=0.5))
 
     def _back_on_field(self, seconds: float) -> bool:
-        """The field next to the merchant within ``seconds`` (single probes, no warning)."""
+        """The field next to the merchant within ``seconds`` (single probes, no warning).
+
+        While the cooking list still reads (its header), the field is not
+        probed: the page check there took ~5 s a look at 2K (Leo's run
+        2026-12-04, 08:38:05-08:38:10), so the field was seen late."""
         end_at = monotonic() + seconds
         while True:
-            if self.navigator.wait_for_q_sp6_sandbox(0.0):
+            if self._cooking_list_snapshot(quick=True) is None and self.navigator.wait_for_q_sp6_sandbox(0.0):
                 return True
             if monotonic() >= end_at:
                 return False
@@ -1145,15 +1313,20 @@ class CookingFlowMixin:
         self.task.operate_click(*COOKING_BACK_POINT, after_sleep=0.0)
 
     def _leave_cooking_to_q_sp6(self) -> bool:
-        if self.navigator.wait_for_q_sp6_sandbox(0.0):
-            self._cooking_opened = False
-            return True
-        if not self._recover_cooking_list():
-            self.task.log_warning("料理：未确认详情页或列表页，未执行盲目返回点击。")
-            return False
-        list_snapshot = self._wait_for_cooking_list(1.0)
+        # The cooking list first (a header read): there 返回 goes at once.
+        # The field check first cost ~5 s on the list itself (Leo's 2K run
+        # 2026-12-04: 08:37:58 → 08:38:04 before 返回 was pressed).
+        list_snapshot = self._cooking_list_snapshot(quick=True)
         if list_snapshot is None:
-            return False
+            if self.navigator.wait_for_q_sp6_sandbox(0.0):
+                self._cooking_opened = False
+                return True
+            if not self._recover_cooking_list():
+                self.task.log_warning("料理：未确认详情页或列表页，未执行盲目返回点击。")
+                return False
+            list_snapshot = self._wait_for_cooking_list(1.0)
+            if list_snapshot is None:
+                return False
         self._click_cooking_back(list_snapshot.frame, context="料理列表")  # 不用确认：列表还在再按返回，再 Esc
         # A swallowed 返回 leaves the list up for the whole wait, as on the
         # detail page (YES-BD2 #13); press it once more while the list shows

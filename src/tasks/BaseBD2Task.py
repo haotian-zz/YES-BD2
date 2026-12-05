@@ -1,3 +1,4 @@
+import contextlib
 import json
 import re
 import threading
@@ -43,7 +44,9 @@ from src.utils.frozen_screen import (
 from src.utils.game_day import DAILY_REFRESH_HOUR
 from src.utils.home_confirmation import (
     HOME_ANNOUNCEMENT_CLEAR_RELATIVE_POINT,
+    PAGE_TITLE_RELATIVE_ROI,
     home_temporary_announcement_detected,
+    page_title_shown,
 )
 from src.utils.image_utils import (
     best_pixel_valid_match,
@@ -84,8 +87,33 @@ FLEE_REPRESS_SECONDS = 3.0
 # long, when the page is still there on a frame taken after it.
 DISMISS_REPRESS_SECONDS = 3.0
 DISMISS_SAME_SPOT = 0.04  # share of the window width/height
+# A popup press (its own button) that did not close it: the next look taps
+# the blank spot beside the popup instead.  Player reports 2026-11-23
+# (v0.4.12): 自动登录 sat on 「清理公告」 for good, pressing Esc for the notice
+# list on every look and never the blank spot beside it.
+POPUP_PRESS_UNANSWERED_SECONDS = 30.0
+# The notice list is closed by the blank spot beside it (Leo 2026-11-23 「你可
+# 以不要一直esc嗎」「應該也要有點旁邊的操作吧」「你可以都點」「交叉來回也可以」):
+# a tap first; still open, one Esc, then a tap again, back and forth.
+NOTICE_LIST_TAPS_BEFORE_ESC = 1
 # Windows may refuse to raise the game while the user works elsewhere.
 FOREGROUND_ATTEMPTS = 3
+FOREGROUND_WAY_WORDS = {
+    "alt": "按住 Alt 再换",
+    "switch": "用切换窗口的方法",
+    "caption": "点一下游戏视窗的标题栏",
+}
+# A locked PC takes no key: wait this long for the player to unlock it.
+LOCKED_WAIT_SECONDS = 30 * 60
+LOCKED_LOOK_SECONDS = 2.0
+# A key whose press lost the front half way is pressed once more.
+KEY_FRONT_ROUNDS = 2
+# How often a press looks whether the player's mouse stood still (Leo 2026-12-04).
+MOUSE_LOOK_SECONDS = 0.1
+# A wait this long goes to the log (shorter ones only show on the task card).
+MOUSE_WAIT_LOG_SECONDS = 3.0
+# A front change shows within this long when Windows allowed it.
+FOREGROUND_SHOW_SECONDS = 0.15
 # A shortcut tap: long enough for the PC client to read it (WASD holds work live).
 KEY_TAP_SECONDS = 0.08
 # W A S D, then ← ↑ → ↓ (virtual-key codes).
@@ -100,13 +128,12 @@ HOME_KEY = "H"
 HOME_ANNOUNCEMENT_ESC_EVERY = 3
 HOME_ANNOUNCEMENT_STREAK_GAP_SECONDS = 15.0
 RECENT_CARTRIDGE_KEY = "F"
-# The field F button that sends the "!" followers away, and how 镜中之战 / the
-# square look for them (Leo 2026-10-20 「先等5秒等這些靠過來」).
+# The field F button that sends the "!" followers away.  Since the
+# 2026-12-03 game update 派遣 is handed out by 每日结算 (一键进行), so no field
+# waits for the crowd any more (Leo 12-04 「現在都不需要派遣了 已經包含在一鍵
+# 裡面」): only a quick look, two frames, and a press when one is seen.
 FIELD_FOLLOWERS_KEY = "F"
-FIELD_FOLLOWERS_LOOK_SECONDS = 5.0
-FIELD_FOLLOWERS_GATHER_SECONDS = 5.0
 FIELD_FOLLOWERS_SETTLE_SECONDS = 1.5
-# After today's press: two frames, no waiting.
 FIELD_FOLLOWERS_QUICK_LOOK_SECONDS = 0.5
 QUICK_SWITCH_KEY = "P"
 # 广场 and 竞技场 are busy scenes where the game drops the quick-switch press
@@ -200,8 +227,16 @@ def _run_watched(task, run, args, kwargs, stepped_in=False, watched=False):
     first_why = ""
     for attempt in (1, 2):
         task._frozen_watch = FrozenWatch()
+        task._no_redo_why = ""
         try:
             result = _run_again_after_step_in(task, run, args, kwargs, stepped_in)
+            no_redo = str(getattr(task, "_no_redo_why", "") or "")
+            if result is False and attempt == 1 and redo_failed and no_redo:
+                # The run said doing it again from 主页 would meet the same
+                # thing (player v0.3.20 2026-11-17: a window kept in front of
+                # the game, 每日跑商 round and round for 23 minutes).
+                task.log_warning(f"{name}：{no_redo}，回主页重做也一样，不再重做。")
+                return result
             if result is not False or attempt == 2 or not redo_failed:
                 if result is False and attempt == 2 and first_why:
                     _keep_first_why(task, first_why)
@@ -221,18 +256,13 @@ def _run_watched(task, run, args, kwargs, stepped_in=False, watched=False):
             task.log_info(f"{name}：已回主页，再做一次。")
             continue
         except FrozenScreen as exc:
-            why = str(exc) or (
-                f"画面 {FROZEN_SCREEN_SECONDS:.0f} 秒没有变化（点了没反应或认不出画面）"
-            )
+            # Leo 2026-10-14 「那就按esc 而且要跟用戶說明是哪裡卡住觸發了這個」:
+            # the step it stuck on goes in front of the reason, Esc goes first.
+            why = stuck_reason(task, exc)
         finally:
             task._frozen_watch = None
         stepped_in = False
         again = attempt == 1 and safe_again
-        # Leo 2026-10-14 「那就按esc 而且要跟用戶說明是哪裡卡住觸發了這個」:
-        # the step it stuck on goes in front of the reason, Esc goes first.
-        where = stuck_step(task)
-        if where and where not in why:
-            why = f"卡在「{where}」：{why}"
         if _escape_when_stuck(task):
             why += "，已按 Esc"
         if attempt == 2 and first_why and first_why != why:
@@ -267,20 +297,93 @@ def _keep_first_why(task, first_why: str) -> None:
         task._why = f"{second}（第一次：{first_why}）" if second else f"第一次：{first_why}"
 
 
+# How much of what the last check read goes into a stuck reason, and how
+# recent that check must be (an older one is not what it stuck on).
+STUCK_READ_CHARS = 30
+STUCK_CHECK_SECONDS = 30.0
+
+
 def stuck_step(task) -> str:
     """The step a run is on, in the player's words: its 当前阶段, else the
-    last thing it logged (a short line, for the 问题摘要)."""
+    check it was making (「认活动页」), else the last thing it logged (a
+    short line, for the 问题摘要).
+
+    Not the task's 状态 「启动…」: that only says the task started (player
+    v0.3.5 2026-11-09 「卡在「启动活动每日战斗」」, Leo 「報告要寫出真正卡在哪」).
+    """
+    info = task_info_snapshot(task)
+    stage = str(info.get("当前阶段") or "").strip()
+    name = str(getattr(task, "name", "") or "")
+    if stage and stage != "-":
+        if name and stage.startswith(name):
+            stage = stage[len(name):].lstrip("：: ")
+        return problem_report.plain(stage).rstrip("。.")[:60]
+    check = _last_check(task)
+    if check is not None:
+        return f"认{problem_report.check_place(check[0])}"
     try:
         stage = problem_report._stage(task)
     except Exception:
         stage = ""
-    if stage:
+    if stage and not _only_started(stage, name):
         return stage
     last = str(getattr(task, "_last_step", "") or "").strip()
-    if name := str(getattr(task, "name", "") or ""):
-        if last.startswith(name):
-            last = last[len(name):].lstrip("：: ")
-    return last.rstrip("。.")[:60]
+    if name and last.startswith(name):
+        last = last[len(name):].lstrip("：: ")
+    last = last.rstrip("。.")[:60]
+    return last or stage
+
+
+def stuck_reason(task, exc) -> str:
+    """Why a stuck watch fired, naming where: 「卡在「step」：reason（最后在认…）」.
+
+    Every place that catches FrozenScreen says it this way (Leo 2026-11-09
+    「報告要寫出真正卡在哪」「同類型不要再出錯」), and this moment's frame,
+    reads and step go to the 问题摘要 before an Esc or a trip home change
+    them.
+    """
+    why = str(exc) or (
+        f"画面 {FROZEN_SCREEN_SECONDS:.0f} 秒没有变化（点了没反应或认不出画面）"
+    )
+    where = stuck_step(task)
+    detail = stuck_detail(task)
+    try:
+        problem_report.note_stuck(task, where)
+    except Exception:
+        pass  # the record must never break the run
+    if where and where not in why:
+        why = f"卡在「{where}」：{why}"
+    if detail and detail not in why:
+        why += f"（{detail}）"
+    return why
+
+
+def _only_started(text: str, name: str) -> bool:
+    """「启动活动每日战斗」: the task's start line, not a step."""
+    text = text.strip().rstrip("。.")
+    if name and text.endswith(name):
+        text = text[: -len(name)]
+    return text.strip("：: ") in {"", "启动", "开始", "运行中"}
+
+
+def _last_check(task):
+    try:
+        return problem_report.last_check(task, within=STUCK_CHECK_SECONDS)
+    except Exception:
+        return None
+
+
+def stuck_detail(task) -> str:
+    """「最后在认「活动页」，读到「挑战战斗 …」」: what the run was looking at
+    when it stuck, so the reason names the real screen (Leo 2026-11-09)."""
+    check = _last_check(task)
+    if check is None:
+        return ""
+    key, text = check
+    text = " ".join(str(text or "").split())
+    if len(text) > STUCK_READ_CHARS:
+        text = text[:STUCK_READ_CHARS] + "…"
+    return f"最后在认「{problem_report.check_place(key)}」，读到「{text}」"
 
 
 def _escape_when_stuck(task) -> bool:
@@ -356,20 +459,291 @@ class RecentPvpCartridgeMatch:
         )
 
 
-def _set_foreground_attached(target: int) -> None:
-    """SetForegroundWindow while attached to the foreground window's input queue.
+def _what_is_in_front() -> str:
+    """What holds the front instead of the game, in player words, for the
+    log: the program's file name and window kind, never its title (a title
+    can carry the player's own names or documents)."""
+    try:
+        import win32gui
+        import win32process
 
-    Windows' foreground lock can refuse a plain call from a background process
-    (live 4K 2026-09-30: PVP's WASD walk stopped with the Claude window in
-    front, a second run a minute later passed); sharing the foreground
-    thread's input state lifts the lock.
+        if not _input_desktop_open():
+            return "电脑锁屏了，Windows 不让按键送到游戏（鼠标点击照常）"
+        foreground = win32gui.GetForegroundWindow()
+        if not foreground:
+            return "没有任何窗口在最前面（电脑可能开着屏保或熄屏了），Windows 不让按键送到游戏"
+        _thread, pid = win32process.GetWindowThreadProcessId(foreground)
+        program = ""
+        try:
+            import psutil
+
+            program = psutil.Process(pid).name()
+        except Exception:
+            pass
+        kind = win32gui.GetClassName(foreground) or "?"
+        return f"最前面是 {program or '另一个程序'}（{kind}），Windows 拒绝把游戏换到前面"
+    except Exception as exc:
+        return f"看不出最前面是什么：{exc!r}"
+
+
+def _window_at_words(point) -> str:
+    """The window over a screen point, in player words: its program's file
+    name and window kind, never its title (as :func:`_what_is_in_front`)."""
+    try:
+        import win32gui
+        import win32process
+
+        from src.utils import game_status_bar
+
+        hwnd = game_status_bar.window_at(tuple(int(value) for value in point))
+        if not hwnd:
+            return "屏幕外或看不到的地方（游戏窗口可能有一部分在屏幕外）"
+        root = win32gui.GetAncestor(hwnd, 2) or hwnd  # GA_ROOT
+        _thread, pid = win32process.GetWindowThreadProcessId(root)
+        program = ""
+        try:
+            import psutil
+
+            program = psutil.Process(pid).name()
+        except Exception:
+            pass
+        kind = win32gui.GetClassName(root) or "?"
+        return f" {program or '另一个程序'}（{kind}）的窗口"
+    except Exception as exc:
+        return f"别的窗口（看不出是什么：{exc!r}）"
+
+
+def _game_hung(handles) -> bool | None:
+    """True when Windows marks a game window 「没有响应」 (it has not taken
+    its messages for 5 s); None when that cannot be asked."""
+    try:
+        import ctypes
+
+        is_hung = ctypes.windll.user32.IsHungAppWindow
+        return any(bool(is_hung(int(handle))) for handle in handles)
+    except Exception:
+        return None
+
+
+# Keys and mouse buttons a remote session (串流, 远程桌面) can leave held
+# down when it ends mid-press: Windows then keeps them down for every
+# program, and a game that sees Alt or a mouse button still held takes no
+# posted click (player v0.4.26 2026-12-02: after the player ended a remote
+# stream, 跑商's shop back, 补按 and Esc all did nothing; his own runs
+# without streaming were fine).  (virtual key, player word, mouse up flag)
+STUCK_INPUTS = (
+    (0x10, "Shift", 0),
+    (0x11, "Ctrl", 0),
+    (0x12, "Alt", 0),
+    (0x5B, "Win", 0),
+    (0x5C, "Win", 0),
+    (0x01, "鼠标左键", 0x0004),  # MOUSEEVENTF_LEFTUP
+    (0x02, "鼠标右键", 0x0010),  # MOUSEEVENTF_RIGHTUP
+    (0x04, "鼠标中键", 0x0040),  # MOUSEEVENTF_MIDDLEUP
+)
+# Tapped before an Alt or Win key-up: a lone Alt release opens the window's
+# menu mode and a lone Win release the Start menu.  0xE8 is unassigned.
+QUIET_KEY_CODE = 0xE8
+REAL_CLICK_DOWN_SECONDS = 0.05
+
+
+def _held_inputs(state=None) -> list[tuple[int, str, int]]:
+    """The keys and buttons Windows reports held right now."""
+    if state is None:
+        try:
+            import ctypes
+
+            state = ctypes.windll.user32.GetAsyncKeyState
+        except Exception:
+            return []
+    held = []
+    for code, word, mouse_up in STUCK_INPUTS:
+        try:
+            if int(state(code)) & 0x8000:
+                held.append((code, word, mouse_up))
+        except Exception:
+            pass
+    return held
+
+
+def _held_words(held) -> str:
+    return "、".join(dict.fromkeys(word for _code, word, _up in held))
+
+
+def _release_held_inputs(held=None, keybd_event=None, mouse_event=None) -> list[tuple[int, str, int]]:
+    """Let go of every key and button Windows still reports held (a no-op
+    when nothing is): an up for something not down does nothing anywhere.
+    Returns what was let go."""
+    if held is None:
+        held = _held_inputs()
+    if not held:
+        return []
+    if keybd_event is None or mouse_event is None:
+        import win32api
+
+        keybd_event = keybd_event or win32api.keybd_event
+        mouse_event = mouse_event or win32api.mouse_event
+    if any(code in (0x12, 0x5B, 0x5C) for code, _word, _up in held):
+        keybd_event(QUIET_KEY_CODE, 0, 0, 0)
+        keybd_event(QUIET_KEY_CODE, 0, 0x0002, 0)  # KEYEVENTF_KEYUP
+    for code, _word, mouse_up in held:
+        if mouse_up:
+            mouse_event(mouse_up, 0, 0, 0, 0)
+        else:
+            keybd_event(code, 0, 0x0002, 0)  # KEYEVENTF_KEYUP
+    return list(held)
+
+
+def _game_input_facts(task, relative_point=None) -> list[str]:
+    """What Windows says about the game taking input, in player words."""
+    try:
+        import win32gui  # noqa: F401  (Windows only)
+    except Exception:
+        return []
+    facts: list[str] = []
+    try:
+        handles = task._game_window_handles()
+    except Exception:
+        handles = set()
+    if not handles:
+        return ["找不到游戏窗口"]
+    hung = _game_hung(handles)
+    if hung is True:
+        facts.append("游戏窗口「没有响应」（游戏卡住了，不是工具没按）")
+    elif hung is False:
+        facts.append("游戏有响应")
+    held = _held_inputs()
+    if held:
+        facts.append(f"Windows 认为 {_held_words(held)} 还按着（串流或远程断开时可能没放开）")
+    try:
+        in_front = task._game_in_foreground()
+    except Exception:
+        in_front = None
+    if in_front is True:
+        facts.append("游戏在最前面")
+    elif in_front is False:
+        facts.append(f"游戏不在最前面（{_what_is_in_front()}）")
+    if relative_point is not None:
+        try:
+            interaction = getattr(task.executor, "interaction", None)
+            capture = getattr(interaction, "capture", None)
+            x = round(float(relative_point[0]) * int(task.width))
+            y = round(float(relative_point[1]) * int(task.height))
+            point = capture.get_abs_cords(x, y)
+        except Exception:
+            point = None
+        if point is not None:
+            try:
+                on_game = task._point_on_game(point)
+            except Exception:
+                on_game = None
+            if on_game is True:
+                facts.append(f"按的位置（屏幕 {point[0]},{point[1]}）上面就是游戏")
+            elif on_game is False:
+                facts.append(f"按的位置（屏幕 {point[0]},{point[1]}）是{_window_at_words(point)}")
+    return facts
+
+
+def _input_desktop_open() -> bool:
+    """False while the PC is locked (or on the sign-in / UAC screen): no
+    program gets the front then and no key reaches any game.  The same check
+    a scheduled start makes before it runs (SwitchDesktop too: an elevated
+    tool may open the input desktop even while it is locked)."""
+    from src.utils.scheduled_start import screen_locked
+
+    return not screen_locked()
+
+
+def _front_is(target: int, wait: float = FOREGROUND_SHOW_SECONDS) -> bool:
+    import win32gui
+
+    end_at = time.monotonic() + wait  # 自己等：Windows 换前景只看 0.15 秒，不是等画面
+    while True:
+        if win32gui.GetForegroundWindow() == target:
+            return True
+        if time.monotonic() >= end_at:
+            return False
+        time.sleep(0.02)
+
+
+def _front_given_back(task, action: Callable, pin: bool) -> Callable:
+    """``action`` that needs the game in front, and the window the player
+    had in front gets it back afterwards (Leo 2026-12-04 「只改遊戲外」:
+    before, a key press left the game in front, and the player's next click
+    or key landed on the game and stopped the run).  ``pin`` keeps the
+    player's window on top meanwhile, so the game never shows (keys only: a
+    real mouse press would land on the pinned window).  The player's keys
+    meanwhile are kept off the game (takeover.py)."""
+
+    def run():
+        import win32gui
+
+        from src.tasks.main_story import borrow
+        from src.utils import mouse_guard
+
+        try:
+            before = win32gui.GetForegroundWindow()
+            handles = task._game_window_handles()
+        except Exception:
+            before, handles = 0, set()
+        if not before or not handles or before in handles:
+            return action()
+        unpin = borrow.pin_on_top(before) if pin else (lambda: None)
+        mouse_guard.borrow_start()
+        try:
+            return action()
+        finally:
+            try:
+                # Only while the tool's press holds the front: a window the
+                # player switched to meanwhile stays.
+                if win32gui.GetForegroundWindow() in handles and not borrow.hand_back(
+                    before, win32gui.GetForegroundWindow, _set_foreground_attached, time.sleep
+                ):
+                    logger.info("按完没能把原来的窗口换回前面")
+            except Exception as exc:
+                logger.warning(f"按完把原来的窗口换回前面出错：{exc!r}")
+            finally:
+                mouse_guard.borrow_stop()
+                unpin()
+
+    return run
+
+
+def _set_foreground_attached(target: int) -> str:
+    """Bring ``target`` to the front, each way stronger than the last, until
+    one holds.
+
+    1. SetForegroundWindow while attached to the foreground window's input
+       queue.  Windows' foreground lock can refuse a plain call from a
+       background process (live 4K 2026-09-30: PVP's WASD walk stopped with
+       the Claude window in front, a second run a minute later passed);
+       sharing the foreground thread's input state lifts the lock.
+    2. Alt held while asking: Windows lifts the foreground lock whenever Alt
+       is pressed (documented under LockSetForegroundWindow).  This is what
+       a program started by a schedule needs: nobody has touched the PC, so
+       way 1 alone was refused for two minutes on end (player v0.3.2
+       2026-11-08, 定时启动, H never sent).  The Alt release lands on the game
+       once it is in front.
+    3. SwitchToThisWindow, the call Alt+Tab itself uses.
+    4. A real mouse press on the game's own title bar (windowed game only,
+       and only where nothing covers it): a pressed window always gets the
+       front.
+
+    A minimized game is restored first: the front alone does not show it.
+    Returns the way that held ("" none), for the log.
     """
     import ctypes
 
     import win32api
+    import win32con
     import win32gui
     import win32process
 
+    try:
+        if win32gui.IsIconic(target):
+            win32gui.ShowWindow(target, win32con.SW_RESTORE)
+    except Exception:
+        pass
     foreground = win32gui.GetForegroundWindow()
     their_thread, _pid = win32process.GetWindowThreadProcessId(foreground)
     our_thread = win32api.GetCurrentThreadId()
@@ -379,11 +753,77 @@ def _set_foreground_attached(target: int) -> None:
         and ctypes.windll.user32.AttachThreadInput(our_thread, their_thread, True)
     )
     try:
-        win32gui.BringWindowToTop(target)
-        win32gui.SetForegroundWindow(target)
+        try:
+            win32gui.BringWindowToTop(target)
+            win32gui.SetForegroundWindow(target)
+        except Exception:
+            pass
+        if _front_is(target):
+            return "attach"
+        alt_scan = win32api.MapVirtualKey(win32con.VK_MENU, 0)
+        win32api.keybd_event(win32con.VK_MENU, alt_scan, 0, 0)
+        try:
+            try:
+                win32gui.SetForegroundWindow(target)
+            except Exception:
+                pass
+        finally:
+            win32api.keybd_event(win32con.VK_MENU, alt_scan, win32con.KEYEVENTF_KEYUP, 0)
+        if _front_is(target):
+            return "alt"
+        try:
+            ctypes.windll.user32.SwitchToThisWindow(target, True)
+        except Exception:
+            pass
+        if _front_is(target):
+            return "switch"
     finally:
         if attached:
             ctypes.windll.user32.AttachThreadInput(our_thread, their_thread, False)
+    return "caption" if _click_caption(target) and _front_is(target, 0.4) else ""
+
+
+def _caption_point(target: int):
+    """The middle of the game window's own title bar, in screen pixels, or
+    None (borderless / fullscreen: no title bar, nothing harmless to click)."""
+    import win32gui
+
+    left, top, right, _bottom = win32gui.GetWindowRect(target)
+    _x, client_top = win32gui.ClientToScreen(target, (0, 0))
+    if client_top - top < 12 or right - left < 200:
+        return None
+    return (left + (right - left) * 2 // 5, (top + client_top) // 2)
+
+
+def _click_caption(target: int) -> bool:
+    """A real click on the game's title bar: Windows always gives the front
+    to the window the mouse presses, and a title bar press does nothing in
+    the game.  Only when that spot shows the game itself (not a window over
+    it); the cursor goes back where it was."""
+    import ctypes
+
+    import win32api
+    import win32con
+    import win32gui
+
+    try:
+        point = _caption_point(target)
+        if point is None:
+            return False
+        under = win32gui.WindowFromPoint(point)
+        if not under or ctypes.windll.user32.GetAncestor(under, 2) != target:  # GA_ROOT
+            return False
+        before = win32api.GetCursorPos()
+        win32api.SetCursorPos(point)
+        try:
+            win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+            time.sleep(0.03)
+            win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+        finally:
+            win32api.SetCursorPos(before)
+        return True
+    except Exception:
+        return False
 
 
 class BaseBD2Task(BaseTask):
@@ -432,15 +872,21 @@ class BaseBD2Task(BaseTask):
             top = keep and getattr(getattr(self, "executor", None), "current_task", None) is self
             if top:
                 self.player_stepped_in = False  # left by a run stopped while paused
-            with problem_report.run_scope(self, keep) as scope, keep_awake.released_after(top):
+            with (
+                problem_report.run_scope(self, keep) as scope,
+                keep_awake.released_after(top),
+                contextlib.ExitStack() as size_scope,
+            ):
                 # An unreadable account list: whose records these are is unknown.
                 if keep and self._accounts_stop():
                     scope.ended = problem_report.SETUP
                     return False
                 # Daily and weekly tasks first set a game size the tool was not
-                # tested on to 1920x1080, or say they could not (Leo 2026-10-09).
+                # tested on to 1920x1080, or say they could not (Leo 2026-10-09),
+                # and give the window back as it was when the run ends
+                # (player 2026-11-27: the game was left covering the screen).
                 if constructed and (wanted or getattr(type(self), "start_from_home", False)):
-                    game_size.fix_or_warn(self)
+                    size_scope.enter_context(game_size.fixed_for_run(self))
                     # A task the player started itself looks at the game's
                     # settings first, as 一键日常 does (差異化點子 5): a reminder.
                     if keep and self._setup_stops():
@@ -475,10 +921,15 @@ class BaseBD2Task(BaseTask):
                             logger.warning(f"{self.name}：失败后回主页也出错：{home_exc!r}")
                     raise
                 if result is False:
+                    reason = ""
                     if keep and not getattr(self, "child_tasks", None):
-                        failure_reason.ensure(self, begun, status_before)
+                        reason = failure_reason.ensure(self, begun, status_before)
                     hint = game_language.warn_after_failure(self, started) if keep else ""
-                    problem_report.note_problem(self, "fail", hint)
+                    # The reason goes with the problem: its 停在 shows the step
+                    # kept when the task gave up (or stuck), noted before the
+                    # reason was written (player v0.3.23 2026-11-17: the
+                    # summary named the step but not 「10 秒没走到下一步」).
+                    problem_report.note_problem(self, "fail", hint or reason)
                     if wanted and constructed:
                         self._leave_home_after_failed_run()
                 scope.result = result
@@ -852,7 +1303,71 @@ class BaseBD2Task(BaseTask):
         if watch is not None:
             watch.progress()
 
+    def _mouse_button_held(self) -> bool:
+        try:
+            import win32api
+
+            return any(int(win32api.GetAsyncKeyState(button)) & 0x8000 for button in (0x01, 0x02, 0x04))
+        except Exception:
+            return False
+
+    def _wait_player_mouse(self) -> float:
+        """Leo 2026-12-04 「只改遊戲外」: a press never moves the cursor or takes
+        the front while the player uses the mouse; it waits until the mouse
+        stood still mouse_guard.QUIET_SECONDS with no button held (推剧情's
+        rule, main_story/borrow.py).  The wait is not step time
+        (mouse_guard.clock).  Returns how long it waited."""
+        from src.utils import mouse_guard
+
+        if getattr(self, "player_plays_along", False):
+            return 0.0  # the player plays along (推剧情 waits in its own way)
+        if mouse_guard.mouse_quiet(self._mouse_button_held()):
+            return 0.0
+        started = time.monotonic()
+        self.info_set("鼠标", "等鼠标停下再按")
+        try:
+            while not mouse_guard.mouse_quiet(self._mouse_button_held()):
+                self.sleep(MOUSE_LOOK_SECONDS)
+        finally:
+            waited = time.monotonic() - started
+            mouse_guard.add_waited(waited)
+            self.info_set("鼠标", f"等了 {waited:.1f} 秒")
+        if waited >= MOUSE_WAIT_LOG_SECONDS:
+            self.log_info(f"你在用鼠标，等鼠标停下 {waited:.1f} 秒才按（这段时间不算卡住）。")
+        return waited
+
+    def wait_until(
+        self,
+        condition,
+        time_out=0,
+        pre_action=None,
+        post_action=None,
+        settle_time=-1,
+        raise_if_not_found=False,
+    ):
+        """ok's wait, with the time its presses spent waiting for the
+        player's mouse given back (Leo 2026-12-04: not stuck time)."""
+        from ok.task.exceptions import WaitFailedException
+
+        from src.utils import mouse_guard
+
+        before = mouse_guard.waited_total()
+        result = super().wait_until(
+            condition, time_out, pre_action, post_action, settle_time=settle_time, raise_if_not_found=False
+        )
+        extra = mouse_guard.waited_total() - before
+        while not result and extra >= MOUSE_LOOK_SECONDS:
+            before = mouse_guard.waited_total()
+            result = super().wait_until(
+                condition, extra, pre_action, post_action, settle_time=settle_time, raise_if_not_found=False
+            )
+            extra = mouse_guard.waited_total() - before
+        if not result and raise_if_not_found:
+            raise WaitFailedException()
+        return result
+
     def operate(self, func: Callable, block: bool = True, restore_cursor: bool = True):
+        self._wait_player_mouse()
         # What the screen was before this press: a load wait tells a press
         # that changed it (loading) from one that did nothing (wait_limits).
         self._scene_at_press = getattr(self, "_last_scene", None)
@@ -878,10 +1393,16 @@ class BaseBD2Task(BaseTask):
                         )
                 finally:
                     self._closing_popup = False
+        from src.utils import mouse_guard
+
         interaction = getattr(self.executor, "interaction", None)
-        if interaction is not None and hasattr(interaction, "operate"):
-            return interaction.operate(func, block=block, restore_cursor=restore_cursor)
-        return func()
+        mouse_guard.tool_pressing(True)
+        try:
+            if interaction is not None and hasattr(interaction, "operate"):
+                return interaction.operate(func, block=block, restore_cursor=restore_cursor)
+            return func()
+        finally:
+            mouse_guard.tool_pressing(False)
 
     def operate_click(
         self,
@@ -1079,9 +1600,8 @@ class BaseBD2Task(BaseTask):
             known_popups.CANCEL_TEXT,
         ):
             press = None
-        if press is not None and press.key == known_popups.ESC_LABEL:
-            self.log_info(f"{label}：画面被公告列表挡住，按 Esc 关闭后再看。")
-            return bool(self.tap_escape(after_sleep=1.0))
+        if press is not None and press.key == known_popups.NOTICE_BLANK_KEY:
+            return self.close_notice_list(label)
         center = self._ocr_box_center(press.box) if press is not None else None
         if center is None:
             return False
@@ -1090,6 +1610,51 @@ class BaseBD2Task(BaseTask):
             return False  # 刚按过：调用方接着重看页面
         self.log_info(f"{label}：画面被弹窗挡住，点击「{press.label}」关闭后再看。")
         return True
+
+    def close_notice_list(self, label: str = "") -> bool:
+        """The game's 公告 list is on screen (known_popups.is_notice_list): tap
+        the blank spot beside it, the way every login notice closes.  Still
+        open after NOTICE_LIST_TAPS_BEFORE_ESC taps: one Esc, then taps again
+        (back and forth).  True when something was pressed."""
+        now = time.monotonic()
+        taps = [
+            at
+            for at in getattr(self, "_notice_list_taps", ())
+            if now - at < POPUP_PRESS_UNANSWERED_SECONDS
+        ]
+        if len(taps) >= NOTICE_LIST_TAPS_BEFORE_ESC:
+            self._notice_list_taps = []
+            self.log_info(
+                f"{label}：点了公告旁边空白处公告列表还在，这次按一次 Esc。"
+            )
+            return bool(self.tap_escape(after_sleep=1.0))
+        x, y = HOME_ANNOUNCEMENT_CLEAR_RELATIVE_POINT
+        self.log_info(f"{label}：画面被公告列表挡住，点公告旁边空白处关闭后再看。")
+        self._sleep_after_recognition()
+        self.operate_click(x, y, after_sleep=1.0)  # 不用确认：公告旁边空白处，调用方接着重看
+        self._notice_list_taps = taps + [time.monotonic()]
+        return True
+
+    def close_popup_or_tap_blank(self, label: str, tap_blank: Callable[[], None]) -> str:
+        """A popup over 主页: its own harmless press (close_known_popup), else
+        ``tap_blank`` (the blank spot beside every popup).  "popup" or "blank".
+
+        A popup press that did not close it is never made twice in a row: the
+        next call taps the blank spot instead, then the popup press gets its
+        turn again.  Player reports 2026-11-23 (v0.4.12): 自动登录 stayed on
+        「清理公告」, the popup's own press repeated without end and the blank
+        spot beside it was never tapped."""
+        now = time.monotonic()
+        pressed_at = getattr(self, "_popup_pressed_at", None)
+        unanswered = pressed_at is not None and now - pressed_at < POPUP_PRESS_UNANSWERED_SECONDS
+        self._popup_pressed_at = None
+        if not unanswered and self.close_known_popup(label):
+            self._popup_pressed_at = time.monotonic()
+            return "popup"
+        if unanswered:
+            self.log_info(f"{label}：上一下按了弹窗自己的关法，弹窗还挡着，这次改点旁边空白处。")
+        tap_blank()
+        return "blank"
 
     # Only 每周跑图 runs away from a battle (Leo 2026-10-23 「撞怪逃跑這個機制
     # 只能在跑圖的時候」「其他都不要亂用」): elsewhere a battle is the task's
@@ -1109,25 +1674,52 @@ class BaseBD2Task(BaseTask):
         menu)."""
         if not (allowed or getattr(self, "FIELD_BATTLE_ESCAPE", False)):
             return "none"
+        # Set when the battle had already ended (its result's 「离开」 was
+        # pressed): nothing was run from, the monster is gone.
+        self.field_battle_ended_by_result = False
         if boxes is None:
             boxes = self._battle_boxes()
         button = field_battle.leave_button(boxes)
         if button is not None:
+            self.field_battle_ended_by_result = True
             return self._press_battle_leave(label, button)
         if field_battle.flee_confirm_button(boxes) is not None:
             # The run-away dialog already open (a press before this look).
             self.log_info(f"{label}：逃跑确认框开着，按「逃跑」。")
             return self._confirm_flee(label, boxes)
-        if not field_battle.in_battle(boxes):
+        if not field_battle.battle_shown(boxes):
             return "none"
-        self.log_info(f"{label}：撞到怪进了战斗，按 Esc 叫出选单逃跑。")
+        if field_battle.pause_menu(boxes):
+            # The menu already open (an Esc pressed for another reason met
+            # the battle, player summary v0.4.19 2026-11-27): its 逃跑 now.
+            self.log_info(f"{label}：战斗的暂停选单开着，直接按「逃跑」。")
+        else:
+            self.log_info(f"{label}：撞到怪进了战斗，按 Esc 叫出选单逃跑。")
         self.info_set("野外战斗", "逃跑")
         menu = boxes
+        esc_sent = True
         for _press in range(field_battle.ESC_PRESSES_MAX):
             if field_battle.flee_button(menu) is not None or field_battle.leave_button(menu) is not None:
                 break
             if not self.tap_escape(after_sleep=field_battle.ESC_EVERY_SECONDS):
-                return "Esc 没有送到游戏（游戏窗口不在最前面）"
+                esc_sent = False
+                break
+            menu = self._battle_boxes()
+        paused_by_mouse = False
+        if (
+            field_battle.flee_button(menu) is None
+            and field_battle.leave_button(menu) is None
+            and (not esc_sent or field_battle.in_battle(menu))
+        ):
+            # Esc needs the game in front, a mouse press does not (player
+            # summary v0.3.20 2026-11-17: the run sat on a battle and every
+            # later item of the daily was skipped).  The pause button opens
+            # the same menu; pressed only while the battle itself still
+            # shows (never over an open menu).
+            why = "Esc 没有送到游戏（游戏窗口不在最前面）" if not esc_sent else "Esc 没叫出选单"
+            self.log_info(f"{label}：{why}，改用鼠标点右上角的暂停键。")
+            self.operate_click(*field_battle.PAUSE_RELATIVE_POINT, after_sleep=field_battle.ESC_EVERY_SECONDS * 1.5)  # 不用确认：下面读选单，没有「逃跑」就照原来报原因
+            paused_by_mouse = True
             menu = self._battle_boxes()
         button = field_battle.leave_button(menu)
         if button is not None:  # it ended while we pressed
@@ -1135,11 +1727,23 @@ class BaseBD2Task(BaseTask):
         flee = field_battle.flee_button(menu)
         if flee is None:
             seen = "、".join(str(getattr(box, "name", "")) for box in menu[:8]) or "没读到字"
-            return (
-                f"按了{field_battle.ESC_PRESSES_MAX}次 Esc 都没看到「逃跑」（读到：{seen}）"
+            pressed = (
+                f"按了{field_battle.ESC_PRESSES_MAX}次 Esc" if esc_sent else "Esc 送不到游戏（游戏窗口不在最前面）"
             )
+            if paused_by_mouse:
+                pressed += "，也点了右上角暂停键"
+            return f"{pressed}，都没看到「逃跑」（读到：{seen}）"
         self._click_battle_box(flee, after_sleep=1.5)  # 不用确认：_confirm_flee 没见确认框会再点逃跑
         return self._confirm_flee(label, self._battle_boxes())
+
+    def field_battle_on_screen(self) -> bool:
+        """每周跑图 only: a field battle shows in any of its states (fought,
+        its 暂停 menu or run-away dialog open, its result).  Asked before an
+        Esc meant for "another page": in a battle Esc opens the 暂停 menu
+        (player summary v0.4.19 2026-11-27, 第14章战斗区域2)."""
+        if not getattr(self, "FIELD_BATTLE_ESCAPE", False):
+            return False
+        return field_battle.battle_shown(self._battle_boxes())
 
     def _confirm_flee(self, label: str, boxes) -> str:
         """After 「逃跑」: press the dialog's 逃跑 and wait for the map.
@@ -1248,18 +1852,31 @@ class BaseBD2Task(BaseTask):
     ) -> bool:
         """Drag with the real mouse, only onto the game in the foreground.
 
-        The drag presses the user's real left button, so it is skipped
-        (returns False) unless the game is the foreground window and the
-        start point is on it; otherwise it could drag in another program.
+        The drag presses the user's real left button, so it is only pressed
+        when the game is the foreground window and the start point is on it;
+        otherwise it could drag in another program.  Then the drag is posted
+        to the game window instead (:meth:`_post_drag`, the way clicks reach a
+        game behind other windows).  False only when neither could be made;
+        :attr:`drag_refused_why` then says what kept the game from the front.
+
+        Player v0.3.20 2026-11-17 (2560x1440 at 150%, no clone): every sale
+        drag was refused while clicks went on, each 卖 failed, went home and
+        came back the same, so 单独运行 每日跑商 went round for 23 minutes and
+        the report never said which window was in the way.
         """
 
         dragged = []
+        refused: list[str] = []
 
         def action():
             import win32api
             import win32con
 
             if not self._bring_game_to_foreground():
+                refused.append(
+                    "游戏窗口没能换到最前面"
+                    + (f"（{why}）" if (why := getattr(self, "_foreground_why", "")) else "")
+                )
                 return
             interaction = getattr(self.executor, "interaction", None)
             if interaction is not None and hasattr(interaction, "force_activate"):
@@ -1276,6 +1893,9 @@ class BaseBD2Task(BaseTask):
             start_abs = to_screen(start)
             end_abs = to_screen(end)
             if not self._point_on_game(start_abs):
+                refused.append(
+                    f"游戏画面被{_window_at_words(start_abs)}盖住（屏幕位置 {start_abs[0]},{start_abs[1]}）"
+                )
                 return
             dragged.append(True)
             steps = max(6, round(duration / 0.03))
@@ -1296,16 +1916,72 @@ class BaseBD2Task(BaseTask):
 
         # A real press: the in-game status bar's buttons let it through.
         with game_status_bar.hold_clicks():
-            self.operate(action, block=True, restore_cursor=True)
+            self.operate(_front_given_back(self, action, pin=False), block=True, restore_cursor=True)
         if not dragged:
-            self.info_set("拖动", "未拖动：游戏窗口不在最前面或被其他窗口遮住")
+            why = refused[0] if refused else "游戏窗口不在最前面或被其他窗口盖住"
+            if self._post_drag(start, end, duration):
+                self.drag_refused_why = ""
+                self.info_set("拖动", f"后台拖动（{why}）")
+                if why != getattr(self, "_post_drag_logged", ""):
+                    # Once per cause, so a report says what was in front.
+                    self._post_drag_logged = why
+                    self.log_info(f"拖动：{why}，不用真滑鼠，改用后台方式拖动。")
+                self.sleep(after_sleep)
+                return True
+            self.drag_refused_why = why
+            self.info_set("拖动", f"未拖动：{why}")
             self.log_warning(
-                "游戏窗口不在最前面，已停止拖动，避免操作到其他窗口。"
-                "运行需要拖动的任务时请让游戏保持在最前面。"
+                f"没法拖动：{why}。已停止拖动，避免操作到其他窗口。"
+                "运行需要拖动的任务时请让游戏留在最前面，不要被其他窗口盖住。"
             )
             return False
+        self.drag_refused_why = ""
         self.sleep(after_sleep)
         return True
+
+    def _post_drag(
+        self, start: tuple[int, int], end: tuple[int, int], duration: float
+    ) -> bool:
+        """The drag posted to the game window (``BD2Interaction.post_swipe``),
+        no real button: it can only reach the game, wherever the game sits.
+        False when there is no such way or the game is minimized."""
+
+        interaction = getattr(self.executor, "interaction", None)
+        swipe = getattr(interaction, "post_swipe", None)
+        if swipe is None:
+            return False
+        handles = self._game_window_handles()
+        if not handles:
+            return False
+        try:
+            import win32gui
+
+            if any(win32gui.IsIconic(handle) for handle in handles):
+                return False  # nothing to drag on a minimized game
+        except Exception:
+            pass
+        try:
+            swipe(
+                int(start[0]),
+                int(start[1]),
+                int(end[0]),
+                int(end[1]),
+                duration=max(0.2, float(duration)),
+            )
+        except Exception as exc:
+            self.log_info(f"后台拖动没做成：{exc!r}")
+            return False
+        return True
+
+    def no_redo(self, why: str) -> None:
+        """This run failed for a reason going home and doing it again would
+        meet the same way (a window kept in front of the game): the redo
+        from 主页, here and in the task's own phases, is not made, and
+        ``why`` is the run's reason on the report."""
+
+        self._no_redo_why = str(why)
+        if not str(getattr(self, "_why", "") or ""):
+            self._why = str(why)
 
     def wheel_client_real(
         self,
@@ -1357,7 +2033,7 @@ class BaseBD2Task(BaseTask):
                     time.sleep(max(0.0, float(interval)))
             time.sleep(SCROLL_POINTER_SETTLE_SECONDS)
 
-        self.operate(action, block=True, restore_cursor=True)
+        self.operate(_front_given_back(self, action, pin=False), block=True, restore_cursor=True)
         if turned:
             self.sleep(after_sleep)
         return bool(turned)
@@ -1376,7 +2052,18 @@ class BaseBD2Task(BaseTask):
             root = win32gui.GetAncestor(hwnd, 2)  # GA_ROOT
         except Exception:
             return False
-        return hwnd in handles or root in handles
+        if hwnd in handles or root in handles:
+            return True
+        # Another window of the game's own program (not the one the tool
+        # captures) is still the game: the drag cannot land in another
+        # program there.
+        try:
+            import win32process
+
+            ours = {win32process.GetWindowThreadProcessId(handle)[1] for handle in handles}
+            return bool(root) and win32process.GetWindowThreadProcessId(root)[1] in ours
+        except Exception:
+            return False
 
     def _game_window_handles(self) -> set[int]:
         interaction = getattr(self.executor, "interaction", None)
@@ -1384,6 +2071,100 @@ class BaseBD2Task(BaseTask):
         handles = {getattr(window, "hwnd", None), getattr(window, "top_hwnd", None)}
         handles.update(info[0] for info in (getattr(window, "hwnds", None) or []) if info)
         return {handle for handle in handles if handle}
+
+    def say_why_presses_did_nothing(
+        self, label: str, relative_point: tuple[float, float] | None = None
+    ) -> str:
+        """Log, once per run and cause, what Windows says about the game when
+        presses and Esc all left the screen as it was: is the game answering
+        (Windows' 「没有响应」), is it in front, and is the pressed spot on a
+        screen and not under another window.  A player's 问题摘要 then says
+        why on its own (player v0.4.6 2026-11-20: 41 minutes on the 跑商 出售
+        page, the back press, 补按 and Esc ignored, no reason in the report).
+        Returns the line ("" when nothing could be asked, e.g. not Windows)."""
+
+        facts = _game_input_facts(self, relative_point)
+        if not facts:
+            return ""
+        line = f"{label}、补按和 Esc 都没反应，Windows 那边看到：{'；'.join(facts)}。"
+        logged = getattr(self, "_presses_did_nothing_logged", None)
+        if logged is None:
+            logged = set()
+            self._presses_did_nothing_logged = logged
+        if line not in logged:
+            logged.add(line)
+            self.log_warning(line)
+        return line
+
+    def game_input_facts_words(self, relative_point: tuple[float, float] | None = None) -> str:
+        """What Windows says about the game taking input, one line ("" when
+        nothing could be asked), for a stop reason of its own."""
+        return "；".join(_game_input_facts(self, relative_point))
+
+    def real_mouse_click(self, relative_point: tuple[float, float], label: str) -> bool:
+        """Press a harmless button (a back) with the real mouse, once, after
+        the posted clicks, their 补按 and Esc all left the screen as it was.
+
+        Clicks normally reach the game as posted messages (they work with
+        the game behind other windows).  After a remote stream ends the game
+        may take none of them while the player's own mouse still works
+        (player v0.4.26 2026-12-02, 简中, 1920x1080 at 125%: 跑商's shop
+        back, 补按 and Esc ignored, 「我远程串流退出串流之后就会有问题」).
+        A real press goes the player's own way: keys and buttons Windows
+        still holds from the stream are let go first, the game is brought to
+        the front, and the point must show the game (nothing over it).
+        The cursor goes back where it was.  False when it was not pressed."""
+
+        pressed: list[tuple[int, int]] = []
+        refused: list[str] = []
+        released: list[tuple[int, str, int]] = []
+
+        def action():
+            import win32api
+            import win32con
+
+            released.extend(_release_held_inputs())
+            if not self._bring_game_to_foreground():
+                why = getattr(self, "_foreground_why", "")
+                refused.append("游戏窗口没能换到最前面" + (f"（{why}）" if why else ""))
+                return
+            interaction = getattr(self.executor, "interaction", None)
+            capture = getattr(interaction, "capture", None)
+            x = round(float(relative_point[0]) * int(self.width))
+            y = round(float(relative_point[1]) * int(self.height))
+            point = tuple(int(value) for value in capture.get_abs_cords(x, y))
+            if not self._point_on_game(point):
+                refused.append(f"要点的地方被{_window_at_words(point)}盖住（屏幕 {point[0]},{point[1]}）")
+                return
+            win32api.SetCursorPos(point)
+            time.sleep(0.03)
+            win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+            try:
+                time.sleep(REAL_CLICK_DOWN_SECONDS)
+            finally:
+                win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+            time.sleep(0.05)
+            pressed.append(point)
+
+        from src.utils import game_status_bar
+
+        # A real press: the in-game status bar's buttons let it through.
+        with game_status_bar.hold_clicks():
+            self.operate(_front_given_back(self, action, pin=False), block=True, restore_cursor=True)
+        if released:
+            self.log_info(
+                f"{label}：Windows 认为 {_held_words(released)} 还按着"
+                "（串流或远程断开时可能没放开），已放开。"
+            )
+        if not pressed:
+            self.log_info(f"{label}：没用真鼠标点：{refused[0] if refused else '看不到游戏窗口'}。")
+            return False
+        self.log_info(
+            f"{label}：送给游戏的点击、补按和 Esc 都没反应，改用真鼠标点一下"
+            "（串流或远程结束后游戏可能只认真鼠标）。"
+        )
+        self.info_set("鼠标点击", f"{label}：真鼠标 {pressed[0][0]},{pressed[0][1]}")
+        return True
 
     def _game_in_foreground(self) -> bool:
         import win32gui
@@ -1400,6 +2181,7 @@ class BaseBD2Task(BaseTask):
         """
         import win32gui
 
+        self._foreground_why = ""
         if self._game_in_foreground():
             return True
         interaction = getattr(self.executor, "interaction", None)
@@ -1407,17 +2189,26 @@ class BaseBD2Task(BaseTask):
         target = getattr(window, "top_hwnd", None) or getattr(window, "hwnd", None)
         if not target:
             return False
+        if not _input_desktop_open():
+            self._foreground_why = _what_is_in_front()
+            return False
         for attempt in range(FOREGROUND_ATTEMPTS):
             try:
                 if attempt == 0:
                     win32gui.SetForegroundWindow(target)
                 else:
-                    _set_foreground_attached(target)
+                    way = _set_foreground_attached(target)
+                    if way in FOREGROUND_WAY_WORDS and way != getattr(self, "_foreground_way_logged", ""):
+                        self._foreground_way_logged = way
+                        self.log_info(
+                            f"游戏窗口被 Windows 挡着不让换到前面，{FOREGROUND_WAY_WORDS[way]}才换到前面。"
+                        )
             except Exception:
                 pass
             time.sleep(0.4)
             if self._game_in_foreground():
                 return True
+        self._foreground_why = _what_is_in_front()
         return False
 
     def hold_key(self, key: str, seconds: float, after_sleep: float = 0.0) -> bool:
@@ -1440,6 +2231,64 @@ class BaseBD2Task(BaseTask):
         self.info_set("按键移动", f"{key} {seconds:.2f}s")
         self.sleep(after_sleep)
         return True
+
+    def hold_keys(self, steps, after_sleep: float = 0.0) -> bool:
+        """Hold movement keys together, each for its own time (W+D walks
+        diagonally; Leo 11-18).  One step goes through hold_key."""
+        steps = tuple(steps)
+        if len(steps) == 1:
+            return self.hold_key(steps[0].key, steps[0].seconds, after_sleep=after_sleep)
+        codes = {"w": 0x57, "a": 0x41, "s": 0x53, "d": 0x44}
+        text = "+".join(f"{step.key}{step.seconds:.2f}" for step in steps)
+        if not self._send_game_keys([(codes[step.key], step.seconds) for step in steps]):
+            self.info_set("按键移动", f"{text} 未发送：游戏窗口不在最前面")
+            self.log_warning(
+                "游戏窗口不在最前面，已停止键盘移动，避免按键打到其他窗口。"
+                "运行需要走位的任务时请不要操作其他窗口。"
+            )
+            return False
+        self.info_set("按键移动", f"{text}s")
+        self.sleep(after_sleep)
+        return True
+
+    def _send_game_keys(self, presses) -> bool:
+        """Press every (code, seconds) at once and let each go after its own
+        time, with the game in the foreground (see _send_game_key)."""
+        self._wait_unlocked()
+        presses = sorted(((code, max(0.0, float(seconds))) for code, seconds in presses), key=lambda p: p[1])
+        sent = []
+
+        def action():
+            import win32api
+            import win32con
+
+            for _round in range(KEY_FRONT_ROUNDS):  # 不是重试点击：按键途中游戏被换下去才再按一次
+                if not self._bring_game_to_foreground():
+                    return
+                scans = {code: win32api.MapVirtualKey(code, 0) for code, _seconds in presses}
+                down = []
+                try:
+                    for code, _seconds in presses:
+                        win32api.keybd_event(code, scans[code], 0, 0)
+                        down.append(code)
+                    elapsed = 0.0
+                    for code, seconds in presses:
+                        time.sleep(max(0.0, seconds - elapsed))
+                        elapsed = seconds
+                        win32api.keybd_event(code, scans[code], win32con.KEYEVENTF_KEYUP, 0)
+                        down.remove(code)
+                    held = self._game_in_foreground()
+                finally:
+                    for code in down:
+                        win32api.keybd_event(code, scans[code], win32con.KEYEVENTF_KEYUP, 0)
+                if held:
+                    sent.append(True)
+                    return
+                self.log_info("按键途中游戏窗口被换到后面，这一下可能没收到，重新按一次。")
+            sent.append(True)
+
+        self.operate(_front_given_back(self, action, pin=True), block=True, restore_cursor=True)
+        return bool(sent)
 
     def tap_key(self, key: str, after_sleep: float = 0.0) -> bool:
         """Tap one of the game's own shortcut keys (one letter, as the game
@@ -1506,26 +2355,75 @@ class BaseBD2Task(BaseTask):
             return False
         return bool(wait_home(timeout))
 
+    def _wait_unlocked(self) -> bool:
+        """A locked PC takes no key at all: wait for the player to unlock it
+        (up to LOCKED_WAIT_SECONDS), then press.  The run keeps the screen on
+        (keep_awake), so only a PC locked before the run gets here."""
+        if _input_desktop_open():
+            return True
+        self.info_set("快捷键", "电脑锁屏中，等解锁再按")
+        self.log_warning(
+            f"电脑锁屏了，Windows 不让按键送到游戏。解锁后接着跑（最多等 {LOCKED_WAIT_SECONDS // 60} 分钟）。",
+            notify=True,
+        )
+        # Waiting for the player is not a stuck screen: the stuck-screen
+        # watch (15 s with the same picture) rests meanwhile.
+        watch = getattr(self, "_frozen_watch", None)
+        if watch is not None:
+            watch.paused += 1
+        try:
+            unlocked = wait_for(
+                lambda: _input_desktop_open(),
+                LOCKED_WAIT_SECONDS,
+                sleep=self.sleep,
+                poll=LOCKED_LOOK_SECONDS,
+                clock=lambda: time.monotonic(),
+            )
+        finally:
+            if watch is not None:
+                watch.paused -= 1
+                watch.pressed()
+        if not unlocked:
+            return False
+        self.log_info("电脑已解锁，接着按键。")
+        self.sleep(1.0)
+        return True
+
     def _send_game_key(self, code: int, seconds: float) -> bool:
         """Press ``code`` for ``seconds`` with the game in the foreground; the
         key is injected, so the takeover guard ignores it."""
+        self._wait_unlocked()
         sent = []
 
         def action():
             import win32api
             import win32con
 
-            if not self._bring_game_to_foreground():
-                return
-            scan = win32api.MapVirtualKey(code, 0)
-            win32api.keybd_event(code, scan, 0, 0)
-            sent.append(True)
-            try:
-                time.sleep(max(0.0, float(seconds)))
-            finally:
-                win32api.keybd_event(code, scan, win32con.KEYEVENTF_KEYUP, 0)
+            for _round in range(KEY_FRONT_ROUNDS):  # 不是重试点击：按键途中游戏被换下去才再按一次
+                if not self._bring_game_to_foreground():
+                    return
+                scan = win32api.MapVirtualKey(code, 0)
+                win32api.keybd_event(code, scan, 0, 0)
+                try:
+                    time.sleep(max(0.0, float(seconds)))
+                    # Still in front at key-up: the game had the whole press.
+                    held = self._game_in_foreground()
+                finally:
+                    win32api.keybd_event(code, scan, win32con.KEYEVENTF_KEYUP, 0)
+                if held:
+                    sent.append(True)
+                    return
+                self.log_info("按键途中游戏窗口被换到后面，这一下可能没收到，重新按一次。")
+            sent.append(True)  # pressed twice with the game in front at key-down
 
-        self.operate(action, block=True, restore_cursor=True)
+        self.operate(_front_given_back(self, action, pin=True), block=True, restore_cursor=True)
+        if not sent:
+            why = getattr(self, "_foreground_why", "")
+            if why and why != getattr(self, "_foreground_why_logged", ""):
+                # Once per cause: what Windows kept in front, so a report
+                # says why the key could not go (player v0.3.2 2026-11-08).
+                self._foreground_why_logged = why
+                self.log_info(f"游戏窗口没能叫到最前面：{why}")
         return bool(sent)
 
     def scroll_client(
@@ -1536,7 +2434,14 @@ class BaseBD2Task(BaseTask):
         interval: float = 0.1,
         after_sleep: float = 0.0,
     ) -> None:
-        """Send foreground mouse-wheel events at a relative client point."""
+        """Send mouse-wheel events at a relative client point.
+
+        The wheel is posted to the game window.  With the game covered by the
+        player's window it is posted as it is, the game left behind: measured
+        on the 4K 2026-12-04, character list, 5 of 5 moved 600 px each, the same
+        as with the game in front (Leo 「盡量能後台 少被干擾」).  A posted drag
+        did NOT move the list while covered (0 of 5), so drags still borrow the
+        front (drag_client)."""
 
         frame = self.capture_frame()
         height, width = frame.shape[:2]
@@ -1548,10 +2453,14 @@ class BaseBD2Task(BaseTask):
         if interaction is None or not hasattr(interaction, "scroll"):
             raise RuntimeError("当前交互对象不支持鼠标滚轮")
 
+        covered = not self._game_in_foreground()
+
         def action():
             import win32api
 
-            if hasattr(interaction, "force_activate"):
+            if covered:
+                pass  # posted to the window behind: no front taken from the player
+            elif hasattr(interaction, "force_activate"):
                 interaction.force_activate()
             elif hasattr(interaction, "try_activate"):
                 interaction.try_activate()
@@ -1567,7 +2476,11 @@ class BaseBD2Task(BaseTask):
             if pointed:
                 time.sleep(SCROLL_POINTER_SETTLE_SECONDS)
 
-        self.operate(action, block=True, restore_cursor=True)
+        self.operate(
+            action if covered else _front_given_back(self, action, pin=False),
+            block=True,
+            restore_cursor=True,
+        )
         self.sleep(after_sleep)
 
     def _sleep_after_recognition(self) -> None:
@@ -1593,6 +2506,17 @@ class BaseBD2Task(BaseTask):
             brightness_threshold=brightness_threshold,
             gacha_ocr_text=gacha_ocr_text,
         ):
+            return False
+        title = self._page_title_over_home()
+        if title:
+            # A page drawn over the dimmed 主页 (通行证), not a notice: its
+            # blank spot does nothing there, its back arrow goes home.
+            if title != getattr(self, "_page_over_home_logged", ""):
+                self._page_over_home_logged = title
+                self.log_info(
+                    f"{context}：主页字样透过暗下来的画面读得到，但左上角是「{title}」页面，"
+                    "不是公告，不点公告空白处。"
+                )
             return False
 
         now = monotonic()
@@ -1630,6 +2554,24 @@ class BaseBD2Task(BaseTask):
         self._sleep_after_recognition()
         self.operate_click(clear_x, clear_y, after_sleep=0.2)
         return True
+
+    def _page_title_over_home(self) -> str:
+        """The page title read at the top left now ("" when none)."""
+        try:
+            from src.tasks.map_trade.vision import Vision
+
+            vision = getattr(self, "_page_title_vision", None)
+            if vision is None:
+                vision = self._page_title_vision = Vision(self)
+            text = vision.ocr_text(
+                self.capture_frame(), "主页上的页面标题", relative_roi=PAGE_TITLE_RELATIVE_ROI
+            )
+        except (TaskDisabledException, FinishedException):
+            raise
+        except Exception as exc:  # no title read: the notice check stands as before
+            self.info_set("主页上的页面标题 OCR 错误", str(exc))
+            return ""
+        return str(text).strip() if page_title_shown(text) else ""
 
     def open_cartridge_quick_switcher(
         self,
@@ -1698,8 +2640,25 @@ class BaseBD2Task(BaseTask):
         # click, YES-BD2 #23): the keys get their turn too.
         if quick_switch_opened and confirm_quick_switch_page():
             return True
+        # A page the cartridge put up after the first look (镜中之战 恭喜晋级
+        # once its field had loaded, live 4K 2026-12-05) hides the button and
+        # takes every P: closed with its own harmless press (known_popups:
+        # info-only 确认, tap-to-return lines, never 关闭/取消), then the
+        # button once more and the keys after it.
+        close_known = getattr(self, "close_known_popup", None)
+
+        def close_popup() -> bool:
+            return bool(close_known is not None and close_known("进入卡带后", info_only=True))
+
+        if close_popup():
+            self.info_set("当前阶段", "关掉卡带里的弹窗后重试快速切换按钮")
+            if click_quick_switch() and confirm_quick_switch_page():
+                return True
         return self._quick_switch_by_key(
-            ensure_home, confirm_quick_switch_page, home_shown=home_shown
+            ensure_home,
+            confirm_quick_switch_page,
+            home_shown=home_shown,
+            close_popup=close_popup,
         )
 
     def _quick_switch_by_key(
@@ -1707,11 +2666,14 @@ class BaseBD2Task(BaseTask):
         ensure_home: Callable[[], bool],
         confirm_quick_switch_page: Callable[[], bool],
         home_shown: Callable[[], bool] | None = None,
+        close_popup: Callable[[], bool] | None = None,
     ) -> bool:
         """Last resort when the quick-switch button never read: the game's own
         keys (Leo 2026-10-11 「主頁進卡帶右下角那個P 也是快捷鍵」).  Still on 主页:
         F into the recent cartridge first.  Then P in the field, twice at most;
-        P is never sent while 主页 shows (there it opens the collection)."""
+        P is never sent while 主页 shows (there it opens the collection).
+        ``close_popup`` closes a page over the cartridge before each P (a
+        popup takes the key and the page never opens)."""
         home_now = home_shown or ensure_home
         if home_now():
             self.log_info(f"还在主页，改按快捷键 {RECENT_CARTRIDGE_KEY} 进最近的卡带。")
@@ -1729,6 +2691,8 @@ class BaseBD2Task(BaseTask):
             if left not in ("none", "left"):
                 self.log_warning(f"切换卡带：撞到怪进了战斗，{left}。")
                 break
+            if close_popup is not None and close_popup():
+                self.log_info("进卡带后有弹窗挡住，已先关掉再按快捷键。")
             self.log_info(f"没认出快速切换按钮，第{press}次改按快捷键 {QUICK_SWITCH_KEY}。")
             if not self.tap_key(QUICK_SWITCH_KEY, after_sleep=1.5):
                 break
@@ -1780,24 +2744,18 @@ class BaseBD2Task(BaseTask):
         return True
 
     def clear_field_followers(self) -> str:
-        """The square (Leo 2026-10-20): wait 5 s in place once the "!" shows so
-        the crowd has come over, press it, and fall back to the F key.  Once
-        they were sent away today (镜中之战 runs first) there is no wait, only
-        a quick look (「鏡中之戰趕走過 工具就記錄一下 廣場就不用等了」)."""
-        from src.utils.field_followers import FOLLOWERS_DISMISSED, dismissed_today
+        """The square, 末日之书, 救赎之塔 and the 跑商/跑图 entry: a quick look
+        for the F "!" and a press when it shows, falling back to the F key.
+        No more 5 s look + 5 s gather when 派遣 was not claimed today: it comes
+        from 每日结算 since the 2026-12-03 game update (Leo 12-04 「現在都不
+        需要派遣了 已經包含在一鍵裡面」)."""
+        from src.utils.field_followers import FOLLOWERS_DISMISSED
 
-        if dismissed_today():
-            outcome = self.dismiss_field_followers(
-                appear_seconds=FIELD_FOLLOWERS_QUICK_LOOK_SECONDS,
-                use_key=True,
-                even_if_done_today=True,
-            )
-        else:
-            outcome = self.dismiss_field_followers(
-                appear_seconds=FIELD_FOLLOWERS_LOOK_SECONDS,
-                gather_seconds=FIELD_FOLLOWERS_GATHER_SECONDS,
-                use_key=True,
-            )
+        outcome = self.dismiss_field_followers(
+            appear_seconds=FIELD_FOLLOWERS_QUICK_LOOK_SECONDS,
+            use_key=True,
+            even_if_done_today=True,
+        )
         if outcome == FOLLOWERS_DISMISSED:
             # 「點掉也要等個1.5秒 才走」 (Leo 2026-10-20).
             self.sleep(FIELD_FOLLOWERS_SETTLE_SECONDS)
@@ -1820,6 +2778,7 @@ class BaseBD2Task(BaseTask):
         from src.utils import task_vision
         from src.utils.field_followers import (
             FIELD_TALK_ICON_TEMPLATE,
+            FOLLOWERS_ABSENT,
             FOLLOWERS_DISMISSED,
             FOLLOWERS_DONE_TODAY,
             FOLLOWERS_STILL_VISIBLE,
@@ -1874,6 +2833,17 @@ class BaseBD2Task(BaseTask):
 
         if gather_seconds > 0:
             self.info_set("跟随角色按钮", "等待跟随角色靠过来")
+        def crowd() -> bool:
+            from src.utils.follower_balloons import find_balloons, MIN_CROWD
+
+            frame = self.capture_frame()
+            seen = len(find_balloons(frame)) if frame is not None else 0
+            self.info_set("派遣头上感叹号", str(seen))
+            return seen >= MIN_CROWD
+
+        # A crowd still walking over is no longer waited for (派遣 comes from
+        # 每日结算 since 2026-12-03); only the after-press check uses it.
+        started = monotonic()
         outcome = dismiss_field_followers(
             observe,
             click,
@@ -1881,14 +2851,78 @@ class BaseBD2Task(BaseTask):
             appear_seconds=appear_seconds,
             gather_seconds=gather_seconds,
             press_key=press_key if use_key else None,
+            crowd=crowd,
+            crowd_wait_seconds=0.0,
         )
+        waited = monotonic() - started
+        where = str(getattr(self, "name", "") or "箱庭")
         if outcome == FOLLOWERS_DISMISSED:
             mark_dismissed()
-            self.log_info("箱庭：跟随角色已用F键感叹号赶走。")
+            self.log_info(f"派遣：{where}按F键感叹号，跟随角色已领走（找了 {waited:.1f} 秒）。")
         elif outcome == FOLLOWERS_STILL_VISIBLE:
-            self.log_info("箱庭：按了两次F键感叹号，图标仍在，继续原流程。")
+            self.log_info(f"派遣：{where}按了F键感叹号，图标仍在，没领到，继续原流程。")
             self._save_flow_diagnostic("field_followers_still_visible")
+        elif outcome == FOLLOWERS_ABSENT:
+            self.log_info(f"派遣：{where}找了 {waited:.1f} 秒，F键上没出现感叹号。")
+        self.note_dispatch(outcome, waited)
         return outcome
+
+    def note_dispatch(self, outcome: str, waited: float = 0.0) -> None:
+        """Keep what this look at 派遣 found for today's record and say it on
+        the run's row (Leo 2026-11-09 「當天有沒有派遣 要記錄下來」)."""
+        from src.utils import field_followers
+
+        where = str(getattr(self, "name", "") or "箱庭")
+        record = field_followers.note_look(outcome, where, waited=waited)
+        if record is None:
+            return
+        # No 派遣 row on the status page any more (Leo 12-04 「最下面的派遣提示
+        # 不需要了」); the record stays for the log only.
+        if outcome == field_followers.FOLLOWERS_DISMISSED:
+            note = "派遣已领"
+        elif outcome == field_followers.FOLLOWERS_STILL_VISIBLE:
+            note = "派遣按了没消失"
+        else:
+            return  # nothing seen here: the day's record says it, the row stays quiet
+        try:
+            from src.tasks import run_report
+
+            run_report.add_current_note(note)
+        except Exception:
+            pass
+
+    def clear_followers_in_way(self) -> bool:
+        """Send away a 派遣 crowd that is in the way now, without the entry's
+        5 s wait.  True when something was pressed (look again after it).
+
+        The entry look can miss the crowd: it comes a moment after the field
+        loads (slow PC or network), or the look ran out first.  The crowd then
+        stands in front of what the task looks for, and its "!" takes the F
+        slot (player via Leo 2026-11-27 「派遣没领取挡住入口的标志就会不动了」).
+        Pressed only on what is seen: the F "!" (field_followers), else a
+        crowd of head balloons (follower_balloons) gets the F key once.
+        """
+        from src.utils.field_followers import (
+            FOLLOWERS_DISMISSED,
+            FOLLOWERS_STILL_VISIBLE,
+            KEY_PRESSED_BLIND,
+        )
+        from src.utils.follower_balloons import crowd_seen
+
+        outcome = self.dismiss_field_followers(
+            appear_seconds=FIELD_FOLLOWERS_QUICK_LOOK_SECONDS,
+            use_key=True,
+            even_if_done_today=True,
+        )
+        if outcome in (FOLLOWERS_DISMISSED, FOLLOWERS_STILL_VISIBLE):
+            self.sleep(FIELD_FOLLOWERS_SETTLE_SECONDS)
+            return True
+        if not crowd_seen(self.capture_frame()):  # 有备案：上面已先看过 F 键的「!」，这里是第二种看法
+            return False
+        self.log_info("派遣：画面上有一群头顶「!」的跟随角色挡着，F 键上没认到「!」，按一次 F 领掉。")
+        self.tap_key(FIELD_FOLLOWERS_KEY, after_sleep=FIELD_FOLLOWERS_SETTLE_SECONDS)
+        self.note_dispatch(KEY_PRESSED_BLIND)
+        return True
 
     def _retry_recent_cartridge_entry(
         self,
@@ -1905,11 +2939,18 @@ class BaseBD2Task(BaseTask):
         self.info_set("当前阶段", "重试点击最近卡带")
         if not ensure_home():
             return False
+        # The first verdict may have been read through a panel over 主页 (live
+        # 4K 2026-12-05: 镜中之战 「反复战斗结果」 over it, p95 57, 「非 PVP」
+        # m=0.800; 0.989 PVP once it was gone): judged again on this 主页.
+        try:
+            recent_cartridge_is_pvp = self._recent_cartridge_is_pvp()
+        except RuntimeError:
+            recent_cartridge_is_pvp = False
         self._sleep_after_recognition()
         self.info_set("当前阶段", "点击最近卡带")
         self.operate_click(*CARTRIDGE_RECENT_ENTRY_POINT, after_sleep=0.0)
         if self._handle_recent_cartridge_special_pages(
-            allow_pvp_pages=False,
+            allow_pvp_pages=recent_cartridge_is_pvp,
         ) is CartridgeSpecialPageResult.BLOCKED:
             return False
         return click_quick_switch()
@@ -2077,10 +3118,16 @@ class BaseBD2Task(BaseTask):
                     if reward_clear_frames >= 2:
                         self.info_set(reward_pending, "已确认关闭")
                         reward_pending = None
-            if allow_pvp_pages and not reward_pending:
+            if not reward_pending:
+                # 恭喜晋级 / 段位下滑 + 确认 on one frame prove themselves (an
+                # info-only page, known_popups.CONFIRM_ONLY_TITLES): the
+                # recent-cartridge picture check (0.95) is no gate for them.
+                # Live 4K 2026-12-05: 「恭喜晋级。 确认」 was read here on the
+                # retry press (allow_pvp_pages=False) and left alone; 每周跑图
+                # waited a minute behind it and reported 「第1章进不去」.
                 text, action_name, target_box = self._pvp_special_page_action(
                     boxes,
-                    allow_season_reward=allow_season_reward,
+                    allow_season_reward=allow_season_reward and allow_pvp_pages,
                 )
             self.info_set("最近卡带特殊页面 OCR", text or "-")
 

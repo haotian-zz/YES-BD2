@@ -10,6 +10,7 @@ from qfluentwidgets import FluentIcon
 
 from src.tasks import run_report
 from src.tasks.BaseBD2Task import BaseBD2Task
+from src.tasks import daily_settle
 from src.tasks.claim_page import (
     CLAIM_GREY,
     CLAIM_NO_BUTTON,
@@ -177,18 +178,67 @@ class MailRewardTask(_ClaimTaskBase):
         return True
 
 
-class MissionRewardTask(_ClaimTaskBase):
+# Leo 2026-12-03 「可以在結尾的時候 你再打開一次每日結算來確認」, 「任務獎勵也
+# 包含在每日結算的一鍵領取裡面」: 任务奖励 runs last in 一键日常, so its visit
+# to 每日结算 presses 一键进行 once more (what lit up during the run: missions,
+# more 营业额, the 末日之书 / 恶魔城 battles' 游戏内容奖励), then any of these
+# rows still lit.  The hunts have no count set by then, so nothing is spent.
+SETTLE_AGAIN_KEY = "最后再看一次每日结算"
+SETTLE_AGAIN_TEXT = "一键日常最后领任务奖励时，在每日结算再按一次一键进行，还亮着的收菜、常客圣石、游戏内容奖励也一起领。"
+SETTLE_AGAIN_ROWS = (
+    daily_settle.RESTAURANT_SALES,
+    daily_settle.FISH_TRAP,
+    daily_settle.REGULARS,
+    daily_settle.CONTENT_REWARDS,
+)
+
+
+class MissionRewardTask(daily_settle.DailySettleMixin, _ClaimTaskBase):
+    """每日结算's 任务奖励 row (game update 2026-12-03, Leo 「任務獎勵也可以在每日
+    結算裡面領吧」): one 领取 there takes the daily and weekly mission rewards.
+    The old 任务 page is the way back when that row is not on the page."""
+
     claim_log_name = "mission"
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.name = "领取任务奖励"
-        self.description = "打开任务页，一键领取每日任务与每周任务的全部奖励。"
+        self.description = "在每日结算按「任务奖励」的领取，每日和每周任务奖励一起领。"
         self.icon = FluentIcon.ACCEPT
         self.default_config["领取每周任务"] = True
         self.config_description["领取每周任务"] = "领完每日任务后切到每周任务页再领取一次。"
+        self.default_config[SETTLE_AGAIN_KEY] = True
+        self.config_description[SETTLE_AGAIN_KEY] = SETTLE_AGAIN_TEXT
+
+    def _settle_rows_to_press(self) -> tuple:
+        if not bool(self.config.get(SETTLE_AGAIN_KEY, True)):
+            return (daily_settle.MISSION_REWARDS,)
+        return (daily_settle.MISSION_REWARDS,) + SETTLE_AGAIN_ROWS
 
     def run_claim(self) -> bool:
+        again = bool(self.config.get(SETTLE_AGAIN_KEY, True))
+        results = self._settle_rows(
+            self._settle_rows_to_press(), one_click_first="任务奖励" if again else ""
+        )
+        row = results.get(daily_settle.MISSION_REWARDS.label)
+        if row in (daily_settle.ROW_CLAIMED, daily_settle.ROW_DONE):
+            self.info_set("任务奖励结果", daily_settle.results_text(results))
+            for extra in SETTLE_AGAIN_ROWS:
+                if results.get(extra.label) == daily_settle.ROW_FAILED:
+                    # 任务奖励 is in; the extra row stays for tomorrow's look.
+                    run_report.add_current_note(f"每日结算「{extra.label}」按了没确认领到")
+            if results.get(daily_settle.HOME_KEY) == daily_settle.ROW_FAILED:
+                return self._claim_fail("每日结算返回主页")
+            return True
+        if row == daily_settle.ROW_FAILED:
+            return self._claim_fail("每日结算领取任务奖励")
+        # Page not opened, or no 任务奖励 row on it: the old 任务 page.
+        self.log_info("领取任务奖励：每日结算上没找到任务奖励，改走任务页。")
+        if results and not self._wait_for_home_confirmation("任务奖励回主页", timeout=5.0):
+            return self._claim_fail("每日结算返回主页")
+        return self._claim_on_mission_page()
+
+    def _claim_on_mission_page(self) -> bool:
         if not self._open_page_from_home("任务", MISSION_ENTRY_POINT, MISSION_TITLE_KEYWORDS):
             return self._claim_fail("打开任务页")
         if not self._switch_tab("每日任务", FIRST_TAB_POINT, DAILY_MISSION_TITLE):
@@ -254,10 +304,27 @@ class PassRewardTask(_ClaimTaskBase):
         self._pass_misses: dict[str, str] = {}
         claimed = 0
         scrolls = 0
-        for _step in range(PASS_MAX_CARDS * PASS_MAX_VISITS + PASS_LIST_SCROLL_ROUNDS + 1):
+        rechecked: set[str] = set()
+        last_look = False
+        for _step in range(
+            PASS_MAX_CARDS * (PASS_MAX_VISITS + 2) + 2 * PASS_LIST_SCROLL_ROUNDS + 2
+        ):
             frame = self.capture_frame()
             target = self._next_pass_badge(frame, skipped)
             if target is None:
+                if scrolls >= PASS_LIST_SCROLL_ROUNDS and not last_look:
+                    last_look = True
+                    if self._recheck_skipped(None, skipped, visits, rechecked):
+                        # Passes left grey with their red ◆! still on: one
+                        # last look from the top of the list, in case the
+                        # press on the card was not taken and the button
+                        # read was the pass shown before (YES-BD2 #89).
+                        for _ in range(scrolls):
+                            self.scroll_client(
+                                PASS_LIST_SCROLL_POINT, 1, count=3, interval=0.05, after_sleep=0.8
+                            )
+                        scrolls = PASS_LIST_SCROLL_ROUNDS
+                        continue
                 if scrolls >= PASS_LIST_SCROLL_ROUNDS:
                     break
                 scrolls += 1
@@ -276,6 +343,8 @@ class PassRewardTask(_ClaimTaskBase):
             if not self._claim_badged_pass(key, badge_y):
                 return self._claim_fail(f"领取{key}")
             claimed += 1
+            if key not in self._pass_misses:
+                self._recheck_skipped(key, skipped, visits, rechecked)
         self.info_set("通行证数量", claimed)
         if not claimed and not skipped:
             # Said in the run report too: a pass the game shows as claimable
@@ -289,6 +358,39 @@ class PassRewardTask(_ClaimTaskBase):
         if not self._leave_to_home("通行证", PASS_TITLE_KEYWORDS):
             return self._claim_fail("通行证返回主页")
         return True
+
+    def _recheck_skipped(
+        self, key: str | None, skipped: dict[str, str], visits: dict[str, int], rechecked: set[str]
+    ) -> bool:
+        """A claim can make another pass claimable: one more look at the
+        passes left as having nothing to claim (grey or no 全部获得).
+
+        YES-BD2 #89 (player 2560x1440, 简中, 2026-11-20 10:43): Blood Royale
+        赛季通行证 kept its red ◆! with 全部获得 grey and no badged tab, was
+        left after two looks; then 沙漠之花席比雅角色通行证's 任务 tab was
+        claimed (「完成任务4/4完成！」), and afterwards Blood Royale's 任务
+        tab carried a red ◆! (the player's picture): never looked at again.
+        Once per pass, so a badge for something 全部获得 cannot claim does
+        not loop.  ``key`` None: the end of the list (no claim to name).
+        True when a pass is looked at again."""
+        again = [
+            other
+            for other, why in skipped.items()
+            if other != key and other not in rechecked and why in PASS_MISS_REASONS.values()
+        ]
+        for other in again:
+            del skipped[other]
+            visits[other] = PASS_MAX_VISITS - 1
+            rechecked.add(other)
+        if again:
+            names = "、".join(f"「{other}」" for other in again)
+            if key is None:
+                self.log_info(f"通行证：{names} 红点还在但读到灰的，最后再打开看一次。")
+            else:
+                self.log_info(
+                    f"通行证「{key}」领到了，之前没东西可领的 {names} 再看一次（领完可能有新的）。"
+                )
+        return bool(again)
 
     @staticmethod
     def _pass_caption_boxes(boxes: list) -> list:

@@ -216,6 +216,16 @@ SALE_LIST_DRAG_X = 1300 / FHD_1080.width
 SALE_LIST_DRAG_TOP = 330 / FHD_1080.height
 SALE_LIST_DRAG_BOTTOM = 870 / FHD_1080.height
 SALE_LIST_DRAG_SECONDS = 0.5
+# A second pull down, pressed on the first item card (left column, first
+# row), only when the usual one at (SALE_LIST_DRAG_X, SALE_LIST_DRAG_TOP)
+# did not move the list at all.  The game shows the sections below 食物 only
+# after a pull (Leo 「每次點開卡帶 程式都會下拉一下 讓其他種類載入」); with only
+# a few cards the usual spot is empty space, the list did not move and 葡萄,
+# in the section below, was never shown (player v0.3.16 2026-11-15,
+# 剧情游戏卡3 with two 食物 cards).
+SALE_LIST_PULL_X = 620 / FHD_1080.width
+SALE_LIST_PULL_FROM_Y = 225 / FHD_1080.height
+SALE_LIST_PULL_TO_Y = 765 / FHD_1080.height
 SALE_LIST_MAX_SCROLLS = 15
 # Drag up in steps until the list stops moving (it is at the top).
 SALE_LIST_TOP_ATTEMPTS = 8
@@ -238,6 +248,19 @@ SALE_RESERVE_MIN_SLACK = 300
 SALE_RESERVE_SLACK_RATIO = 0.20
 SALE_MIN_POINT = (677 / FHD_1080.width, 721 / FHD_1080.height)
 SALE_MAX_POINT = (903 / FHD_1080.width, 724 / FHD_1080.height)
+# The dialog's real MIN button (MIN | -10 | +10 | MAX; SALE_MIN_POINT sits on -10,
+# which only reaches 1 from a freshly opened dialog).  Read off Leo's 2026-11-10
+# frames; used by the one-unit developer test.
+SALE_ONE_UNIT_POINT = (562 / FHD_1080.width, 721 / FHD_1080.height)
+# − and + beside the slider, -10 and +10 under it (same frames): an exact
+# count the slider's pixels cannot hit is reached with them.
+SALE_MINUS_ONE_POINT = (524 / FHD_1080.width, 666 / FHD_1080.height)
+SALE_PLUS_ONE_POINT = (938 / FHD_1080.width, 666 / FHD_1080.height)
+SALE_MINUS_TEN_POINT = (675 / FHD_1080.width, 721 / FHD_1080.height)
+SALE_PLUS_TEN_POINT = (788 / FHD_1080.width, 721 / FHD_1080.height)
+# Stepping is for the last few: further away the slider goes first.
+SALE_STEP_MAX_DELTA = 59
+SALE_STEP_ROUNDS = 3
 SALE_CONFIRM_POINT = (1312 / FHD_1080.width, 728 / FHD_1080.height)
 SALE_CLOSE_POINT = (1420 / FHD_1080.width, 323 / FHD_1080.height)
 SALE_SLIDER_REGION = (
@@ -263,9 +286,21 @@ SALE_OCR_INTERVAL = 0.25
 SALE_COMPLETION_TIMEOUT = 8.0
 SALE_COMPLETION_INTERVAL = 0.25
 SALE_COMPLETION_STABLE_HITS = 2
-# Card stock number, in name-box heights from the name's top left (FHD
-# sell_page fixture: name 香草牛排 at x=435 y=149 h=20, stock 2650 at
-# x=378..423 y=198..219).
+# The shop's gold count, top right (FHD sell_short_list_player_1080_v0316:
+# 「8,710,926」 at x 1600..1712, y 45..73; the 「普通」 line under it is left
+# out).  It rises the moment a sale goes through, and reading this small
+# area takes a few hundredths of a second where the whole page takes ~3 s
+# at 2K (Leo's own run 2026-12-04: each sale waited ~8 s on page reads).
+SALE_GOLD_REGION = (
+    1540 / FHD_1080.width,
+    30 / FHD_1080.height,
+    1745 / FHD_1080.width,
+    85 / FHD_1080.height,
+)
+SALE_GOLD_PATTERN = re.compile(r"[0-9]{1,3}(?:[,，.][0-9]{3})*")
+# Card stock number, in name-box heights from the name's top left (the
+# 1440x810 sell_page fixture: name 香草牛排 at x=435 y=149 h=20, stock 2650
+# at x=378..423 y=198..219; in an FHD frame card names start near x=596).
 SALE_CARD_STOCK_LEFT_LINES = 5.0
 SALE_CARD_STOCK_RIGHT_SLACK_LINES = 0.3
 SALE_CARD_STOCK_TOP_LINES = 1.6

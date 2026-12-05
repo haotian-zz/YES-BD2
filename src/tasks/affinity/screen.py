@@ -12,8 +12,9 @@ Detail page (a card pressed): the white panel on the right shows the
 character and costume names, 「LV.20 MAX」 or 「LV.16」, 「谈心记录 3/15」 and
 the buttons 赠送礼物 / 谈心 / 快速谈心; below LV20 the 谈心 button carries
 「1/1」 (one talk today) or 「0/1」 (used).  At LV15 a costume can be locked
-(「完成服装潜力释放后解锁下一级」): its affinity does not rise until the
-costume's potential is released.
+(「完成服装潜力释放后解锁下一级」; new costumes at LV10): its affinity
+does not rise until the costume's potential is released, a talk only adds
+to 谈心记录.
 """
 
 from __future__ import annotations
@@ -22,7 +23,7 @@ import re
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 
-from src.tasks.affinity.answers import normalize
+from src.tasks.affinity.answers import known_costume_name, normalize
 
 MAX_LEVEL = 20
 RECORD_FULL = 15
@@ -55,7 +56,9 @@ DETAIL_BACK_POINT = (138, 40)
 # stray letters (「f」 on 白缕轻缠木乃伊, 4K clone 2026-10-21).
 DETAIL_NAME_MAX_X = 1300
 NAME_MIN_RATIO = 0.6
-LOCKED_WORDS = ("潜力释放", "解锁下一级")
+# 简中 「完成服装潜力释放后解锁下一级」; 繁中 「完成服裝潛能解放後即解鎖下一等級」
+# (2K clone 2026-11-25), read simplified as 潜能解放 / 解锁下一等级.
+LOCKED_WORDS = ("潜力释放", "解锁下一级", "潜能解放", "解锁下一等级")
 # 谈心 opens 「谈心 / 将与 X 进行谈心。… [取消] [确认]」 (2K clone 2026-10-21).
 TALK_DIALOG_ROI = (600, 360, 720, 330)
 TALK_DIALOG_CONFIRM_POINT = (1072, 628)
@@ -74,6 +77,10 @@ class Card:
     level: int | None
     press: tuple[int, int]  # reference point that opens it
     owned: bool = True  # False: 「未拥有」 read on its picture
+    # The 「(66%)」 after the level; None when not read.  A locked costume
+    # gains no affinity, so it always shows 0% (list_2k: LV.15 (0%) locked,
+    # 白缕轻缠木乃伊 LV.15 (20%) open).
+    percent: int | None = None
 
     @property
     def key(self) -> str:
@@ -137,6 +144,18 @@ def read_level(text: str) -> int | None:
     return level if 1 <= level <= MAX_LEVEL else None
 
 
+_PERCENT = re.compile(r"\((\d{1,3})%")
+
+
+def read_percent(text: str) -> int | None:
+    """The 「(66%)」 of a level line: 66; None when not read."""
+    match = _PERCENT.search(str(text).replace(" ", ""))
+    if match is None:
+        return None
+    value = int(match.group(1))
+    return value if value <= 100 else None
+
+
 def unowned_label(text: str) -> bool:
     """The short 「未拥有」 on a greyed card (not the game's longer toast)."""
     text = normalize(text)
@@ -184,11 +203,14 @@ def parse_cards(boxes: list) -> list[Card]:
         character = above(CHARACTER_LINE_ABOVE)
         if costume is None:
             continue
+        character_name = normalize(_text(character)) if character is not None else ""
         cards.append(
             Card(
-                costume=normalize(_text(costume)),
-                character=normalize(_text(character)) if character is not None else "",
+                # 有备案：认不出的名字只在题库里同角色恰好一件只差一个字时改正（自雷→白雷）
+                costume=known_costume_name(_text(costume), character_name),
+                character=character_name,
                 level=read_level(_text(level_box)),
+                percent=read_percent(_text(level_box)),
                 press=(
                     round(lx + CARD_PRESS_RIGHT_OF_LEVEL),
                     round(ly - CARD_PRESS_ABOVE_LEVEL),

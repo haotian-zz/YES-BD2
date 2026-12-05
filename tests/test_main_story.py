@@ -41,6 +41,37 @@ class PicturesTest(unittest.TestCase):
         x, y = reading.point
         self.assertLess(abs(x - 1640), 15)  # the skip icon, over its F2 cap
 
+    def test_story_row_on_bright_maps(self):
+        """A player 2026-11-09: 「地图有点亮的那种」 story frames were not known.
+        Live 4K looks (snow, a pale sky, a gold hall): the white-only icon reads
+        0.39-0.54 there, under SKIP_MIN; the caps' dark letters still tell it."""
+        for name in (
+            "story_row_bright_snow.jpg",
+            "story_row_bright_snow2.jpg",
+            "story_row_bright_pale.jpg",
+            "story_row_bright_gold.jpg",
+        ):
+            frame = frame_with(name, (1450, 0))
+            frame[170:, :] = 230  # the bright map goes on below
+            self.assertLess(screen.skip_icon(frame)[0], screen.SKIP_MIN, name)  # the old cue alone missed it
+            reading = screen.read_pictures(frame)
+            self.assertIsNotNone(reading, name)
+            self.assertEqual(Kind.SKIP, reading.kind, name)
+            x, y = reading.point
+            self.assertLess(abs(x - 1640), 15, name)
+            self.assertLess(abs(y - 60), 15, name)
+
+    def test_caps_letters_are_not_seen_without_the_row(self):
+        for frame in (frame_with("field_top_020.jpg", (1450, 0)), BLACK, np.full((1080, 1920, 3), 235, np.uint8)):
+            self.assertLess(screen.skip_keys(frame)[0], screen.SKIP_KEYS_MIN)
+
+    def test_f1_or_f3_read_when_f2_is_lost(self):
+        frame = np.full((1080, 1920, 3), 235, np.uint8)
+        for cap, x in (("F1", 1505), ("F3", 1745)):
+            reading = screen.read(frame, [box(cap, x, 95, 26, 20)])
+            self.assertEqual(Kind.SKIP, reading.kind, cap)
+            self.assertLess(abs(reading.point[0] - 1640), 15, cap)
+
     def test_skip_dialog_tall_and_short(self):
         for name, confirm_y in (("skip_dialog_tall_046.jpg", 780), ("skip_dialog_short_262.jpg", 628)):
             reading = screen.read_pictures(frame_with(name, (700, 560)))
@@ -732,19 +763,21 @@ class BattleWaitTest(unittest.TestCase):
     def test_turn_one_alone_is_a_battle(self):
         self.assertEqual(Kind.BATTLE, screen.read(frame_with("turn1_corner_live.jpg", (1550, 930)), []).kind)
 
-    def test_pressed_once_after_sixty_seconds(self):
+    def test_pressed_once_after_ten_seconds(self):
+        # Leo 11-30 「過劇情1分鐘自動戰鬥改成10秒」.
+        self.assertEqual(10.0, story.AUTO_AFTER)
         wait = story.BattleWait(0.0)
-        self.assertFalse(wait.look(30.0, True, "sp0/20"))
-        self.assertFalse(wait.look(59.0, True, "sp0/20"))
-        self.assertTrue(wait.look(60.0, True, "sp0/20"))
-        self.assertFalse(wait.look(61.0, True, "sp0/20"))
+        self.assertFalse(wait.look(5.0, True, "sp0/20"))
+        self.assertFalse(wait.look(9.0, True, "sp0/20"))
+        self.assertTrue(wait.look(10.0, True, "sp0/20"))
+        self.assertFalse(wait.look(11.0, True, "sp0/20"))
 
     def test_second_way_only_if_turn_one_stays_then_no_more(self):
         wait = story.BattleWait(0.0)
-        self.assertTrue(wait.look(60.0, True, ""))
-        self.assertFalse(wait.look(67.0, True, ""))
-        self.assertTrue(wait.look(68.5, True, ""))
-        self.assertFalse(wait.look(90.0, True, ""))
+        self.assertTrue(wait.look(10.0, True, ""))
+        self.assertFalse(wait.look(17.0, True, ""))
+        self.assertTrue(wait.look(18.5, True, ""))
+        self.assertFalse(wait.look(40.0, True, ""))
 
     def test_never_after_the_turn_ran(self):
         wait = story.BattleWait(0.0)
@@ -757,7 +790,7 @@ class BattleWaitTest(unittest.TestCase):
         wait = story.BattleWait(0.0)
         wait.look(1.0, True, "")
         wait.look(2.0, False, "")
-        self.assertTrue(wait.look(60.0, True, ""))
+        self.assertTrue(wait.look(10.0, True, ""))
 
     def test_never_after_the_player_acted(self):
         wait = story.BattleWait(0.0)
@@ -771,8 +804,8 @@ class BattleWaitTest(unittest.TestCase):
         wait = story.BattleWait(0.0)
         wait.look(0.5, True, "15/20")
         wait.look(2.0, True, "0/20")
-        wait.look(30.0, True, "0/20")
-        self.assertTrue(wait.look(60.0, True, "0/20"))
+        self.assertFalse(wait.look(9.0, True, "0/20"))
+        self.assertTrue(wait.look(10.0, True, "0/20"))
 
     def test_auto_already_on_is_never_pressed(self):
         wait = story.BattleWait(0.0)
@@ -815,7 +848,148 @@ class TextTest(unittest.TestCase):
         self.assertEqual(Kind.WALKING, self.kind(box("自動移動中：主線任務", 900, 950, 200)))
         self.assertEqual(Kind.LOADING, self.kind(box("NOW", 1800, 1030), box("LOADING", 1850, 1030)))
         self.assertEqual(Kind.FIELD, self.kind(box("SPACE", 1730, 1000), box("TAB", 1770, 1085)))
-        self.assertEqual(Kind.OTHER, self.kind(box("黎維塔憑著神乎其技的賭技，接連", 780, 520, 450)))
+        # Black narration (Leo's frame): Enter, line after line (player 2026-12-04).
+        self.assertEqual(Kind.DIALOG, self.kind(box("黎維塔憑著神乎其技的賭技，接連", 780, 520, 450)))
+
+
+NARRATION_TW = (box("黎維塔憑著神乎其技的賭技，接連", 742, 496, 436, 34), box("拿下勝利。", 886, 546, 148, 32))
+NARRATION_CN = (box("本剧情发生在剧情游戏卡8「血之狂想曲」和剧情", 646, 498, 626, 34), box("游戏卡9「铁假面」之间。", 790, 546, 340, 32))
+
+
+def narration(name="tw", bright=1.0, chevron=True) -> np.ndarray:
+    frame = cv2.imread(str(FIXTURES / "full" / f"story_black_narration_{name}.jpg"))
+    if not chevron:
+        frame[930:1075, 850:1070] = 0
+    return np.clip(frame.astype(np.float32) * bright, 0, 255).astype(np.uint8)
+
+
+class BlackNarrationTest(unittest.TestCase):
+    """Player 2026-12-04 「自动推剧情，如果剧情刚好在黑色背景纯文字的画面的时候，会卡住不动」.
+
+    The ◇ under black narration is grey (203 at its brightest): cut at 200 for
+    「white」, 2% darker read 0.00, so the screen was 其他画面; black, it counted
+    as loading, and got one Enter and no second way."""
+
+    def test_a_darker_chevron_is_still_the_next_line(self):
+        for bright in (1.0, 0.98, 0.9, 0.8):
+            reading = screen.read_pictures(narration(bright=bright))
+            self.assertIsNotNone(reading, bright)
+            self.assertEqual(Kind.DIALOG, reading.kind, bright)
+        small = cv2.resize(narration(), (1280, 720), interpolation=cv2.INTER_AREA)
+        self.assertEqual(Kind.DIALOG, screen.read_pictures(screen.to_1080(small)).kind)
+
+    def test_the_lines_alone_in_either_language(self):
+        for name, lines in (("tw", NARRATION_TW), ("cn", NARRATION_CN)):
+            frame = narration(name, chevron=False)
+            frame[:170] = 0  # the cn frame's F1/F2/F3 row away: no row, no ◇
+            self.assertIsNone(screen.read_pictures(frame), name)
+            reading = screen.read(frame, list(lines))
+            self.assertEqual(Kind.DIALOG, reading.kind, name)
+            self.assertEqual(screen.NARRATION_POINT, reading.point, name)
+            self.assertTrue(reading.why.startswith(screen.NARRATION_WHY), name)
+
+    def test_the_row_still_comes_first(self):
+        self.assertEqual(Kind.SKIP, screen.read(narration("cn"), list(NARRATION_CN)).kind)
+
+    def test_a_dark_dialog_with_buttons_is_no_narration(self):
+        # The 重新挑戰 dialog over a lost battle (live 2K 2026-11-07, dimmed).
+        boxes = [
+            box("重新挑戰時·將重置我軍和敵軍的生命力及階", 740, 465, 440, 30), box("段，且戰鬥會重新開始。", 840, 500, 240, 30),
+            box("確定要重新挑戰嗎？", 860, 536, 200, 30), box("讀取角色行動", 900, 602, 130, 28),
+            box("取消", 740, 690, 60, 28), box("從上一回合開始", 900, 690, 140, 28), box("從最初開始", 1120, 690, 110, 28),
+        ]
+        self.assertEqual(Kind.OTHER, screen.read(narration(chevron=False), boxes).kind)
+        self.assertEqual(Kind.OTHER, screen.read(narration(chevron=False), [box("取消", 900, 690, 60, 28)]).kind)
+
+    def test_loading_and_the_logo_are_no_narration(self):
+        dark = narration(chevron=False)
+        dark[:] = 0
+        self.assertEqual(Kind.LOADING, screen.read(dark, [box("BROWNDUSII", 817, 490, 280, 60)]).kind)
+        self.assertEqual(Kind.LOADING, screen.read(dark, [box("NOW", 1590, 929), box("LOADING", 1590, 979)]).kind)
+        self.assertIsNone(screen.read_narration(dark, [box("BROWN DUST II", 820, 496, 280, 60)]))
+
+    def test_lines_on_a_bright_screen_are_no_narration(self):
+        bright = np.full((1080, 1920, 3), 120, np.uint8)
+        self.assertIsNone(screen.read_narration(bright, list(NARRATION_TW)))
+
+    def test_lines_off_the_middle_are_no_narration(self):
+        self.assertIsNone(screen.read_narration(narration(chevron=False), [box("背叛之夜", 100, 500, 200, 30)]))
+
+    def test_a_short_new_line_is_a_new_line(self):
+        # 「拿下勝利。」 alone moves the small copy 0.37: no change for moved(…, 1.0).
+        before = narration()
+        after = before.copy()
+        after[530:590] = 0
+        for point in (screen.NARRATION_POINT, screen.DIALOG_POINT):
+            old, new = screen.dialog_line(before, point), screen.dialog_line(after, point)
+            self.assertFalse(screen.moved(old, new, 1.0))
+            self.assertTrue(screen.new_line(old, new), point)
+            self.assertFalse(screen.new_line(old, screen.dialog_line(before.copy(), point)), point)
+
+    def test_words_on_black_are_no_loading(self):
+        self.assertTrue(screen.has_words(list(NARRATION_CN)))
+        self.assertFalse(screen.has_words([box("NOW", 1590, 929), box("LOADING", 1590, 979), box("BROWNDUSII", 817, 490)]))
+
+
+class DarkOtherLoopTest(unittest.TestCase):
+    """The whole loop on a black 其他画面 that stays (narration not told)."""
+
+    def run_on(self, boxes, looks=200):
+        task = story.MainStoryTask.__new__(story.MainStoryTask)
+        clock = {"t": 0.0}
+        seen = {"n": 0}
+        pressed = []
+        dark = np.full((1080, 1920, 3), 1, np.uint8)
+
+        def sleep(seconds):
+            clock["t"] += seconds
+
+        def frame():
+            seen["n"] += 1
+            if seen["n"] > looks:
+                raise Stop
+            clock["t"] += 0.1
+            return dark
+
+        for name, value in {
+            "capture_frame": frame, "sleep": sleep, "_reference_boxes": lambda *a: list(boxes), "info_set": lambda *a: None,
+            "log_info": lambda *a, **k: None, "log_warning": lambda *a, **k: None, "_test_shot": lambda *a: None,
+            "_home_confirmation_ok": lambda *a: False, "pause": lambda: pressed.append("pause"),
+            "_call_player": lambda *a: None, "_in_clone": lambda: False,
+            "tap_key": lambda key, *a: pressed.append(key) or True,
+            "_key": lambda code, label: pressed.append(label) or True,
+            "_click_reference": lambda *a, **k: pressed.append("click"),
+        }.items():
+            setattr(task, name, value)
+        other = screen.Reading(Kind.OTHER, None, "")
+        with mock.patch.object(screen, "read_pictures", return_value=None), \
+                mock.patch.object(screen, "read", lambda *_a: other), \
+                mock.patch.object(story.time, "monotonic", lambda: clock["t"]), \
+                mock.patch.object(screen, "moved", return_value=False):
+            with self.assertRaises(Stop):
+                task.run_state()
+        return pressed
+
+    def test_black_with_words_gets_every_way(self):
+        pressed = self.run_on(NARRATION_CN)
+        self.assertEqual(["Enter", "Enter", "Space", "Esc", "pause"], pressed[:5])
+
+    def test_black_without_words_is_still_loading(self):
+        self.assertEqual(["Enter"], self.run_on([box("NOW", 1590, 929), box("LOADING", 1590, 979)]))
+
+
+class HardStepListTest(unittest.TestCase):
+    def test_the_players_hard_list(self):
+        # 「眼镜与猫·困难」 (player 2026-12-04, 简中): the words as OCR read them from
+        # the report picture, 前往当前探索 read wrong; 当前战斗力 tells it.
+        boxes = [
+            box("眼镜与猫-困难", 236, 28, 280, 40), box("当前战斗力X44801", 1192, 32, 216, 26),
+            box("推荐战斗力X12862", 1422, 34, 212, 20), box("1.寻找通跑的", 266, 135, 124, 26),
+            box("前往当前提累", 186, 997, 128, 27), box("自动进行", 1608, 991, 106, 35),
+        ]
+        reading = screen.read(BLACK, boxes)
+        self.assertEqual(Kind.LIST_AUTO, reading.kind)
+        self.assertEqual((1661, 1008), reading.point)
 
 
 class GuardsTest(unittest.TestCase):

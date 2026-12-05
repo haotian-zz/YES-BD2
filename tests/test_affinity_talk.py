@@ -75,8 +75,48 @@ class ListPageTest(unittest.TestCase):
         by_key = {c.key: c for c in cards}
         self.assertEqual(by_key["白色猫咪/鲁"].level, 20)
         self.assertEqual(by_key["回归偶像/尤里"].level, 15)
+        # The 「(66%)」 after the level: locked ones stay at 0%.
+        self.assertEqual(by_key["回归偶像/尤里"].percent, 66)
+        self.assertEqual(by_key["白缕轻缠木乃伊/内肯达莉亚"].percent, 20)
+        self.assertEqual(by_key["沙漠之刺/露比雅"].percent, 0)
         self.assertEqual(sum(1 for c in cards if c.level == 20), 17)
         self.assertEqual(sum(1 for c in cards if answers.find_costume(c.costume, c.character)), 22)
+
+
+class ListNameMisreadTest(unittest.TestCase):
+    """Leo's 4K 简中 daily 2026-12-05: the list read 白雷 as 「自雷」, the
+    panel read 「白雷」, and 白雷 was skipped as 「打开的不是它」."""
+
+    def test_one_swapped_character_is_put_right(self):
+        cards = screen.parse_cards(
+            [box("自雷", 644, 528), box("尤里", 644, 552), box("LV.20(0%)", 642, 576)]
+        )
+        self.assertEqual("白雷/尤里", cards[0].key)
+        panel = screen.Detail("白雷", "尤里", 20, (15, 15), None, False)
+        self.assertTrue(screen.same_costume(panel, cards[0].key))
+
+    def test_bank_names_and_unknown_names_stay(self):
+        self.assertEqual("白雷", answers.known_costume_name("白雷", "尤里"))
+        self.assertEqual("回归偶像", answers.known_costume_name("回归偶像", "尤里"))
+        # A costume newer than the bank, nothing one character away.
+        self.assertEqual("全新服装", answers.known_costume_name("全新服装", "尤里"))
+        # Another character's name is never borrowed.
+        self.assertEqual("自雷", answers.known_costume_name("自雷", "鲁"))
+        self.assertEqual("自雷", answers.known_costume_name("自雷", ""))
+
+    def test_two_bank_names_one_character_away_stay_as_read(self):
+        import json
+        import tempfile
+
+        entries = [
+            {"character_zh_cn": "甲", "character_zh_tw": "甲", "costume_zh_cn": name, "costume_zh_tw": name}
+            for name in ("学校1楼", "学校3楼")
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "bank.json"
+            path.write_text(json.dumps({"costumes": entries}, ensure_ascii=False), encoding="utf-8")
+            self.assertEqual("学校2楼", answers.known_costume_name("学校2楼", "甲", path))
+            self.assertEqual("学校1楼", answers.known_costume_name("学校1楼", "甲", path))
 
 
 class DetailPageTest(unittest.TestCase):
@@ -105,6 +145,32 @@ class DetailPageTest(unittest.TestCase):
             (detail.key, detail.level, detail.daily, detail.locked),
             ("沙漠之刺/露比雅", 15, 1, True),
         )
+
+    def test_locked_lv15_on_the_traditional_client(self):
+        # 繁中 2K clone 2026-11-25: 「完成服裝潛能解放後即解鎖下一等級」, not the
+        # 简中 「完成服装潜力释放后解锁下一级」; it was read as not locked.
+        from src.utils.game_text import to_tool_text
+
+        path = FIXTURES / "detail_lv15_locked_tw_1080p.jpg"
+        header = real_reference_boxes(path, screen.DETAIL_HEADER_ROI)
+        button = real_reference_boxes(path, screen.DETAIL_TALK_BUTTON_ROI)
+        for found in header + button:
+            found.name = to_tool_text(found.name, True)
+        detail = screen.parse_detail(header, " ".join(b.name for b in button))
+        self.assertEqual(
+            (detail.key, detail.level, detail.record, detail.daily, detail.locked),
+            ("沙漠之刺/露比雅", 15, (11, 15), 1, True),
+        )
+
+    def test_lock_line_words_of_both_clients(self):
+        for line in ("完成服装潜力释放后解锁下一级", "完成服裝潛能解放後即解鎖下一等級"):
+            detail = screen.parse_detail(
+                [box("露比雅", 926, 110), box("沙漠之刺", 926, 140), box("LV.15", 930, 180),
+                 box(line, 1120, 215), box("谈心记录 4/15", 926, 255)],
+                "谈心 1/1",
+            )
+            self.assertTrue(detail.locked, line)
+            self.assertEqual(detail.key, "沙漠之刺/露比雅")
 
 
 class PanelNameTest(unittest.TestCase):
@@ -171,6 +237,31 @@ class PlanTest(unittest.TestCase):
             [c.costume for c in work.daily], ["回归偶像", "沙漠之花", "新衣服", "沙漠之刺"]
         )
 
+    def test_locked_with_talks_to_record_before_locked_at_15_of_15(self):
+        # Player via Leo 2026-11-30: a new costume locked at LV10 with
+        # 谈心记录 under 15/15 was never picked; LV15 ones already at 15/15
+        # (a talk there gives nothing) were talked every day instead.
+        from src.tasks.affinity import plan, record
+        from src.tasks.affinity.screen import Card
+
+        cards = [
+            Card("新衣服", "某人", 10, (1, 0)),  # not in the bank yet
+            Card("沙漠之刺", "露比雅", 15, (2, 0)),
+            Card("沙漠之花", "席比雅", 15, (3, 0)),
+            Card("回归偶像", "尤里", 16, (4, 0)),
+        ]
+        rec = record.TalkRecord(
+            locked={"新衣服/某人", "沙漠之刺/露比雅", "沙漠之花/席比雅"},
+            records={"新衣服/某人": 3, "沙漠之刺/露比雅": 15, "沙漠之花/席比雅": 15},
+        )
+        work = plan.make_plan(cards, rec, "2026-11-30", 3)
+        self.assertEqual(
+            [c.costume for c in work.daily], ["回归偶像", "新衣服", "沙漠之刺", "沙漠之花"]
+        )
+        # A locked costume whose 谈心记录 was never seen counts as one with talks to record.
+        rec.records.pop("新衣服/某人")
+        self.assertEqual(plan.tier("新衣服/某人", rec), plan.LOCKED)
+
     def test_talked_today_and_no_talks_left(self):
         from src.tasks.affinity import plan, record
 
@@ -190,14 +281,223 @@ class PlanTest(unittest.TestCase):
         self.assertNotIn("没持有", keys)
 
 
-class LockedNoteTest(unittest.TestCase):
-    def test_report_says_why_locked_costumes_waited(self):
-        # Leo 2026-10-22 「維持原做法 但報表說一下就好」.
-        from src.tasks.AffinityTalkTask import locked_note
+class LockOnListTest(unittest.TestCase):
+    CARDS = [
+        screen.Card("沙漠之刺", "露比雅", 15, (0, 0), percent=0),
+        screen.Card("沙漠之花", "席比雅", 15, (1, 0), percent=0),
+        screen.Card("新衣服", "某人", 10, (2, 0), percent=0),
+        screen.Card("回归偶像", "尤里", 16, (3, 0), percent=40),
+    ]
+    LOCKED = {"沙漠之刺/露比雅", "沙漠之花/席比雅", "新衣服/某人"}
 
-        note = locked_note(["沙漠之刺", "沙漠之花", "沙漠之刺"])
-        self.assertTrue(note.startswith("沙漠之刺、沙漠之花还没释放潜力"))
-        self.assertIn("谈心次数用完", note)
+    def test_list_shows_a_lock_lifted_once_affinity_rises(self):
+        rec = record.TalkRecord(
+            locked=set(self.LOCKED) | {"回归偶像/尤里"},
+            locked_level={
+                "沙漠之刺/露比雅": 15, "沙漠之花/席比雅": 15, "新衣服/某人": 10,
+            },
+        )
+        cards = list(self.CARDS)
+        cards[0] = screen.Card("沙漠之刺", "露比雅", 15, (0, 0), percent=20)  # rising
+        cards[2] = screen.Card("新衣服", "某人", 11, (2, 0), percent=0)  # level up
+        found = [c.costume for c in plan.unlocked_on_list(cards, rec)]
+        # 0% at the level it was locked at looks the same as locked.
+        self.assertEqual(found, ["沙漠之刺", "新衣服", "回归偶像"])
+
+    def test_percent_read_from_the_level_line(self):
+        self.assertEqual(screen.read_percent("LV.15(66%)"), 66)
+        self.assertEqual(screen.read_percent("Lv.20 (0%)"), 0)
+        self.assertEqual(screen.read_percent("LV.15 ( 20 %)"), 20)
+        self.assertIsNone(screen.read_percent("LV.15"))
+
+    def test_lock_level_kept_in_the_file(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "affinity_talk.json"
+            rec = record.TalkRecord(locked={"a/b"}, locked_level={"a/b": 10, "c/d": 15})
+            self.assertTrue(record.save(rec, path))
+            loaded = record.load(path)
+            self.assertEqual(loaded.locked_level, {"a/b": 10})  # only locked ones
+            loaded.unlock("a/b")
+            self.assertEqual((loaded.locked, loaded.locked_level), (set(), {}))
+
+
+class RecordFileTest(unittest.TestCase):
+    def test_talk_records_kept_and_old_files_still_read(self):
+        import json
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "affinity_talk.json"
+            rec = record.TalkRecord(locked={"新衣服/某人"}, records={"新衣服/某人": 3})
+            self.assertTrue(record.save(rec, path))
+            self.assertEqual(record.load(path).records, {"新衣服/某人": 3})
+            path.write_text(json.dumps({"locked": ["a/b"], "records": {"a/b": "x", "c/d": 15}}))
+            loaded = record.load(path)
+            self.assertEqual((loaded.locked, loaded.records), ({"a/b"}, {"c/d": 15}))
+            path.write_text(json.dumps({"locked": ["a/b"]}))  # a file from before
+            self.assertEqual(record.load(path).records, {})
+
+
+class LockedOrderRunTest(unittest.TestCase):
+    """Player via Leo 2026-11-30: which below-LV20 costumes the day's three
+    talks go to, through the real _daily_talk with the panels stubbed."""
+
+    def run_day(self, panels, rec, talks_left=3):
+        from src.tasks.AffinityTalkTask import AffinityTalkTask
+
+        task = AffinityTalkTask.__new__(AffinityTalkTask)
+        task.config = {}
+        task.info_set = task.info_add = lambda *a, **k: None
+        task.logs, task.whys, talked, opened = [], [], [], []
+        task.log_info = task.logs.append
+        task._open_list = lambda: True
+        # An optional fifth item is the 「(20%)」 the list shows.
+        cards = [
+            screen.Card(p[0], "某人", p[1], (0, 0), percent=p[4] if len(p) > 4 else None)
+            for p in panels
+        ]
+        task._read_list = lambda: (cards, talks_left)
+        state = {p[0]: [p[1], p[2], p[3], 1] for p in panels}
+
+        def detail(card):
+            level, n, locked, daily = state[card.costume]
+            return screen.Detail(card.costume, "某人", level, (n, 15), daily, locked)
+
+        def open_card(card):
+            opened.append(card.costume)
+            return detail(card)
+
+        def talk_once(card, first_answer):
+            talked.append(card.costume)
+            entry = state[card.costume]
+            entry[1], entry[3] = min(15, entry[1] + 1), 0
+            return True
+
+        task._open_card = open_card
+        task._talk_once = talk_once
+        task._settled_detail = lambda key, label: detail(screen.Card(key.split("/")[0], "某人", 1, (0, 0)))
+        task._back_to_list = lambda: True
+        task._report_keys = lambda: None
+        task._go_home = lambda: True
+        task._note_why = task.whys.append
+        task._claim_fail = lambda step: False
+        from src.tasks import run_report
+
+        with unittest.mock.patch.object(record, "load", return_value=rec), \
+                unittest.mock.patch.object(record, "save", return_value=True), \
+                unittest.mock.patch.object(record, "game_day", return_value=self.today), \
+                unittest.mock.patch.object(run_report, "add_current_note") as note:
+            self.assertTrue(task.run_claim())
+        task.notes = [c.args[0] for c in note.call_args_list]
+        return talked, opened, task
+
+    today = "2026-12-04"
+
+    def test_new_locked_costume_found_today_is_talked_before_full_ones(self):
+        # 新衣服 has never been opened: it is found locked at LV10 only now.
+        # Before the fix it was passed over for the day, and the next days
+        # it sat behind 沙漠之刺 / 沙漠之花 (answers known, 15/15).
+        panels = [
+            ("新衣服", 10, 3, True),
+            ("回归偶像", 16, 8, False),
+            ("沙漠之刺", 15, 15, True),
+            ("沙漠之花", 15, 15, True),
+        ]
+        rec = record.TalkRecord(
+            locked={"沙漠之刺/某人", "沙漠之花/某人"},
+            records={"沙漠之刺/某人": 15, "沙漠之花/某人": 15},
+        )
+        talked, opened, task = self.run_day(panels, rec)
+        self.assertEqual(talked, ["回归偶像", "新衣服", "沙漠之刺"])
+        self.assertEqual(opened.count("新衣服"), 2)  # found locked, then talked
+        self.assertIn("新衣服/某人", rec.locked)
+        self.assertEqual(rec.records["新衣服/某人"], 4)
+        self.assertEqual(task.whys, [])
+
+    def test_remembered_locked_seen_full_only_now_waits(self):
+        # A record file from before the fix: no 谈心记录 counts yet.
+        panels = [
+            ("沙漠之刺", 15, 15, True),
+            ("新衣服", 10, 2, True),
+        ]
+        rec = record.TalkRecord(locked={"沙漠之刺/某人", "新衣服/某人"})
+        talked, _opened, _task = self.run_day(panels, rec, talks_left=1)
+        self.assertEqual(talked, ["新衣服"])
+        self.assertEqual(rec.records["沙漠之刺/某人"], 15)
+
+    def test_full_locked_costumes_still_get_spare_talks(self):
+        panels = [("沙漠之刺", 15, 15, True), ("回归偶像", 16, 8, False)]
+        rec = record.TalkRecord(locked={"沙漠之刺/某人"}, records={"沙漠之刺/某人": 15})
+        talked, _opened, _task = self.run_day(panels, rec)
+        self.assertEqual(talked, ["回归偶像", "沙漠之刺"])
+
+
+class LockLiftedByHandTest(LockedOrderRunTest):
+    """Player via Leo 2026-12-04: a costume remembered as locked (LV10 not
+    awakened, LV15 potential not released) stayed 「locked」 after the player
+    awakened / released it by hand.  Leo: the day's three talks go in order;
+    with talks left and only locked costumes remaining, open them one by one,
+    talk the one that changed and forget its lock; nothing else is opened
+    and which ones are locked is not told, only kept."""
+
+    def remembered_locked(self, **records):
+        return record.TalkRecord(
+            locked={f"{n}/某人" for n in records},
+            records={f"{n}/某人": v for n, v in records.items()},
+            locked_level={f"{n}/某人": 15 for n in records},
+        )
+
+    def test_talks_left_find_the_costume_unlocked_by_hand(self):
+        # 沙漠之刺 still locked (talks to record), 沙漠之花 released by hand.
+        panels = [
+            ("回归偶像", 16, 8, False),
+            ("沙漠之刺", 15, 3, True),
+            ("沙漠之花", 15, 15, False),
+            ("新衣服", 15, 15, True),
+        ]
+        rec = self.remembered_locked(沙漠之刺=3, 沙漠之花=15, 新衣服=15)
+        talked, opened, task = self.run_day(panels, rec, talks_left=2)
+        # Before: 沙漠之刺 (still locked) took the second talk, 沙漠之花 never seen.
+        self.assertEqual(talked, ["回归偶像", "沙漠之花"])
+        self.assertEqual(rec.locked, {"沙漠之刺/某人", "新衣服/某人"})
+        self.assertNotIn("新衣服", opened)  # talks ran out before its turn
+        self.assertTrue(any("「沙漠之花」已经解锁" in line for line in task.logs))
+        self.assertEqual(task.notes, [])  # locked ones are not told
+        self.assertEqual(plan.tier("沙漠之花/某人", rec), plan.OPEN)
+
+    def test_every_locked_opened_before_a_locked_talk(self):
+        panels = [
+            ("沙漠之刺", 15, 3, True),
+            ("沙漠之花", 15, 15, True),
+            ("新衣服", 15, 15, False),
+        ]
+        rec = self.remembered_locked(沙漠之刺=3, 沙漠之花=15, 新衣服=15)
+        talked, opened, _task = self.run_day(panels, rec)
+        # All three opened first; the unlocked one, then talks to record, then 15/15.
+        self.assertEqual(opened[:3], ["沙漠之刺", "沙漠之花", "新衣服"])
+        self.assertEqual(talked, ["新衣服", "沙漠之刺", "沙漠之花"])
+        self.assertEqual(rec.locked, {"沙漠之刺/某人", "沙漠之花/某人"})
+
+    def test_talks_used_on_open_costumes_open_nothing_else(self):
+        panels = [
+            ("回归偶像", 16, 8, False), ("海洋先锋", 16, 5, False), ("玄夜", 17, 9, False),
+            ("沙漠之刺", 15, 15, False),
+        ]
+        rec = self.remembered_locked(沙漠之刺=15)
+        talked, opened, task = self.run_day(panels, rec)
+        self.assertEqual(opened, ["回归偶像", "海洋先锋", "玄夜"])
+        self.assertEqual(task.notes, [])
+
+    def test_affinity_gained_on_the_list_needs_no_panel(self):
+        # Released by hand and gifted: 「LV.15 (20%)」, or 「LV.16 (0%)」.
+        panels = [("沙漠之刺", 15, 15, False, 20), ("新衣服", 16, 3, False, 0)]
+        rec = self.remembered_locked(沙漠之刺=15, 新衣服=3)
+        _talked, opened, task = self.run_day(panels, rec, talks_left=0)
+        self.assertEqual(opened, [])
+        self.assertEqual(rec.locked, set())
+        self.assertEqual(sum("已经解锁" in line for line in task.logs), 2)
 
 
 class RecordTest(unittest.TestCase):
@@ -322,7 +622,10 @@ class SpentTalkTest(unittest.TestCase):
         task.log_info = task.logs.append
         task.info_add = lambda *a, **k: None
         task._today = "2026-10-27"
-        task._record = SimpleNamespace(locked=set(), mark_talked=lambda key, day: task.logs.append("marked"))
+        task._record = SimpleNamespace(
+            locked=set(), records={}, mark_talked=lambda key, day: task.logs.append("marked")
+        )
+        task._remember_lock = lambda card, detail: None
         detail = screen.Detail("沙漠之花", "席比雅", 2, (1, 15), 1, False)
         task._open_card = lambda card: detail
         task._talk_once = lambda card, first_answer: False
@@ -330,7 +633,7 @@ class SpentTalkTest(unittest.TestCase):
         task._back_to_list = lambda: True
         card = SimpleNamespace(costume="沙漠之花", character="席比雅", key=detail.key)
         with mock.patch("src.tasks.AffinityTalkTask.record.save"):
-            return task._daily_talk(card, allow_locked=False), task.logs
+            return task._daily_talk(card), task.logs
 
     def test_a_talk_that_spent_the_count_is_counted(self):
         outcome, logs = self.run_daily(after_daily=0)
@@ -665,6 +968,57 @@ class NotOwnedTest(unittest.TestCase):
         self.assertEqual(NO_PANEL, task._open_card(card))
         task._back_to_list = lambda: False
         self.assertIsNone(task._open_card(card))
+
+    def _seen_task(self, card, opens):
+        from src.tasks.AffinityTalkTask import AffinityTalkTask
+
+        task = AffinityTalkTask.__new__(AffinityTalkTask)
+        task._scrolled = 0
+        task.reads = 0
+        moved = screen.Card(card.costume, card.character, card.level, (300, 300))
+
+        def grid():
+            task.reads += 1
+            return [moved]
+
+        task._grid_cards = grid
+        task.info_set = lambda *a, **k: None
+        task.log_info = lambda *a: None
+        task.presses = []
+        task._click_reference = lambda x, y, after_sleep=0: task.presses.append((x, y))
+        detail = SimpleNamespace(key=card.key)
+        task._settled_detail = lambda *a: detail if opens(task.presses[-1]) else None
+        task.capture_frame = lambda: None
+        task._list_visible = lambda frame: True
+        task._unowned_toast = lambda: False
+        task._back_to_list = lambda: True
+        task._read_new_story = lambda _card, found: found
+        return task, detail
+
+    def test_open_card_uses_the_list_just_seen_without_reading_it_again(self):
+        # Leo's 2K run 2026-12-04: the grid was read again (~2-3.5 s) before
+        # every costume, right after the list had been read to come back.
+        card = screen.Card("白雷", "尤里", 1, (100, 100))
+        task, detail = self._seen_task(card, opens=lambda press: True)
+        task._seen_cards = [card]
+        self.assertIs(detail, task._open_card(card))
+        self.assertEqual(0, task.reads)
+        self.assertEqual([card.press], task.presses)
+        self.assertIsNone(task._seen_cards)  # used once only
+
+    def test_a_card_not_opened_from_the_seen_list_is_found_again_on_a_full_read(self):
+        card = screen.Card("白雷", "尤里", 1, (100, 100))
+        task, detail = self._seen_task(card, opens=lambda press: press == (300, 300))
+        task._seen_cards = [card]  # stale: the card has moved
+        self.assertIs(detail, task._open_card(card))
+        self.assertEqual(1, task.reads)
+        self.assertEqual([card.press, (300, 300)], task.presses)
+
+    def test_without_a_seen_list_the_grid_is_read(self):
+        card = screen.Card("白雷", "尤里", 1, (100, 100))
+        task, detail = self._seen_task(card, opens=lambda press: True)
+        self.assertIs(detail, task._open_card(card))
+        self.assertEqual(1, task.reads)
 
 
 class UnownedLabelTest(unittest.TestCase):

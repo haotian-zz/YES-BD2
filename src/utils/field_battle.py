@@ -24,6 +24,17 @@ RESULT_TITLES = ("victory", "defeat")
 RESULT_REWARD = "reward"
 LEAVE_TEXTS = ("离开", "離開")
 LEAVE_TEXT_MAX = 4
+# A stage battle won (活动每日战斗 普通/挑战, player summary v0.5.7 2026-12-05,
+# 繁中 1920x1080: VICTORY, MISSION COMPLETE, the three missions, REWARD and,
+# bottom right, 「返回」 beside 「重新挑戰」).  Back, H and Esc do nothing
+# there: the way home pressed them for two minutes and the run stopped.  Its
+# 「返回」 leaves it, only with 「重新挑战」 read beside it (a button that
+# starts another battle, never pressed) and a win title, never on a DEFEAT
+# screen (a lost 推主线 battle waits for the player, MainStoryTask).
+WIN_TITLES = ("victory", "mission", "complete", "reward")
+WIN_NOT_TITLES = ("defeat",)
+WIN_RETRY_TEXTS = ("重新挑战", "重新挑戰")
+WIN_BACK_TEXTS = ("返回",)
 # The battle menu Esc opens (暂停: 逃跑 / 重新挑战 / 点击继续 along the
 # bottom) and the dialog its 逃跑 opens (live 4K 2026-10-22, 角色卡7 卡勒塔市):
 # title 逃跑, 「从战斗中逃跑后重新挑战时，敌人的生命力初始化为100%。是否放弃
@@ -44,12 +55,30 @@ AUTO_TEXTS = ("自动战斗中", "結束自動戰鬥", "结束自动战斗", "�
 # "TURN.1", "TURN.2", "TURN1"...
 TURN_PATTERN = re.compile(r"turn\.?\d{1,2}")
 BATTLE_TEXT = "battle"
-# The battle's Esc menu: 「暂停」 over the cut-scene and volume settings, with
-# 逃跑 / 重新挑战 / 点击继续 at the bottom.  Its settings rows hold a 「关闭」
-# option that recovery took for a close button and pressed ten times (bd2
-# session 2026-10-22, 跑图 第3章): the menu is the battle, left by 逃跑.
-# (重新挑战 is left out: the run-away dialog's text says it too.)
-PAUSE_MENU_TEXTS = ("暂停", "暫停", "点击继续", "點擊繼續")
+# The bottom strip of the game window: the 「TURN.1 BATTLE」 button and
+# 「结束自动战斗 ESC」 (right), 「自动战斗中」 (left), the result's 「离开」
+# (right).  The field's own bottom row never shows these words, so one small
+# read there tells a battle from the field before a map step (player summary
+# v0.3.20 2026-11-17: 第14章 回主城 tried the circle, the minimap and ≡ on a
+# battle at TURN.1, and no step looked for the battle).
+BOTTOM_STRIP_RELATIVE_ROI = (0.0, 0.84, 1.0, 1.0)
+# The battle's 暂停 menu itself, already open (player summary v0.4.19
+# 2026-11-27 21:01, 第14章战斗区域2): a press made with the skill bar gone met
+# a battle, the Esc meant for "another page" opened this menu over it, and
+# for 20 s every look (``in_battle``: no TURN, no auto line; the bottom strip:
+# no battle word) took it for no battle.  Its 「逃跑」 with one of these
+# beside it is the menu: 暂停 (title), 重新挑战, 点击继续 (繁中 「繼續」 alone),
+# the 技能过场动画 settings (繁中 「技能詮釋動畫」).
+PAUSE_MENU_TEXTS = (
+    "暂停", "暫停", "点击继续", "點擊繼續",
+    "技能过场动画", "技能過場動畫", "技能诠释动画", "技能詮釋動畫",
+)
+PAUSE_MENU_TEXTS_ALONE = ("继续", "繼續")
+# The battle's pause button (Ⅱ, top right): the same spot in field, fiend
+# hunt and event battles on 1920x1080 (1790, 53).  A mouse press reaches the
+# game behind other windows, Esc does not; it opens the same menu as Esc
+# (Leo's rule: mouse first, a harmless fixed spot only as the last way).
+PAUSE_RELATIVE_POINT = (1790 / 1920, 53 / 1080)
 
 
 def _names(boxes) -> list[str]:
@@ -57,14 +86,30 @@ def _names(boxes) -> list[str]:
 
 
 def leave_button(boxes):
-    """The result screen's 「离开」 box, or None when this is no battle result."""
+    """The result screen's 「离开」 box (a field battle), or its 「返回」 box
+    beside 「重新挑战」 (a stage battle won: ``WIN_BACK_TEXTS``), or None when
+    this is no battle result."""
     names = _names(boxes)
     text = "".join(names)
-    if not any(title in text for title in RESULT_TITLES) and RESULT_REWARD not in text:
+    if any(title in text for title in RESULT_TITLES) or RESULT_REWARD in text:
+        for name, box in zip(names, boxes or ()):
+            # The pill's power icon is sometimes read as a letter before it.
+            if any(leave in name for leave in LEAVE_TEXTS) and len(name) <= LEAVE_TEXT_MAX:
+                return box
+    return _win_back_button(names, boxes, text)
+
+
+def _win_back_button(names, boxes, text):
+    """「返回」 of a won stage battle's result (see WIN_BACK_TEXTS), or None."""
+    if any(word in text for word in WIN_NOT_TITLES):
+        return None
+    if not any(word in text for word in WIN_TITLES):
+        return None
+    retry = tuple(normalize_ocr_text(word) for word in WIN_RETRY_TEXTS)
+    if not any(any(word in name for word in retry) for name in names):
         return None
     for name, box in zip(names, boxes or ()):
-        # The pill's power icon is sometimes read as a letter before it.
-        if any(leave in name for leave in LEAVE_TEXTS) and len(name) <= LEAVE_TEXT_MAX:
+        if name in WIN_BACK_TEXTS:
             return box
     return None
 
@@ -78,17 +123,50 @@ def in_battle(boxes) -> bool:
     text = "".join(names)
     if any(normalize_ocr_text(word) in text for word in AUTO_TEXTS):
         return True
-    if pause_menu(boxes):
-        return True
     return bool(TURN_PATTERN.search(text)) and BATTLE_TEXT in text
 
 
 def pause_menu(boxes) -> bool:
-    """The battle's Esc menu (「暂停」 with its 逃跑 entry) is open."""
+    """The battle's 暂停 menu is open: its 「逃跑」 and one more word of the
+    menu (two cues; the field never shows 逃跑)."""
     if flee_button(boxes) is None:
         return False
-    text = "".join(_names(boxes))
-    return any(normalize_ocr_text(word) in text for word in PAUSE_MENU_TEXTS)
+    names = _names(boxes)
+    text = "".join(names)
+    if any(normalize_ocr_text(word) in text for word in PAUSE_MENU_TEXTS):
+        return True
+    alone = tuple(normalize_ocr_text(word) for word in PAUSE_MENU_TEXTS_ALONE)
+    return any(name in alone for name in names)
+
+
+def battle_shown(boxes) -> bool:
+    """A field battle on screen in any of its states: being fought
+    (``in_battle``), its 暂停 menu open, the run-away dialog open, or its
+    result (「离开」).  What a 跑图 step must leave before anything else."""
+    return (
+        in_battle(boxes)
+        or pause_menu(boxes)
+        or leave_button(boxes) is not None
+        or flee_confirm_button(boxes) is not None
+    )
+
+
+def bottom_strip_cue(boxes) -> bool:
+    """Any one battle word read in the bottom strip (BOTTOM_STRIP_RELATIVE_ROI):
+    worth the full look (``in_battle`` / ``leave_button``) before a map step.
+    The open 暂停 menu counts too: its 逃跑 / 重新挑战 / 点击继续 sit there."""
+    names = _names(boxes)
+    text = "".join(names)
+    if BATTLE_TEXT in text or TURN_PATTERN.search(text):
+        return True
+    if pause_menu(boxes):
+        return True
+    if any(normalize_ocr_text(word) in text for word in AUTO_TEXTS):
+        return True
+    return any(
+        any(leave in name for leave in LEAVE_TEXTS) and len(name) <= LEAVE_TEXT_MAX
+        for name in names
+    )
 
 
 def auto_on(boxes) -> bool:

@@ -86,6 +86,44 @@ class BattleMenuTest(unittest.TestCase):
         self.assertEqual(known_popups.pick(_boxes("活动公告", "关闭")).label, "关闭")
         self.assertFalse(known_popups.is_battle_menu(_boxes("点击继续")))
 
+    TW_MENU = (  # Leo's 4K 2026-11-19 22:11, 繁中 client, after the word table
+        "暂停", "简易技能诠释动画", "技能诠释动画", "诠释动画个别设定", "每次参观",
+        "1天参观1次", "仅参观新技能", "关闭", "整体音量", "背景音乐音量", "离开", "重新挑战", "继续",
+    )
+
+    def test_the_tw_menu_says_only_continue(self):
+        # 「繼續」 without 點擊, the setting named 技能詮釋動畫: its 关闭 was pressed 15 times
+        for allow_cancel in (False, True):
+            press = known_popups.pick(_boxes(*self.TW_MENU), allow_cancel=allow_cancel)
+            self.assertEqual(press.label, "点击继续")
+            self.assertEqual(press.box.name, "继续")
+
+    def test_continue_alone_is_a_whole_word_beside_the_menu(self):
+        self.assertFalse(known_popups.is_battle_menu(_boxes("继续", "关闭")))
+        self.assertFalse(known_popups.is_battle_menu(_boxes("继续探索", "离开")))
+        self.assertTrue(known_popups.is_battle_menu(_boxes("继续", "离开")))
+
+    def test_tw_picture(self):
+        import cv2
+
+        from src.utils import game_language
+        from src.utils.game_text import fix_boxes
+        from tests.test_page_lookalikes import ONNXPaddleOcr, navigator_with_real_ocr
+
+        if ONNXPaddleOcr is None:
+            self.skipTest("no OCR")
+        from pathlib import Path
+
+        picture = Path(__file__).parent / "fixtures/talos/pause_menu_tw_4k_as_1080.jpg"
+        boxes = navigator_with_real_ocr().task.ocr(frame=cv2.imread(str(picture)))
+        with mock.patch.object(game_language, "client_is_traditional", lambda: True):
+            fix_boxes(boxes)
+        self.assertTrue(any(box.name == "关闭" for box in boxes))  # what was pressed
+        press = known_popups.pick(boxes, allow_cancel=True)
+        self.assertEqual(press.label, "点击继续")
+        self.assertEqual(press.box.name, "继续")
+        self.assertGreater(press.box.y, 900)
+
     def test_leos_picture(self):
         import cv2
 
@@ -131,7 +169,7 @@ class EscapeStepTest(unittest.TestCase):
             _home_confirmation_signals=lambda f: (home["now"], 0, 0, ""),
             vision=SimpleNamespace(capture=lambda: frame),
             classify=lambda frame=None: recovery.ScreenState.UNKNOWN,
-            clear_home_announcement=lambda f: False,
+            clear_home_announcement=lambda f, clicks_so_far=0: False,
         )
         outcomes = list(dialogs)
 
@@ -164,9 +202,11 @@ class EscapeStepTest(unittest.TestCase):
         return result, events
 
     def test_esc_follows_a_back_arrow_that_changed_nothing(self):
-        result, events = self._run([], home_after_presses=3)
+        result, events = self._run([], home_after_presses=4)
         self.assertTrue(result)
-        self.assertEqual(events, ["back", "H", "esc"])
+        # back did nothing → the top-right house's spot (a mouse press, #518)
+        # → H → Esc.
+        self.assertEqual(events, ["back", "back", "H", "esc"])
 
     def test_esc_is_pressed_one_at_a_time_and_at_most_three_times(self):
         result, events = self._run([])
@@ -177,7 +217,7 @@ class EscapeStepTest(unittest.TestCase):
 
     def test_no_more_esc_after_the_quit_dialog(self):
         # The first Esc brings the quit dialog; it is cancelled, Esc stops.
-        result, events = self._run(["none", "none", "none", "quit"])
+        result, events = self._run(["none", "none", "none", "none", "quit"])
         self.assertFalse(result)
         self.assertEqual(events.count("esc"), 1)
 
@@ -199,7 +239,7 @@ class NoButtonPopupsTest(unittest.TestCase):
         boxes = _boxes("奖励已发放至背包", "确认")
         self.assertEqual("确认", known_popups.pick(boxes).label)
 
-    def test_notice_list_closes_with_esc(self):
+    def test_notice_list_closes_by_the_blank_spot_beside_it(self):
         boxes = _boxes(
             "公告",
             "10月22日(四)定期维护及更新完成公告",
@@ -212,7 +252,8 @@ class NoButtonPopupsTest(unittest.TestCase):
         )
         self.assertTrue(known_popups.is_notice_list(boxes))
         press = known_popups.pick(boxes)
-        self.assertEqual(known_popups.ESC_LABEL, press.key)
+        # Leo 2026-11-23 「你可以不要一直esc嗎」: the blank spot beside it.
+        self.assertEqual(known_popups.NOTICE_BLANK_KEY, press.key)
 
     def test_one_dated_line_is_not_a_notice_list(self):
         self.assertFalse(known_popups.is_notice_list(_boxes("公告", "2026年10月22日")))
@@ -260,17 +301,17 @@ class NoButtonPopupsTest(unittest.TestCase):
         self.assertIsNone(known_popups.pass_signin_spot(_boxes("购买后可获得额外奖励")))
         self.assertIsNone(known_popups.pick(_boxes("通行证", "签到", "购买")))
 
-    def test_way_home_presses_esc_for_the_notice_list(self):
+    def test_way_home_taps_beside_the_notice_list(self):
         names = ("公告", "2026年10月22日", "更新", "2026年10月20日")
-        escapes = []
+        closed = []
         task = SimpleNamespace(
             capture_frame=lambda: np.zeros((1080, 1920, 3), np.uint8),
             log_info=lambda *a, **k: None,
-            tap_escape=lambda after_sleep=0: escapes.append(after_sleep) or True,
+            close_notice_list=lambda label="": closed.append(label) or True,
         )
         vision = SimpleNamespace(ocr_boxes=lambda frame, name: _boxes(*names))
         self.assertEqual("dismissed", recovery._handle_dialog(task, vision))
-        self.assertEqual(1, len(escapes))
+        self.assertEqual(["恢复主页"], closed)
 
 
 class ItemCardTest(unittest.TestCase):

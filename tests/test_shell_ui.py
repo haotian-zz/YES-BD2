@@ -134,8 +134,30 @@ class GameToFrontTest(unittest.TestCase):
         task = SimpleNamespace(enabled=True, paused=True)
         task.unpause = lambda: None
         with mock.patch.object(actions, "bring_game_to_front") as front:
-            self.assertTrue(actions.start(task))
+            self.assertTrue(actions.start(task, window=object()))
         front.assert_called_once_with()
+
+    def test_a_start_nobody_pressed_leaves_the_players_window_in_front(self):
+        """Leo 2026-12-04 「盡量能後台 少被干擾」: 定时启动 / 打开就自动跑 run
+        behind the program the player is using (4K test: the game popped up
+        over it and kept the front)."""
+        from src.utils import clone_desktop
+
+        task = SimpleNamespace(enabled=True, paused=True)
+        task.unpause = lambda: None
+        with (
+            mock.patch.object(actions, "bring_game_to_front") as front,
+            mock.patch.object(clone_desktop, "in_clone", return_value=False),
+        ):
+            self.assertTrue(actions.start(task))
+            self.assertTrue(actions.start(task, None, by_player=False))
+        front.assert_not_called()
+        with (
+            mock.patch.object(actions, "bring_game_to_front") as front,
+            mock.patch.object(clone_desktop, "in_clone", return_value=True),
+        ):
+            self.assertTrue(actions.start(task))
+        front.assert_called_once_with()  # the 桌面分身: nobody else uses it
 
     def test_minimised_game_is_restored_first(self):
         import win32con
@@ -886,10 +908,11 @@ class ThemeTest(unittest.TestCase):
         self.assertAlmostEqual(theme.corner(5), 13.0)
 
     def test_theme_switch_has_no_old_light_option(self):
-        from src.ui.shell import settings
+        from src.ui.shell import sidebar
 
-        self.assertEqual(list(settings.THEME_LABELS), ["light", "dark", "auto"])
-        self.assertEqual(settings.THEME_LABELS["light"], "淡紫")
+        # In the sidebar since 2026-11-10 (Leo), two choices like the switch he showed.
+        self.assertEqual(list(sidebar.THEME_LABELS), ["light", "dark"])
+        self.assertEqual(sidebar.THEME_LABELS["light"], "淡紫")
 
     def test_every_colour_parses(self):
         for palette in (theme.LIGHT, theme.DARK):
@@ -1005,6 +1028,7 @@ class GameSizeCardTest(unittest.TestCase):
         import ok
 
         from src.ui.shell import home
+        from src.utils import game_size
 
         window = SimpleNamespace(exists=True, width=width, height=height)
         patcher = mock.patch.object(
@@ -1012,6 +1036,10 @@ class GameSizeCardTest(unittest.TestCase):
         )
         patcher.start()
         self.addCleanup(patcher.stop)
+        # No size saved with 「调整」 on this PC (tests/test_saved_game_size.py).
+        saved = mock.patch.object(game_size, "saved_size", return_value=None)
+        saved.start()
+        self.addCleanup(saved.stop)
         card = home.GameSizeCard()
         self.addCleanup(card.deleteLater)
         return card, window, home
@@ -1079,25 +1107,25 @@ class SaleDayTickTest(unittest.TestCase):
         self.assertIsNot(page._panel_checks["面包"], boxes["面包"])
 
 
-class StartStaysOnFiendPageTest(unittest.TestCase):
-    """Leo 2026-10-06: 录制/开始打 on the 魔兽追踪者 page don't jump to 首页."""
+class StartGoesHomeTest(unittest.TestCase):
+    """A start jumps to 首页 (the 魔兽追踪者 page, which stayed, removed 2026-11-08)."""
 
     def shell(self, current):
         from types import SimpleNamespace
 
-        pages = {"home": object(), "fiend": object(), "map": object()}
+        pages = {"home": object(), "talos": object(), "map": object()}
         shown = []
         stack = SimpleNamespace(currentWidget=lambda: pages[current])
         window = SimpleNamespace(stackedWidget=stack, switchTo=shown.append)
         shell = SimpleNamespace(window=window, pages=pages, navigate=shown.append)
         return shell, shown
 
-    def test_fiend_page_stays(self):
+    def test_talos_page_goes_home(self):
         from src.ui.shell.install import Shell
 
-        shell, shown = self.shell("fiend")
+        shell, shown = self.shell("talos")
         Shell._after_start(shell)
-        self.assertEqual([], shown)
+        self.assertEqual(["home"], shown)
 
     def test_other_pages_go_home(self):
         from src.ui.shell.install import Shell

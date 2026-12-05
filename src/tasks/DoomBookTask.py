@@ -34,7 +34,7 @@ from src.utils.cartridge_quick_switch import (
     BATTLE_GAMEPLAY_CATEGORY_LABEL,
     BATTLE_GAMEPLAY_CATEGORY_POINT,
     GAMEPLAY_CATEGORY_HIGHLIGHT_MIN_RATIO,
-    category_highlight_ratio,
+    lit_tab_ratio,
 )
 from src.utils.image_utils import template_match_response
 from src.utils.ocr_utils import keyword_match_count, normalize_ocr_text
@@ -43,8 +43,13 @@ from src.utils.stage_walk import (
     MARKER_TARGET,
     NUDGE_SEQUENCE,
     find_marker,
+    MARKER_SHAPE_SCORE,
+    VIEW_MOVED_PIXELS,
+    follows_character,
+    marker_shape_score,
     plan_step,
     predict_after_step,
+    view_shift,
 )
 from src.utils.wait_limits import (
     STUCK_SECONDS,
@@ -106,10 +111,12 @@ DOOM_PAGE_BACK_POINT = (172, 50)
 # and the skill HUD (SPACE / TAB labels) at the bottom right.
 FIELD_QUICK_SWITCH_POINT = (851, 997)
 FIELD_SKILL_HUD_ROI = (1640, 940, 120, 125)
-QUICK_BAR_ROI = (0, 840, 1920, 70)
-QUICK_SLOTS_ROI = (60, 920, 1800, 110)
+# The quick bar moved 40 px up on 2026-12-03 (tab names y 875 -> 832, cards
+# with them; cartridge_quick_switch.QUICK_BAR_CARD_SHIFT_Y).
+QUICK_BAR_ROI = (0, 797, 1920, 70)
+QUICK_SLOTS_ROI = (60, 880, 1800, 110)
 QUICK_SLOT_XS = (150, 330, 510, 690, 870, 1050)
-QUICK_SLOT_Y = 970
+QUICK_SLOT_Y = 930
 PLAYING_TEXT = "游戏中"
 # The cartridge in use also carries a yellow ▶ on its art; on the battle
 # cards a SEASON badge hides 「游戏中」, so only the ▶ shows (Evil Castle, 2K
@@ -119,7 +126,7 @@ PLAYING_MARK_TEMPLATE = (
     Path(__file__).resolve().parents[2]
     / "recognition-assets" / "template-assets" / "quick_switch_cartridges" / "playing_mark.png"
 )
-PLAYING_MARK_CENTRE_Y = 968
+PLAYING_MARK_CENTRE_Y = 928
 PLAYING_MARK_SEARCH = 30
 PLAYING_MARK_MIN_SCORE = 0.6
 PLAYING_MARK_MIN_LEAD = 0.2
@@ -472,6 +479,12 @@ class CartridgeFieldTask(_ClaimTaskBase):
         """
         self.info_set("当前阶段", "键盘走到战斗标记")
         missing, estimate, predicted = 0, None, 0
+        # The walk was predicted to end on the marker: the character's feet
+        # may hide it now, so not seeing it means nudge, not give up.
+        near = False
+        # Red spots that stayed put while the view moved: on the party.
+        ignore: list[tuple[int, int]] = []
+        last_seen, last_step, last_frame = None, None, None
         for step_index in range(1, WALK_MAX_STEPS + 1):
             frame = self.capture_frame()
             if self._doom_page_visible(frame):
@@ -483,12 +496,28 @@ class CartridgeFieldTask(_ClaimTaskBase):
                     return False
                 self.sleep(0.6)
                 continue
-            marker = find_marker(cv2.resize(frame[:, :, :3], (REFERENCE_WIDTH, REFERENCE_HEIGHT)))
+            frame_1080 = cv2.resize(frame[:, :, :3], (REFERENCE_WIDTH, REFERENCE_HEIGHT))
+            marker = find_marker(frame_1080, tuple(ignore))
+            if (
+                marker is not None
+                and last_seen is not None
+                and last_step is not None
+                and follows_character(last_seen, marker, last_step)
+                and marker_shape_score(frame_1080, marker) < MARKER_SHAPE_SCORE
+                and view_shift(last_frame, frame_1080) >= VIEW_MOVED_PIXELS
+            ):
+                self.log_info(f"{self.label}：{marker} 的红色跟着角色走，不是战斗标记，改找别的。")
+                ignore.append(marker)
+                estimate = None
+                marker = find_marker(frame_1080, tuple(ignore))
+            last_seen, last_step, last_frame = marker, None, frame_1080
             if marker is not None:
-                estimate, predicted, missing = marker, 0, 0
+                estimate, predicted, missing, near = marker, 0, 0, False
             elif estimate is not None and predicted < MAX_PREDICTED_STEPS:
                 predicted += 1
             else:
+                if near:
+                    break
                 missing += 1
                 if missing >= 5:
                     self.log_info(f"{self.label}：画面中找不到红色战斗标记。")
@@ -501,12 +530,13 @@ class CartridgeFieldTask(_ClaimTaskBase):
             if step is None:
                 if marker is None:
                     # Predicted arrival only: look again before nudging.
-                    estimate = None
+                    estimate, near = None, True
                     continue
                 break
             if not self.hold_key(step.key, step.seconds, after_sleep=0.6):
                 self._keys_refused = True
                 return False
+            last_step = step
             estimate = predict_after_step(estimate, step)
         for step in NUDGE_SEQUENCE:
             if self._wait_for(self._doom_page_visible, timeout=1.0):
@@ -540,7 +570,7 @@ class CartridgeFieldTask(_ClaimTaskBase):
                 frame = self.capture_frame()
                 if self._quick_bar_shown(frame):
                     if (
-                        category_highlight_ratio(frame, BATTLE_GAMEPLAY_CATEGORY_HIGHLIGHT_REGION)
+                        lit_tab_ratio(frame, BATTLE_GAMEPLAY_CATEGORY_HIGHLIGHT_REGION)
                         >= GAMEPLAY_CATEGORY_HIGHLIGHT_MIN_RATIO
                     ):
                         return True
@@ -830,7 +860,7 @@ class DoomBookTask(CartridgeFieldTask):
             return self._claim_fail("打开游戏卡珍藏集")
         if not self._enter_cartridge():
             return self._claim_fail("进入末日之书")
-        self.dismiss_field_followers()
+        self.clear_field_followers()  # 快速看一眼 F 键「!」，看到才领（不再等派遣）
         self._keys_refused = False
         if not self._reach_marker():
             if self._keys_refused:

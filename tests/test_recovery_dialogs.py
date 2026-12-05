@@ -329,7 +329,9 @@ class FastRecoveryTest(unittest.TestCase):
             mock.patch.object(recovery, "monotonic", iter(range(0, 1000)).__next__),
         ):
             self.assertTrue(recovery.recover_to_home(task))
-        self.assertEqual(1, len(presses))  # the back arrow first
+        # The back arrow first, then (back did nothing: 餐厅-like page) the
+        # top-right house's own spot once, by mouse (#518), then H.
+        self.assertEqual(2, len(presses))
         self.assertEqual(["H"], keys)
 
     def test_square_presses_its_home_button_not_the_channel_button(self):

@@ -16,8 +16,6 @@ import numpy as np
 
 from src.tasks import daily_settlement
 from src.tasks.daily_settlement import Row
-from src.tasks.DailyTask import DailyTask
-from src.tasks.RestaurantTask import RestaurantStoneTask
 from src.tasks.SquareGoddessTask import SquareGoddessTask
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "daily_settlement"
@@ -190,98 +188,6 @@ class SquareGoddessSettlementTest(unittest.TestCase):
         task._goddess_on_settlement_page = lambda: True
         task._enter_square_from_home = lambda: self.fail("went to the square")
         self.assertTrue(SquareGoddessTask.run(task))
-
-
-class DailyTaskSettlementTest(unittest.TestCase):
-    def test_title_only_counts_in_the_top_left_corner(self):
-        frame = np.zeros((2160, 3840, 3), dtype=np.uint8)
-        # The page title (4K pixels) and the home left-column word under the icon.
-        self.assertTrue(DailyTask._settlement_title_in_boxes([_box("每日结算", 570, 60)], frame))
-        self.assertFalse(DailyTask._settlement_title_in_boxes([_box("每日结算", 280, 590)], frame))
-
-    def _task(self, boxes):
-        task = object.__new__(DailyTask)
-        task.config = {"一键收菜菜单等待秒数": 8.0}
-        task.info_set = lambda *_a, **_k: None
-        task.log_info = lambda *_a, **_k: None
-        task.capture_frame = lambda: np.zeros((2160, 3840, 3), dtype=np.uint8)
-        task._daily_ocr_boxes = lambda *_a, **_k: boxes
-        task._wait_for_home_confirmation = lambda *_a, **_k: True
-        task.sleep = lambda *_a, **_k: None
-        task._click_reference = lambda *_a, **_k: None
-        return task
-
-    def test_business_collect_takes_the_settlement_page(self):
-        task = self._task([_box("每日结算", 570, 60), _box("Lv.21 餐馆营业额现状", 600, 1220)])
-        task._run_business_settlement = lambda: "settlement"
-        self.assertEqual("settlement", task.run_business_collect())
-
-    def test_settlement_collect_presses_the_restaurant_row(self):
-        task = self._task([])
-        task._frame_confirms_home = lambda *_a: True
-        statuses = {}
-        task._status_set = lambda key, value: statuses.__setitem__(key, value)
-        pressed = []
-        with (
-            patch.object(
-                daily_settlement, "locate_row", lambda _t, words, _l: Row(613, "", "结算", True)
-            ),
-            patch.object(
-                daily_settlement, "settle", lambda _t, _l, row: pressed.append(row) or True
-            ),
-            patch.object(daily_settlement, "close_page", lambda *_a: True),
-        ):
-            self.assertTrue(task._run_business_settlement())
-        self.assertEqual(1, len(pressed))
-        self.assertEqual("已领取", statuses["一键收菜结果"])
-
-    def test_grey_restaurant_row_is_nothing_to_collect(self):
-        task = self._task([])
-        task._frame_confirms_home = lambda *_a: True
-        task._status_set = lambda *_a: None
-        with (
-            patch.object(daily_settlement, "locate_row", lambda *_a: Row(613, "", "结算", False)),
-            patch.object(daily_settlement, "settle", lambda *_a: self.fail("pressed grey")),
-            patch.object(daily_settlement, "close_page", lambda *_a: True),
-        ):
-            self.assertTrue(task._run_business_settlement())
-
-
-class RestaurantSettlementTest(unittest.TestCase):
-    def _task(self):
-        task = object.__new__(RestaurantStoneTask)
-        task.name = "领取常客圣石"
-        task.config = {}
-        task.info_set = lambda *_a: None
-        task.log_info = lambda *_a, **_k: None
-        task._home_only_read = lambda _f: True
-        task._claim_fail = lambda stage: self.fail(f"failed at {stage}")
-        return task
-
-    def test_run_claim_takes_the_settlement_page(self):
-        task = self._task()
-        task._wait_for_home_confirmation = lambda *_a, **_k: True
-
-        def opened():
-            task._settlement_page = True
-            return True
-
-        task._open_business_popup = opened
-        task._go_to_restaurant = lambda: self.fail("went to the restaurant")
-        task._claim_on_settlement_page = lambda: True
-        self.assertTrue(task.run_claim())
-
-    def test_regulars_row_settled(self):
-        task = self._task()
-        pressed = []
-        with (
-            patch.object(daily_settlement, "locate_row", lambda *_a: Row(733, "", "结算", True)),
-            patch.object(daily_settlement, "settle", lambda *_a: pressed.append(True) or True),
-            patch.object(daily_settlement, "close_page", lambda *_a: True),
-        ):
-            self.assertTrue(task._claim_on_settlement_page())
-        self.assertEqual([True], pressed)
-
 
 if __name__ == "__main__":
     unittest.main()

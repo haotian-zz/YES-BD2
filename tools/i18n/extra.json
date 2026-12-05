@@ -59,10 +59,10 @@
   "ja": "ギルドの出席チェック、マイハウスの出席チェック、酒場の一括受取を行う。",
   "ko": "길드 출석, 마이홈 출석, 주점 일괄 수령을 진행."
  },
- "按周进度跑剧情卡带；每天最多7张，每张安全区吸收1次，战斗区域1、2各执行吸收、召集、压制。": {
-  "en": "Farms Story Packs by weekly progress; up to 7 a day. Each Pack: Absorb once in the Safe area, and Absorb, Assemble and Overpower in Battle areas 1 and 2.",
-  "ja": "週の進行に合わせてストーリーカセットを周回。1日最大7個。各カセットで安全エリアで吸収1回、戦闘エリア1・2でそれぞれ吸収・招集・制圧。",
-  "ko": "주간 진행도에 따라 스토리팩을 파밍. 하루 최대 7개. 팩마다 안전 지역에서 흡수 1회, 전투 지역 1·2에서 각각 흡수·소집·제압."
+ "按周进度跑剧情卡带；每天最多7张，每张安全区吸收1次，战斗区域1、2各先压制，再吸收、召集。": {
+  "en": "Farms Story Packs by weekly progress; up to 7 a day. Each Pack: Absorb once in the Safe area; in Battle areas 1 and 2, Overpower first, then Absorb and Assemble.",
+  "ja": "週の進行に合わせてストーリーカセットを周回。1日最大7個。各カセットで安全エリアで吸収1回、戦闘エリア1・2でそれぞれ先に制圧、その後に吸収・招集。",
+  "ko": "주간 진행도에 따라 스토리팩을 파밍. 하루 최대 7개. 팩마다 안전 지역에서 흡수 1회, 전투 지역 1·2에서 각각 먼저 제압한 뒤 흡수·소집."
  },
  "每日按配置依次执行购买、制作料理和出售。": {
   "en": "Each day, buys, cooks and sells in order, as configured.",
@@ -399,20 +399,30 @@
   "ja": "周回の前にゲーム内でこの3つを設定",
   "ko": "파밍 전에 게임에서 이 세 가지를 설정"
  },
- "技能按顺序放": {
-  "en": "Put the skills in order",
-  "ja": "スキルを順番に配置",
-  "ko": "스킬을 순서대로 배치"
+ "四个技能放同一组": {
+  "en": "Put the four skills in one set",
+  "ja": "4つのスキルを同じセットに",
+  "ko": "네 스킬을 같은 세트에"
  },
- "右下角技能，按 1 → 4 放：探查、吸收、召集、压制": {
-  "en": "Bottom-right skills, slots 1 → 4: Search, Absorb, Assemble, Overpower",
-  "ja": "右下のスキルを 1 → 4 の順に：探索、吸収、招集、制圧",
-  "ko": "오른쪽 아래 스킬을 1 → 4 순서로: 탐색, 흡수, 소집, 제압"
+ "右下角技能：探查、吸收、召集、压制四个放在同一组（哪一格都可以）": {
+  "en": "Bottom-right skills: Search, Absorb, Assemble and Overpower in the same set (any slot)",
+  "ja": "右下のスキル：探索・吸収・招集・制圧の4つを同じセットに（どの枠でも可）",
+  "ko": "오른쪽 아래 스킬: 탐색, 흡수, 소집, 제압 네 개를 같은 세트에 (어느 칸이든 괜찮음)"
+ },
+ "战斗区域先按压制清怪，再按探查、吸收、召集": {
+  "en": "In battle areas, Overpower goes first to clear the monsters, then Search, Absorb, Assemble",
+  "ja": "戦闘エリアでは先に制圧で敵を片付け、その後に探索・吸収・招集",
+  "ko": "전투 지역에서는 먼저 제압으로 몬스터를 정리한 뒤 탐색, 흡수, 소집"
  },
  "用哪一组技能（TAB 切换的 1/2/3）都可以": {
   "en": "Any skill set (1/2/3, switched with TAB) is fine",
   "ja": "どのスキルセット（TAB で切替の 1/2/3）でも可",
   "ko": "어느 스킬 세트(TAB으로 바꾸는 1/2/3)든 괜찮음"
+ },
+ "跑商要做料理：料理技能也要放在右下角（哪一组、哪一格都可以）": {
+  "en": "Trade Run cooks dishes: put the Cook skill in the bottom-right skills too (any set, any slot)",
+  "ja": "交易周回では料理を作る：調理スキルも右下に配置（どのセット・どの枠でも可）",
+  "ko": "교역 파밍은 요리를 함: 요리하기 스킬도 오른쪽 아래에 배치(어느 세트, 어느 칸이든 가능)"
  },
  "建议跑之前先放好": {
   "en": "Best to set them before running",
@@ -1868,5 +1878,360 @@
   "en": "Clicking didn't move the screen, so it walked there with WASD. Your movement setting may be wrong: set Settings → Movement to WASD",
   "ja": "クリックしても画面が動かなかったため、WASD で移動しました。移動方法の設定が違うかもしれません。「設定 → 移動方法」を WASD に変更してください",
   "ko": "클릭해도 화면이 움직이지 않아 WASD로 이동했습니다. 이동 방식 설정이 잘못되었을 수 있습니다. 「설정 → 이동 방식」을 WASD로 바꿔 주세요"
+ },
+ "派遣：已领": {
+  "en": "Dispatch: claimed",
+  "ja": "派遣：受け取り済み",
+  "ko": "파견: 수령 완료"
+ },
+ "派遣：按了「!」没消失，可能没领到": {
+  "en": "Dispatch: pressed \"!\" but it stayed, maybe not claimed",
+  "ja": "派遣：「!」を押しても消えず、受け取れていない可能性あり",
+  "ko": "파견: 「!」를 눌렀지만 사라지지 않아 수령하지 못했을 수 있음"
+ },
+ "派遣：没看到「!」，照样按了一次 F": {
+  "en": "Dispatch: no \"!\" seen, pressed F once anyway",
+  "ja": "派遣：「!」が見えず、念のため F を 1 回押した",
+  "ko": "파견: 「!」가 보이지 않아 F를 한 번 눌렀음"
+ },
+ "派遣：没看到「!」": {
+  "en": "Dispatch: no \"!\" seen",
+  "ja": "派遣：「!」は見えなかった",
+  "ko": "파견: 「!」가 보이지 않음"
+ },
+ "额外料理": {
+  "en": "Extra dishes",
+  "ja": "追加料理",
+  "ko": "추가 요리"
+ },
+ "最后才做": {
+  "en": "Cooked last",
+  "ja": "最後に作る",
+  "ko": "마지막에 조리"
+ },
+ "{month}/{day} 改版后才做": {
+  "en": "Cooked from the {month}/{day} update",
+  "ja": "{month}/{day} のアップデート後から",
+  "ko": "{month}/{day} 업데이트 이후부터"
+ },
+ "一道料理一次最多做 10000 个，材料还够会接着再做": {
+  "en": "One batch makes at most 10000; with ingredients left it cooks again",
+  "ja": "1 回で作れるのは最大 10000 個、材料が残っていれば続けて作ります",
+  "ko": "한 번에 최대 10000개, 재료가 남으면 이어서 만듭니다"
+ },
+ "额外料理排在最后，不想做的点一下就取消": {
+  "en": "Extra dishes come last; click one to skip it",
+  "ja": "追加料理は最後に作ります。作らないものはクリックで外せます",
+  "ko": "추가 요리는 마지막에 만듭니다. 안 만들 요리는 눌러서 빼세요"
+ },
+ "同一区照点选的先后做，取消再点就排到最后": {
+  "en": "Each group is cooked in the order you picked; pick a dish again to move it last",
+  "ja": "同じ枠の中は選んだ順に作ります。外して選び直すと最後になります",
+  "ko": "같은 칸에서는 고른 순서대로 만듭니다. 뺐다가 다시 고르면 맨 뒤로 갑니다"
+ },
+ "招募书": {
+  "en": "Contracts",
+  "ja": "契約書",
+  "ko": "계약서"
+ },
+ "史莱姆": {
+  "en": "Slimes",
+  "ja": "スライム",
+  "ko": "슬라임"
+ },
+ "个 5 星": {
+  "en": "5★",
+  "ja": "人の★5",
+  "ko": "명 5성"
+ },
+ "工具会自动计算招募书数量进行贩售": {
+  "en": "The tool works out how many contracts to sell",
+  "ja": "売る契約書の数はツールが自動で計算します",
+  "ko": "팔 계약서 수는 도구가 자동으로 계산합니다"
+ },
+ "不卖": {
+  "en": "Not sold",
+  "ja": "売らない",
+  "ko": "안 팜"
+ },
+ "还没填，不会卖": {
+  "en": "Nothing entered: not sold",
+  "ja": "未入力なので売りません",
+  "ko": "입력 전이라 팔지 않습니다"
+ },
+ "填 0 会全卖": {
+  "en": "0 sells everything",
+  "ja": "0 は全部売ります",
+  "ko": "0은 전부 팝니다"
+ },
+ "每月 {day} 号卖，留着能招募": {
+  "en": "Sold on day {day}; keeps enough to recruit",
+  "ja": "毎月 {day} 日に売却、募集できる分を残す",
+  "ko": "매월 {day}일 판매, 모집할 만큼 남김"
+ },
+ "每月 {day} 号卖，各留这么多": {
+  "en": "Sold on day {day}; keeps this many of each",
+  "ja": "毎月 {day} 日に売却、それぞれこの数を残す",
+  "ko": "매월 {day}일 판매, 각각 이만큼 남김"
+ },
+ "招募书、史莱姆要打开并填数量才卖，没填就不卖，填 0 是全卖": {
+  "en": "Contracts and slimes are sold only when switched on with a number; empty = not sold, 0 = sell all",
+  "ja": "契約書とスライムは、オンにして数を入れたときだけ売ります。空欄は売らない、0 は全部売る",
+  "ko": "계약서와 슬라임은 켜고 수량을 입력해야 팝니다. 비우면 안 팔고, 0은 전부 팝니다"
+ },
+ "填 0 代表全卖，请谨慎设置": {
+  "en": "0 means sell everything. Set it with care",
+  "ja": "0 は全部売るという意味です。慎重に設定してください",
+  "ko": "0은 전부 판다는 뜻입니다. 신중하게 설정하세요"
+ },
+ "全卖": {
+  "en": "Sell all",
+  "ja": "全部売る",
+  "ko": "전부 판매"
+ },
+ "留 {n} 个 5 星": {
+  "en": "Keep {n} 5★",
+  "ja": "★5 {n} 人分を残す",
+  "ko": "5성 {n}명분 보유"
+ },
+ "这是 {month}/{day} 游戏改版后的内容，到那天才能改勾选": {
+  "en": "This is the list after the {month}/{day} game update; the ticks can be changed from that day",
+  "ja": "{month}/{day} のアップデート後の内容です。チェックはその日から変更できます",
+  "ko": "{month}/{day} 업데이트 이후의 내용입니다. 체크는 그날부터 바꿀 수 있습니다"
+ },
+ "{month}/{day} 起换成改版后的内容": {
+  "en": "New list from {month}/{day}",
+  "ja": "{month}/{day} から新しい内容",
+  "ko": "{month}/{day}부터 새 내용"
+ },
+ "藏红花甜茶": {
+  "en": "Saffron Sweet Tea",
+  "ja": "サフランスイートティー",
+  "ko": "사프란 스위트 티"
+ },
+ "黑啤酒炖锅": {
+  "en": "Dark Beer Stew",
+  "ja": "黒ビールシチュー",
+  "ko": "흑맥주 스튜"
+ },
+ "土豆汤": {
+  "en": "Potato Soup",
+  "ja": "ジャガイモスープ",
+  "ko": "감자 수프"
+ },
+ "三文鱼芥末寿司": {
+  "en": "Salmon Wasabi Sushi",
+  "ja": "サーモンわさび寿司",
+  "ko": "연어 와사비 초밥"
+ },
+ "凯洛养身汤": {
+  "en": "Kailac Wellness Soup",
+  "ja": "カイラック養生スープ",
+  "ko": "카이락 보양탕"
+ },
+ "水果冰沙": {
+  "en": "Fruit Smoothie",
+  "ja": "フルーツスムージー",
+  "ko": "과일 스무디"
+ },
+ "巧克力面包": {
+  "en": "Chocolate Bread",
+  "ja": "チョコレートパン",
+  "ko": "초콜릿 빵"
+ },
+ "黄色史莱姆": {
+  "en": "Yellow Slime",
+  "ja": "黄色スライム",
+  "ko": "노란색 슬라임"
+ },
+ "蓝色史莱姆": {
+  "en": "Blue Slime",
+  "ja": "青色スライム",
+  "ko": "파란색 슬라임"
+ },
+ "红色史莱姆": {
+  "en": "Red Slime",
+  "ja": "赤色スライム",
+  "ko": "빨간색 슬라임"
+ },
+ "顶级招募契约书": {
+  "en": "Top Contract",
+  "ja": "最上級契約書",
+  "ko": "최고급 계약서"
+ },
+ "高级招募契约书": {
+  "en": "Advanced Contract",
+  "ja": "上級契約書",
+  "ko": "고급 계약서"
+ },
+ "普通招募契约书": {
+  "en": "Normal Contract",
+  "ja": "一般契約書",
+  "ko": "일반 계약서"
+ },
+ "广场卡带": {
+  "en": "Square Pack",
+  "ja": "広場カセット",
+  "ko": "광장 팩"
+ },
+ "收藏清单": {
+  "en": "Favorites chart",
+  "ja": "お気に入り早見表",
+  "ko": "즐겨찾기 표"
+ },
+ "看要收藏哪些商品": {
+  "en": "See which items to Favorite",
+  "ja": "お気に入りにする商品を確認",
+  "ko": "즐겨찾기할 상품 보기"
+ },
+ "照着在游戏商店里点星星": {
+  "en": "Tap the same stars in the in-game shop",
+  "ja": "ゲーム内ショップで同じ星をタップ",
+  "ko": "게임 상점에서 같은 별을 누르세요"
+ },
+ "要收藏": {
+  "en": "Favorite",
+  "ja": "お気に入り",
+  "ko": "즐겨찾기"
+ },
+ "不用收藏": {
+  "en": "Skip",
+  "ja": "不要",
+  "ko": "제외"
+ },
+ "出发前请把料理技能放在任一个技能格上": {
+  "en": "Before starting, put the Cooking skill in any skill slot",
+  "ja": "開始前に、料理スキルをどれかのスキル枠にセットしてください",
+  "ko": "시작 전에 요리 스킬을 아무 스킬 칸에 넣어 주세요"
+ },
+ "斜线格是高价的蘑菇、虾、袋装鸡胸肉，做完料理还剩很多时可以取消收藏": {
+  "en": "Striped cells are the high-price Mushroom, Shrimp and Chicken Breast Pack: unfavourite them if plenty is left after cooking",
+  "ja": "斜線のマスは高価なキノコ・エビ・鶏の胸肉パック：料理のあとも大量に余るならお気に入りを外してOK",
+  "ko": "빗금 칸은 비싼 버섯·새우·닭가슴살 팩: 요리 후에도 많이 남으면 즐겨찾기를 해제해도 됩니다"
+ },
+ "有剩可取消": {
+  "en": "Can drop if plenty",
+  "ja": "余れば外してOK",
+  "ko": "남으면 해제 가능"
+ },
+ "小条": {
+  "en": "Status bar",
+  "ja": "ステータスバー",
+  "ko": "상태 바"
+ },
+ "游戏上显示小条": {
+  "en": "Show the bar on the game",
+  "ja": "ゲーム上にバーを表示",
+  "ko": "게임 위에 바 표시"
+ },
+ "小条右边的眼睛可以把它藏起来": {
+  "en": "The eye on the bar's right hides it",
+  "ja": "バー右端の目のアイコンで隠せます",
+  "ko": "바 오른쪽 눈 아이콘으로 숨길 수 있어요"
+ },
+ "已隐藏：用这页的按钮停止，或按 {key}": {
+  "en": "Hidden: stop with the button on this page, or press {key}",
+  "ja": "非表示中：このページのボタンか {key} で停止",
+  "ko": "숨김: 이 페이지 버튼이나 {key}로 정지"
+ },
+ "已隐藏：用这页的按钮停止": {
+  "en": "Hidden: stop with the button on this page",
+  "ja": "非表示中：このページのボタンで停止",
+  "ko": "숨김: 이 페이지 버튼으로 정지"
+ },
+ "按小条或这页的「继续」接着跑": {
+  "en": "Press Continue on the bar or this page to go on",
+  "ja": "バーかこのページの「続行」で再開",
+  "ko": "바나 이 페이지의 「계속」으로 이어서 진행"
+ },
+ "在分身窗口进到剧情；在主页会先暂停，进去后按继续": {
+  "en": "Enter the story in the clone window; it pauses on the home screen, press Continue once you're in",
+  "ja": "分身ウィンドウでストーリーに入ってください。ホームでは一時停止し、入ったら「続行」を押します",
+  "ko": "분신 창에서 스토리로 들어가세요. 홈에서는 일시정지되며, 들어간 뒤 계속을 누르세요"
+ },
+ "看影片": {
+  "en": "Watch video",
+  "ja": "動画を見る",
+  "ko": "영상 보기"
+ },
+ "收藏清单更新了": {
+  "en": "Favorites chart updated",
+  "ja": "お気に入り早見表が更新されました",
+  "ko": "즐겨찾기 표가 업데이트됐어요"
+ },
+ "跑商改版了：高价的蘑菇、虾、袋装鸡胸肉，做完料理还剩很多时可以取消收藏。": {
+  "en": "Trade Run changed: the high-price Mushroom, Shrimp and Chicken Breast Pack can be unfavourited when plenty is left after cooking.",
+  "ja": "交易周回が改定されました：高価なキノコ・エビ・鶏の胸肉パックは、料理のあとも大量に余るならお気に入りを外せます。",
+  "ko": "교역 파밍이 바뀌었어요: 비싼 버섯·새우·닭가슴살 팩은 요리 후에도 많이 남으면 즐겨찾기를 해제해도 됩니다."
+ },
+ "打开收藏清单": {
+  "en": "Open the favorites chart",
+  "ja": "お気に入り早見表を開く",
+  "ko": "즐겨찾기 표 열기"
+ },
+ "点这里打开，斜线格就是可以取消收藏的。里面也有新规则的影片可以看。": {
+  "en": "Click here to open it. Striped cells are the ones you can unfavourite. There is also a video on the new rules.",
+  "ja": "ここを押すと開きます。斜線のマスがお気に入りを外せる商品です。新ルールの動画も見られます。",
+  "ko": "여기를 눌러 여세요. 빗금 칸이 즐겨찾기를 해제해도 되는 상품입니다. 새 규칙 영상도 볼 수 있어요."
+ },
+ "塔洛斯更新了": {
+  "en": "Talos updated",
+  "ja": "タロスが更新されました",
+  "ko": "탈로스가 업데이트됐어요"
+ },
+ "塔洛斯战术教材换新的一期了，工具里的轴也更新好了（共 {n} 关）。": {
+  "en": "Talos Tactical Manual has a new season, and the tool's battle plans are updated too ({n} stages).",
+  "ja": "タロス戦術教材が新しい期に変わり、ツールの戦闘手順も更新済みです（全 {n} ステージ）。",
+  "ko": "탈로스 전술 교재가 새 시즌으로 바뀌었고, 도구의 전투 순서도 업데이트됐어요 (총 {n}스테이지)."
+ },
+ "在这里开始打": {
+  "en": "Start here",
+  "ja": "ここから開始",
+  "ko": "여기서 시작"
+ },
+ "勾选要打的关，游戏停在主页时按这里就会照顺序打，打过的关会自己跳过。": {
+  "en": "Tick the stages to fight. With the game on the home screen, press here and they are fought in order; cleared stages are skipped.",
+  "ja": "戦うステージにチェックを入れ、ゲームがホーム画面のときにここを押すと順番に戦います。クリア済みのステージは飛ばします。",
+  "ko": "싸울 스테이지를 체크하고, 게임이 홈 화면일 때 여기를 누르면 순서대로 싸워요. 클리어한 스테이지는 건너뜁니다."
+ },
+ "提示「身份验证错误」「无法连接到本地安全机构」": {
+  "en": "Says \"An authentication error has occurred\" / \"The Local Security Authority cannot be contacted\"",
+  "ja": "「認証エラーが発生しました」「ローカル セキュリティ機関にアクセスできません」と出る",
+  "ko": "「인증 오류가 발생했습니다」「로컬 보안 기관에 연결할 수 없습니다」라고 나옴"
+ },
+ "密码过期：按 Ctrl+Alt+Del，选「更改密码」换一组新密码": {
+  "en": "Password expired: press Ctrl+Alt+Del, choose \"Change a password\" and set a new one",
+  "ja": "パスワードの期限切れ：Ctrl+Alt+Del を押し「パスワードの変更」で新しいパスワードにする",
+  "ko": "비밀번호 만료: Ctrl+Alt+Del을 누르고 「암호 변경」에서 새 비밀번호로 바꾸세요"
+ },
+ "公司或学校的电脑：连上公司或学校的网络再试，不行就用一般模式": {
+  "en": "Work or school PC: connect to the work or school network and try again, otherwise use normal mode",
+  "ja": "会社や学校の PC：会社や学校のネットワークにつないでから再試行、だめなら通常モードで",
+  "ko": "회사나 학교 PC: 회사나 학교 네트워크에 연결한 뒤 다시 시도하고, 안 되면 일반 모드를 쓰세요"
+ },
+ "其他情况照分身跳出的说明做": {
+  "en": "Otherwise follow what the clone's message says",
+  "ja": "それ以外は分身が出す説明に従う",
+  "ko": "그 밖에는 분신이 띄우는 안내를 따르세요"
+ },
+ "提示「你的凭据不工作」「登录没有成功」（微软帐户）": {
+  "en": "Says \"Your credentials did not work\" / \"The logon attempt failed\" (Microsoft account)",
+  "ja": "「資格情報が機能しませんでした」「ログオンに失敗しました」と出る（Microsoft アカウント）",
+  "ko": "「자격 증명이 작동하지 않습니다」「로그온하지 못했습니다」라고 나옴 (Microsoft 계정)"
+ },
+ "密码打微软帐户的密码（登录 account.microsoft.com 那组），不是 PIN": {
+  "en": "Type your Microsoft account password (the one for account.microsoft.com), not the PIN",
+  "ja": "Microsoft アカウントのパスワード（account.microsoft.com に使うもの）を入力、PIN ではない",
+  "ko": "Microsoft 계정 비밀번호(account.microsoft.com 로그인용)를 입력하세요. PIN이 아닙니다"
+ },
+ "按 Win+R，输入 runas /u:MicrosoftAccount\\你的微软邮箱 winver 再按确定": {
+  "en": "Press Win+R, type runas /u:MicrosoftAccount\\your-Microsoft-email winver and press OK",
+  "ja": "Win+R を押し、runas /u:MicrosoftAccount\\あなたの Microsoft メール winver と入力して OK",
+  "ko": "Win+R을 누르고 runas /u:MicrosoftAccount\\내 Microsoft 이메일 winver 입력 후 확인"
+ },
+ "黑色窗口里打一次微软密码（打字不会显示）按 Enter，跳出 Windows 版本窗口就好了": {
+  "en": "In the black window type the Microsoft password once (nothing shows while typing) and press Enter; when the Windows version window opens it is fixed",
+  "ja": "黒いウィンドウで Microsoft のパスワードを一度入力（入力しても表示されません）して Enter、Windows のバージョン画面が出たら完了",
+  "ko": "검은 창에 Microsoft 비밀번호를 한 번 입력(입력해도 안 보임)하고 Enter, Windows 버전 창이 뜨면 해결"
  }
 }
