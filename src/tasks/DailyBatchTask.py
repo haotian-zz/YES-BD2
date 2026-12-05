@@ -34,6 +34,7 @@ from src.tasks.RewardClaimTasks import (
     MailRewardTask,
     MissionRewardTask,
     PassRewardTask,
+    VoteRewardTask,
 )
 from src.tasks.run_history import day_start_ts
 from src.tasks.SquareGoddessTask import SquareGoddessTask
@@ -192,6 +193,9 @@ DAILY_BATCH_CHILDREN = (
     DailyBatchChild("领取成就奖励", AchievementRewardTask),
     # Red-badged 活动 pages after the mail (Leo 2026-10-03), before the long map run.
     DailyBatchChild("领取活动奖励", EventRewardTask),
+    # 人气投票 (2026-12-03 to about 12-30, upstream b9a151a): claim the voting-ticket
+    # missions; ends at once when the home screen has no 人气投票 icon.
+    DailyBatchChild("领取人气投票", VoteRewardTask),
     # Weekly progress, spread over the days: at most 7 cards a day.  Last of
     # all, after the mail (Leo 2026-10-03), so the long run never holds up
     # the daily rewards.

@@ -214,6 +214,7 @@ config = {
         ["src.tasks.JunkGearTask", "JunkGearTask"],
         ["src.tasks.RewardClaimTasks", "MissionRewardTask"],
         ["src.tasks.RewardClaimTasks", "PassRewardTask"],
+        ["src.tasks.RewardClaimTasks", "VoteRewardTask"],
         ["src.tasks.RewardClaimTasks", "MailRewardTask"],
         ["src.tasks.RewardClaimTasks", "AchievementRewardTask"],
         ["src.tasks.RewardClaimTasks", "ClearPackRewardTask"],
