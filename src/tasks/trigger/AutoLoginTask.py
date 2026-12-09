@@ -49,7 +49,7 @@ TEMPLATE_DIR = PROJECT_ROOT / "recognition-assets" / "template-assets"
 # Clear clicks without reaching home before checking whether the game is already in.
 CLEAR_CLICKS_BEFORE_RECOVERY = 5
 PRELOGIN_STATES = frozenset(
-    {"waiting", "browndustx", "waiting_update", "downloading", "terms"}
+    {"waiting", "browndustx", "waiting_update", "downloading", "terms", "age"}
 )
 # The game's 「同意《棕色尘埃2》使用条款」 dialog (全部同意 → 开始游戏): the
 # player's own agreement, never pressed for them.  Live 10-10 on the 4K PC the
@@ -63,6 +63,28 @@ TERMS_MESSAGE = (
     "游戏在问你是否同意《棕色尘埃2》使用条款。这要你本人同意，"
     "工具不会替你按「全部同意」或「开始游戏」；请自己看过后按下去，按完工具会接着登录。"
 )
+# The game's 「确认年龄」 dialog (出生年月日 + 确认), new with v2.40.16: live
+# 2026-12-08 on win4090 it came up once before the title and the tool waited
+# on it as if TOUCH TO START were hidden.  The birth date is the player's own:
+# nothing is typed or pressed; the player is told, like the terms dialog.
+AGE_WORDS = (
+    "确认年龄",
+    "確認年齡",
+    "出生日期",
+    "生年月日",
+    "생년월일",
+    "dateofbirth",
+    "birthdate",
+)
+AGE_MESSAGE = (
+    "游戏在让你确认年龄（填出生年月日）。这要你本人填，"
+    "工具不会替你填日期或按「确认」；请自己填好按确认，按完工具会接着登录。"
+)
+# kind → (state, 状态, message, the words for its closing)
+PLAYER_DIALOGS = {
+    "terms": ("terms", "等你同意使用条款", TERMS_MESSAGE, "使用条款"),
+    "age": ("age", "等你确认年龄", AGE_MESSAGE, "确认年龄"),
+}
 # A swallowed TOUCH TO START press sat in waiting_loading until the 5-min
 # budget ran out: the title still showing this long after the press, on 2
 # frames, is pressed again (at most this many presses per login).
@@ -675,28 +697,45 @@ class AutoLoginTask(BaseBD2Task):
         return "一键完成日常"
 
     def _terms_dialog_blocks(self, boxes: list) -> bool:
-        """The terms dialog is up: press nothing, and say why on 2 frames."""
-        if not self._is_terms_dialog(boxes):
-            if getattr(self, "_terms_hits", 0) and self._state == "terms":
+        """A dialog only the player may answer is up (使用条款, 确认年龄):
+        press nothing, and say why on 2 frames."""
+        kind = (
+            "age"
+            if self._is_age_dialog(boxes)
+            else "terms" if self._is_terms_dialog(boxes) else None
+        )
+        if kind is None:
+            if getattr(self, "_terms_hits", 0) and self._state in ("terms", "age"):
+                closed = PLAYER_DIALOGS[self._state][3]
                 self._state = "waiting"
-                self.log_info("自动登录：使用条款的窗口已经关掉，接着登录。")
+                self.log_info(f"自动登录：{closed}的窗口已经关掉，接着登录。")
             self._terms_hits = 0
             self._terms_warned = False
             return False
+        if getattr(self, "_player_dialog_kind", kind) != kind:
+            self._terms_warned = False
+        self._player_dialog_kind = kind
+        state, status, message, _closed = PLAYER_DIALOGS[kind]
         self._terms_hits = getattr(self, "_terms_hits", 0) + 1
         if self._terms_hits < TERMS_HITS_NEEDED:
             return True
-        if self._state in ("waiting", "browndustx", "waiting_update", "downloading"):
-            self._state = "terms"
+        if self._state in ("waiting", "browndustx", "waiting_update", "downloading", "terms", "age"):
+            self._state = state
         self._no_login_signal_since = None
-        self.info_set("状态", "等你同意使用条款")
-        self._set_stage("等你同意使用条款")
-        self._set_action(TERMS_MESSAGE)
+        self.info_set("状态", status)
+        self._set_stage(status)
+        self._set_action(message)
         if not getattr(self, "_terms_warned", False):
             self._terms_warned = True
-            self.log_warning(f"自动登录：{TERMS_MESSAGE}", notify=True)
-            self._tell_waiting_batches(f"{TERMS_MESSAGE}按完自动开始。")
+            self.log_warning(f"自动登录：{message}", notify=True)
+            self._tell_waiting_batches(f"{message}按完自动开始。")
         return True
+
+    def _is_age_dialog(self, boxes: list) -> bool:
+        text = self._normalize_ocr_text(
+            " ".join(str(getattr(box, "name", "")) for box in boxes)
+        )
+        return any(word in text for word in AGE_WORDS)
 
     def _is_terms_dialog(self, boxes: list) -> bool:
         text = self._normalize_ocr_text(
