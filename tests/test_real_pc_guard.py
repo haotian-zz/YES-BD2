@@ -43,6 +43,10 @@ KNOWN_SAFE = {
     "OpenProcess",
     "CloseHandle",
     "ProcessIdToSessionId",
+    # process names by Toolhelp32 snapshot (src/utils/process_snapshot.py)
+    "CreateToolhelp32Snapshot",
+    "Process32FirstW",
+    "Process32NextW",
     "OpenProcessToken",  # TOKEN_QUERY only: is the game elevated (YES-BD2 #123)
     "GetTokenInformation",
     # the desktop shell's token, copied to open the Starter like the icon

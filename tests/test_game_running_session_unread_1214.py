@@ -41,6 +41,13 @@ class GameRunningSessionUnreadTest(unittest.TestCase):
     def _found(self, processes, sessions, windows):
         with mock.patch.object(ctypes, "windll", _windll(sessions), create=True), mock.patch.object(
             psutil, "process_iter", lambda *_a, **_k: iter(processes)
+        ), mock.patch.object(
+            # The fork reads names through Toolhelp32 (process_snapshot).
+            game_process,
+            "pids_named",
+            lambda names: [p.pid for p in processes if p.info["name"].lower() in {n.lower() for n in names}],
+        ), mock.patch.object(
+            psutil, "Process", lambda pid: next(p for p in processes if p.pid == pid)
         ), mock.patch.object(game_process, "get_game_exe_names", lambda: ["BrownDust II.exe"]), mock.patch.object(
             game_process, "_pids_with_windows", lambda: windows
         ):

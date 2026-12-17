@@ -101,8 +101,9 @@ class TeleportCircleRecheckTest(unittest.TestCase):
         self.assertFalse(result.success)
         self.assertTrue(result.message.startswith(CIRCLES_NOT_OPEN), result.message)
         self.assertEqual([], clicks)
-        # The rechecks, then the frame kept for the 问题摘要.
-        self.assertEqual(TELEPORT_CIRCLE_RECHECK_FRAMES + 1, len(captured))
+        # The fork's look for 「还没有激活的魔法阵」 first, the rechecks, then
+        # the frame kept for the 问题摘要.
+        self.assertEqual(TELEPORT_CIRCLE_RECHECK_FRAMES + 2, len(captured))
         self.assertEqual(TELEPORT_CIRCLE_RECHECK_FRAMES, len(sleeps))
         self.assertIsNotNone(nav.no_circle_frame)
 

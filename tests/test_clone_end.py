@@ -91,7 +91,7 @@ class EndCloneTest(unittest.TestCase):
             side_effect=lambda pid: order.append(("icons", pid)) or 1,
         ):
             _ended, _waited, steps = self._end(1.0)
-        self.assertEqual(order, [("icons", 4321)])
+        self.assertEqual(order, [("icons", 4242)])  # the pid pids_named gave
         self.assertEqual(steps[0], "viewer closed")
 
     def test_a_clone_that_never_signs_out_is_given_up_at_the_loading_cap(self):

@@ -632,6 +632,8 @@ class SpentTalkTest(unittest.TestCase):
         task._talk_once = lambda card, first_answer: False
         task._settled_detail = lambda key, label: screen.Detail("沙漠之花", "席比雅", 2, (1, 15), after_daily, False)
         task._back_to_list = lambda: True
+        # No new 故事 episode on the panel (upstream a662e06 looks after a talk).
+        task._read_new_story = lambda card, detail: detail
         card = SimpleNamespace(costume="沙漠之花", character="席比雅", key=detail.key)
         with mock.patch("src.tasks.AffinityTalkTask.record.save"):
             return task._daily_talk(card), task.logs
