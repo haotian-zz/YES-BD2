@@ -29,6 +29,7 @@ import numpy as np
 from ok.task.exceptions import FinishedException, TaskDisabledException
 from qfluentwidgets import FluentIcon
 
+from src.compat.safe_json import write_text_atomic
 from src.tasks import run_report
 from src.tasks.bag_filter import BagFilterMixin
 from src.tasks.CraftGearTask import NGearCraftMixin
@@ -78,6 +79,7 @@ from src.utils.junk_gear import (
     popup_close_point,
     slot_icon_shown,
 )
+from src.utils.list_end import ListEnd
 from src.utils.ocr_utils import normalize_ocr_text
 from src.utils.press_confirm import SLOW_PC_GRACE_SECONDS, wait_for
 from src.utils.wait_limits import STUCK_SECONDS
@@ -808,8 +810,8 @@ class JunkGearTask(BagFilterMixin, NGearCraftMixin, EnhanceDialogMixin, DailyRef
         if self._sort_option_shown(boxes, keyword):
             return boxes
         for direction in (1, -1):
-            last_text = self._boxes_text(boxes)
-            for _step in range(SORT_MENU_MAX_STEPS):
+            end = ListEnd(self._boxes_text(boxes))
+            for _step in range(SORT_MENU_MAX_STEPS + 1):  # +1: a dropped wheel tried again
                 self.scroll_client(
                     SORT_MENU_SCROLL_POINT,
                     direction * SORT_MENU_STEP_NOTCHES,
@@ -819,10 +821,8 @@ class JunkGearTask(BagFilterMixin, NGearCraftMixin, EnhanceDialogMixin, DailyRef
                 boxes = self._sort_menu_boxes()
                 if self._sort_option_shown(boxes, keyword):
                     return boxes
-                text = self._boxes_text(boxes)
-                if text == last_text:
+                if end.reached(self._boxes_text(boxes)):
                     break  # this end of the list
-                last_text = text
         return boxes
 
     @staticmethod
@@ -890,7 +890,7 @@ class JunkGearTask(BagFilterMixin, NGearCraftMixin, EnhanceDialogMixin, DailyRef
     def _write_sort_state(state: dict) -> None:
         try:
             _sort_state_file().parent.mkdir(parents=True, exist_ok=True)
-            _sort_state_file().write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+            write_text_atomic(_sort_state_file(), json.dumps(state, ensure_ascii=False))
         except OSError:
             pass
 

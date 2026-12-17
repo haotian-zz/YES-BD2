@@ -715,6 +715,131 @@ class TextReadersTest(unittest.TestCase):
                     self.assertEqual(turn, vision.read_turn(frame, ocr))
                     self.assertEqual(team, vision.read_team(frame, ocr))
 
+    def test_turn_read_when_the_dot_blurs_away(self):
+        # Player 2026-12-07 (v0.5.20, game window 1980x1113, 150%): 塔洛斯
+        # stage 4 skipped 「开始时：读不到回合数」.  At such sizes the dot of
+        # 「TURN.」 (a few pixels) falls under the white cut, and the reader
+        # wanted the dot to tell where the number starts.
+        cases = {
+            "planning_topdown_t1.png": 1,
+            "team2_planning_t13.png": 13,
+            "out_slots_t11.png": 11,
+        }
+        for name, turn in cases.items():
+            base = load_fhd_bgr(FIXTURES / name)
+            for size in ((1980, 1113), (1940, 1091), (1366, 768), (1600, 900)):
+                frame = cv2.resize(base, size, interpolation=cv2.INTER_AREA)
+                with self.subTest(fixture=name, size=size):
+                    self.assertEqual(turn, vision.read_turn(frame, ocr))
+
+    def test_turn_read_on_the_players_screen(self):
+        # The player's own screenshots (tests/fixtures/talos/README.md): the
+        # TIP line at the top changes nothing, the dot was the trouble.
+        talos = FIXTURES.parent / "talos"
+        for name in ("turn1_player_2551x1556_tip.jpg", "turn1_player_2551x1556_notip.jpg"):
+            frame = cv2.imread(str(talos / name))
+            with self.subTest(fixture=name):
+                self.assertTrue(vision.planning_visible(frame))
+                self.assertEqual(1, vision.read_turn(frame, ocr))
+
+    def test_pill_edge_line_is_not_read_as_a_1(self):
+        # YES-BD2 issue #121 (player 2026-12-11, v0.5.39, 1920x1080
+        # fullscreen in 桌面分身): 塔洛斯 stage 5 stopped 「第 11 回合：存档里
+        # 没有第 11 回合」 on its first turn, stage 6 arranged turn 11 (all
+        # 攻击) on turn 1, then read TURN 3 as 31.  The only thing right of
+        # the digits is the edge where the dark TURN pill meets the light
+        # BATTLE pill: a thin white line there (x 1717 at 1080p, 1-18 px high
+        # on these fixtures) once it is as tall as the digits passed for a
+        # narrow 「1」 and was put after the real number.
+        cases = (
+            ("planning_topdown_t1.png", 1),
+            ("planning_4k_water_t3_zoomed.png", 3),
+            ("shots_2k_a_t07.png", 7),
+            ("out_slots_t11.png", 11),
+            ("team2_planning_t13.png", 13),
+            ("shots_2k_b_t15.png", 15),
+        )
+        for name, turn in cases:
+            native = cv2.imread(str(FIXTURES / name))
+            for size in ((1920, 1080), (2560, 1440), (3840, 2160)):
+                base = cv2.resize(native, size, interpolation=cv2.INTER_AREA)
+                scale = size[0] / 1920
+                for line in (1, 2):
+                    frame = base.copy()
+                    x = round(1717 * scale)
+                    frame[round(968 * scale) : round(1002 * scale), x : x + round(line * scale)] = 235
+                    with self.subTest(fixture=name, size=size, line=line):
+                        self.assertEqual(turn, vision.read_turn(frame, ocr))
+
+    def test_slightly_brighter_capture_adds_no_1(self):
+        # The same #121 misread without painting anything: a capture only a
+        # little brighter or sharper than ours (x1.05, gamma 0.9, light
+        # sharpening) lifts the BATTLE pill's left rim (x 225 of the work
+        # crop) to digit height.  Before the fix: 1 -> 11, 3 -> 31, 7 -> 71,
+        # 7 -> 1, 15 -> 1.  Not reading (None) is allowed: the stage stops.
+        def gamma(frame, value):
+            return np.clip(255 * (frame / 255.0) ** value, 0, 255).astype(np.uint8)
+
+        def sharpen(frame, amount):
+            blurred = cv2.GaussianBlur(frame, (0, 0), 1.5)
+            return cv2.addWeighted(frame, 1 + amount, blurred, -amount, 0)
+
+        looks = {
+            "x1.05": lambda frame: np.clip(frame * 1.05, 0, 255).astype(np.uint8),
+            "gamma 0.9": lambda frame: gamma(frame, 0.9),
+            "gamma 0.6": lambda frame: gamma(frame, 0.6),
+            "sharpen 0.3": lambda frame: sharpen(frame, 0.3),
+            "sharpen 0.6": lambda frame: sharpen(frame, 0.6),
+        }
+        cases = (
+            ("planning_topdown_t1.png", 1),
+            ("planning_4k_water_t3_zoomed.png", 3),
+            ("shots_2k_a_t07.png", 7),
+            ("shots_2k_b_t07.png", 7),
+            ("out_slots_t11.png", 11),
+            ("team2_planning_t13.png", 13),
+            ("shots_2k_b_t15.png", 15),
+            ("talos_autoskill_off_a.png", 1),
+            ("real_cave_isometric_t1.png", 1),
+        )
+        read = 0
+        for name, turn in cases:
+            native = cv2.imread(str(FIXTURES / name))
+            for size in ((1920, 1080), (2560, 1440)):
+                base = cv2.resize(native, size, interpolation=cv2.INTER_AREA)
+                for look, change in looks.items():
+                    got = vision.read_turn(change(base), ocr)
+                    read += got is not None
+                    with self.subTest(fixture=name, size=size, look=look):
+                        self.assertIn(got, (turn, None))
+        self.assertGreater(read, len(cases) * 2 * len(looks) * 0.8)
+
+    def test_turn_read_with_the_dot_painted_out(self):
+        for name, turn in (("planning_topdown_t1.png", 1), ("team2_planning_t13.png", 13)):
+            frame = load_fhd_bgr(FIXTURES / name).copy()
+            white, digits = vision._turn_glyphs(frame)
+            self.assertTrue(digits)
+            # the dot sits between the letters and the digits, low in the pill
+            left, top, right, bottom = layout.TURN_BOX
+            sx = (right - left) / vision._TURN_WORK_SIZE[0]
+            sy = (bottom - top) / vision._TURN_WORK_SIZE[1]
+            x = round(left + (digits[0][0] - 12) * sx)
+            y = round(top + (digits[0][1] + digits[0][3] - 14) * sy)
+            frame[y : y + round(16 * sy), x : x + round(10 * sx)] = 40
+            with self.subTest(fixture=name):
+                self.assertEqual([], [d for d in vision._turn_glyphs(frame)[1] if d[3] < 20])
+                self.assertEqual(turn, vision.read_turn(frame, ocr))
+
+    def test_no_turn_without_the_word_in_front(self):
+        # Only digits and no TURN letters (another screen's white number):
+        # nothing is read rather than a guess.
+        frame = load_fhd_bgr(FIXTURES / "planning_topdown_t1.png").copy()
+        left, top, right, bottom = (round(v) for v in layout.TURN_BOX)
+        box = frame[top:bottom, left:right]
+        box[:] = 30
+        cv2.putText(box, "7", (70, 58), cv2.FONT_HERSHEY_SIMPLEX, 1.8, (255, 255, 255), 4)
+        self.assertIsNone(vision.read_turn(frame, ocr))
+
     def test_a_third_team_is_read(self):
         # Leo 2026-10-01: some fights have TEAM3.
         _, frame = next(iter(frames("planning_topdown_t1.png")))

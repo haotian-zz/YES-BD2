@@ -4739,3 +4739,200 @@ msgstr "In battle areas, Overpower goes first to clear the monsters, then Search
 
 msgid "按周进度跑剧情卡带；每天最多7张，每张安全区吸收1次，战斗区域1、2各先压制，再吸收、召集。"
 msgstr "Farms Story Packs by weekly progress; up to 7 a day. Each Pack: Absorb once in the Safe area; in Battle areas 1 and 2, Overpower first, then Absorb and Assemble."
+
+msgid "每周偷窃"
+msgstr "Weekly Steal"
+
+msgid "偷窃"
+msgstr "Steal"
+
+msgid "进剧情卡带找名单上的 NPC，按 F 后用每个会偷窃的角色各偷一次金币（每次花 4 个结晶，每周一次）。"
+msgstr "Goes into the story packs to the listed NPCs, presses F and steals Gold once with every character that can steal (4 crystals each time, once a week)."
+
+msgid "分身里的工具 {seconds} 秒还没打开，会继续等它。一直没打开的话，请在分身里自己打开 YES-BD2；还是不行请把 {folder} 里的 viewer.log 传给我们"
+msgstr "The tool on the Clone Desktop hasn't opened after {seconds} seconds. It will keep waiting. If it never opens, open YES-BD2 there yourself. If that doesn't work, send us viewer.log from {folder}"
+
+msgid "分身里的工具一直没有打开，这次没有开始跑。请在分身里自己打开 YES-BD2 再按一次开始；还是不行请把 {folder} 里的 viewer.log 传给我们"
+msgstr "The tool on the Clone Desktop never opened, so nothing ran this time. Open YES-BD2 there yourself and press Start again. If it still doesn't work, send us viewer.log from {folder}"
+
+msgid "跑图时顺便偷窃"
+msgstr "Steal while farming maps"
+
+msgid "跑图到每章的城镇时顺便偷这章名单上的 NPC（每周一次，每次花 4 个结晶），跑完再去没顺路的章节补偷；开了以后一键日常里排在跑图后面的「偷窃」只补跑图没偷到的。"
+msgstr "When the map run reaches each chapter's town, it also steals from that chapter's listed NPCs (once a week, 4 crystals each time), then after the map run steals from the chapters it did not pass; with this on, Daily Run's 「Steal」 right after the map run only steals what the map run did not."
+
+msgid "跑图时会顺便偷窃，这里不另外跑"
+msgstr "Stealing is done during the map run, not separately here"
+
+msgid "跑图时已经顺便偷完，这里不另外跑"
+msgstr "Already stolen on the map run; not run again here"
+
+msgid "跑图没偷到的，这里补偷"
+msgstr "Stealing here what the map run did not get to"
+
+msgid "和跑图一起偷"
+msgstr "Steal along the map run"
+
+msgid "至少"
+msgstr "At least"
+
+msgid "选范围"
+msgstr "Pick range"
+
+msgid "选择范围"
+msgstr "Choose range"
+
+msgid "全选这些"
+msgstr "Select shown"
+
+msgid "已选 {n} 套 · 点服装加入或移出；结果里有够多张是范围里的就停"
+msgstr "{n} picked · Click a costume to add or remove; stops when enough cards are from the range"
+
+msgid "指定服装"
+msgstr "Set costumes"
+
+msgid "最多 5 套，结果里全部都有才停"
+msgstr "Up to 5; stops when all are in the result"
+
+msgid "或"
+msgstr "or"
+
+msgid "范围"
+msgstr "Range"
+
+msgid "5★ 选几十套都行，抽到其中几张就停"
+msgstr "Pick dozens of 5★; stops at N cards from them"
+
+msgid "先选范围和张数"
+msgstr "Choose a range and a count first"
+
+msgid "「{task}」没有开始：游戏停在「同意《棕色尘埃2》使用条款」的画面，等了 {minutes} 分钟没人同意。这要你本人同意，工具不会替你按，也不会按 Esc（这个画面按 Esc 游戏会直接关掉）。请在桌面分身里勾「全部同意」再按「开始游戏」，然后重新开始"
+msgstr "\"{task}\" did not start: the game is on the \"Agree to the Brown Dust 2 Terms of Service\" screen and nobody agreed within {minutes} minutes. Only you can agree; the tool will not press it for you, and will not press Esc either (Esc on this screen closes the game). On the Clone Desktop tick \"Agree to All\", press \"Start Game\", then start again"
+
+msgid "跑图前，游戏里先设好这两样（{n}/2）"
+msgstr "Set these two in the game before farming ({n}/2)"
+
+msgid "如果你是从Github以外之来源获得此程序(软件)，包含但不限于任何攻略网和电商平台(如X鱼，X多)，都是被骗，且您的电脑有可能会有中毒风险，请尽速删除本程序(软件)并从Github下载，此软件开源并永久免费"
+msgstr "If you got this program (software) from anywhere other than GitHub, including but not limited to any guide site or online shop or resale app, you have been scammed, and your PC may be at risk of a virus. Please delete this program (software) right away and download it from GitHub. This software is open source and free forever."
+
+msgid "B站首页"
+msgstr "Bilibili home page"
+
+msgid "{item}：今天不卖，点一下改成卖"
+msgstr "{item}: not sold today, click to sell"
+
+msgid "{item}：今天会卖，点一下改成不卖"
+msgstr "{item}: sold today, click to keep it"
+
+msgid "点图示决定卖不卖，和出售日历同步"
+msgstr "Click an icon to sell it or not; same as the sell calendar"
+
+msgid "只卖当天勾选的商品：点上面的图示或下面出售日历的勾都可以改"
+msgstr "Sells only the items ticked for the day: click the icons above or the ticks in the sell calendar below"
+
+msgid "远控软件（{program}）的服务一直把它开在分身里，关掉它这台电脑就会显示离线，所以分身开着时不再关它，这期间远控看到的会是分身画面。想远控主桌面：先关掉桌面分身，再重新打开远控软件（或重启它的服务）"
+msgstr "The remote-control app ({program}) keeps being started on the Clone Desktop by its own service, and closing it makes this PC show as offline, so it is no longer closed while the Clone Desktop is open. Until then, remote control shows the Clone Desktop. To control the main desktop remotely: close the Clone Desktop first, then reopen the remote-control app (or restart its service)"
+
+msgid "打完一个难度按「继续进行」"
+msgstr "Press 'Continue' after each difficulty"
+
+msgid "指南有「继续进行」时按它，留在这张卡带"
+msgstr "When the guide has 'Continue', press it and stay in this cartridge"
+
+msgid "按「前往游戏卡珍藏集」，再进游戏中的卡带"
+msgstr "Press 'Go to Game Cartridge Collection', then enter the cartridge in play"
+
+msgid "三个难度打完推下一张卡带"
+msgstr "After all three difficulties, go on to the next cartridge"
+
+msgid "打过的难度不重打，从还没完成的开始"
+msgstr "Cleared difficulties are not replayed; it starts from the first one not done"
+
+msgid "这张卡带打完就停"
+msgstr "Stops when this cartridge is done"
+
+msgid "点击随机偏移和延迟"
+msgstr "Random click offset and delay"
+
+msgid "每次点击在按钮范围内随机偏 3~5 像素、早晚差 10~30 毫秒；没点到就改点原位置"
+msgstr "Each click lands 3-5 pixels off inside the button and 10-30 ms earlier or later; a missed click goes back to the exact spot"
+
+msgid "游戏是用管理员身份打开的，YES-BD2 这次没有管理员权限，点不到游戏、也调不了游戏窗口。请关掉 YES-BD2 再打开（Windows 问要不要允许时按「是」），或者先关掉游戏，让 YES-BD2 来打开"
+msgstr "The game was opened as Administrator and YES-BD2 is not this time, so it cannot click the game or resize its window. Close YES-BD2 and open it again (press Yes when Windows asks), or close the game first and let YES-BD2 open it"
+
+msgid "回报文件存到哪里"
+msgstr "Where to save the report file"
+
+
+msgid "没能保存到 {path}，换个位置再试一次"
+msgstr "Could not save to {path}; try another place"
+
+
+
+msgid "只回报日志"
+msgstr "Report logs only"
+
+msgid "列表里没有那一次（例如工具突然关掉）？也可以只把日志回报到 GitHub"
+msgstr "Not in the list (for example the tool closed suddenly)? You can report just the logs on GitHub"
+
+msgid "一键回报到 GitHub"
+msgstr "Report on GitHub in one click"
+
+msgid "推荐"
+msgstr "Recommended"
+
+msgid "日志、当掉记录和截图一次打包，作者最快找到原因"
+msgstr "Logs, crash logs and screenshots packed at once: the fastest way for the author to find the cause"
+
+msgid "其他方式：贴到留言区或聊天框"
+msgstr "Other ways: paste into a comment or chat box"
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+msgid "打开文件夹"
+msgstr "Open folder"
+
+msgid "回报到 GitHub"
+msgstr "Report on GitHub"
+
+msgid "已保存到：{path}"
+msgstr "Saved to: {path}"
+
+msgid "浏览器已打开 GitHub 回报页，把这个文件拖进页面，再按 Create 就好。没有 GitHub 账号，就把文件发给作者。"
+msgstr "Your browser opened the GitHub report page: drag this file into the page, then press Create. No GitHub account? Send the file to the author."
+
+msgid "没能打开浏览器：请自己打开 YES-BD2 的 GitHub 回报页，或把文件发给作者。"
+msgstr "Could not open the browser: open the YES-BD2 GitHub report page yourself, or send the file to the author."
+
+msgid "再打开回报页"
+msgstr "Open report page again"
+
+msgid "选一次运行，推荐按「一键回报到 GitHub」，存好文件后浏览器会打开回报页，把文件拖进去就好。没失败但觉得不对劲也可以。"
+msgstr "Pick a run. We recommend Report on GitHub in one click: once the file is saved, your browser opens the report page; just drag the file in. Fine to use even if nothing failed but something felt off."
+
+msgid "推荐按「一键回报到 GitHub」：工具把这次的情况、日志和卡住时的画面打包成一个文件，存好后浏览器会打开回报页，把文件拖进去，作者就知道卡在哪。"
+msgstr "Recommended: Report on GitHub in one click. The tool packs this run, its logs and the screen where it got stuck into one file; once saved, your browser opens the report page. Drag the file in and the author knows where it stopped."
+
+
+msgid "去回报"
+msgstr "Report it"
+
+msgid "按下回报后保存 ZIP 文件，存好后会自动打开浏览器至 issue，上传 ZIP 文件即可"
+msgstr "Press Report to save a ZIP file. Once saved, your browser opens the issue page: just upload the ZIP file"
+
+msgid "这次有项目没跑完，回报给作者能更快修好"
+msgstr "Some items didn't finish: reporting it helps the author fix it faster"
+
+msgid "「{name}」没跑完，回报给作者能更快修好"
+msgstr "“{name}” didn't finish: reporting it helps the author fix it faster"

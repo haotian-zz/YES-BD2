@@ -36,12 +36,15 @@ from src.tasks.RewardClaimTasks import (
 )
 from src.tasks.run_history import day_start_ts
 from src.tasks.TalentStarUpTask import TalentStarUpTask
+from src.tasks.steal import with_map_run
+from src.tasks.StealTask import StealTask
 from src.tasks.task_notifications import (
     log_task_completion,
     suppress_task_completion_notifications,
 )
 from src.utils import game_process, game_size, keep_awake, scheduled_start
 from src.utils.press_confirm import wait_for
+from src.utils.stop_exc import reraise_if_stopping
 
 RUN_MODE_ALL = "all"
 RUN_MODE_INCOMPLETE = "incomplete"
@@ -177,6 +180,22 @@ class DailyBatchChild:
     weekly: bool = False
 
 
+# Leo 2026-12-12 (優化 3): an 一键日常 item that runs past this many minutes
+# (running time: pauses and the player's mouse waits do not count) ends as
+# failed and the batch goes on with the next one.  Several times what a slow
+# PC takes: only a run going round in circles reaches it.
+ITEM_LIMIT_MINUTES = 45
+ITEM_LIMIT_MINUTES_BY_KEY = {
+    "跑商": 90,
+    "每周跑图": 150,  # 7 character cards + event cards, also steals on its way
+    "偷窃": 120,
+}
+
+
+def item_limit_seconds(config_key: str) -> float:
+    return 60.0 * ITEM_LIMIT_MINUTES_BY_KEY.get(config_key, ITEM_LIMIT_MINUTES)
+
+
 # The item whose 一键进行 does the free 抽抽乐 (Leo 12-03 「我用了新帳號測試了
 # 點一鍵進行 也會抽抽樂 所以抽抽樂也可以移除了」): 爛装 after it looks at the
 # new 「!」 gear first.
@@ -184,6 +203,9 @@ GACHA_CHILD_KEY = "快速狩猎"
 GUILD_CHILD_KEY = "公会、小屋、酒馆"
 # DailyTask's 每日结算 steps, never run by the 公会签到 card (一键进行 does them).
 GUILD_SETTLE_STEPS = ("执行一键收菜", "执行游戏内容奖励")
+
+# 偷窃 rides right behind 每周跑图 (ordered_children).
+STEAL_CHILD_KEY = "偷窃"
 
 DAILY_BATCH_CHILDREN = (
     # Order (Leo 2026-12-03 「你沒有抽抽樂 怎麼強化分解爛裝」, then 「每日結算
@@ -252,6 +274,11 @@ DAILY_BATCH_CHILDREN = (
     # ends at once when the home screen has no 人气投票 icon any more.
     DailyBatchChild("领取人气投票", VoteRewardTask),
     DailyBatchChild("每周跑图", MapCollectionTask),
+    # Leo 2026-11-24: steal gold from the story NPCs, every steal character
+    # once per NPC a week.  Right after the map run, wherever it goes (Leo
+    # 2026-12-07 「偷竊應該也做成小卡片排在跑圖後面」): with 和跑图一起偷 on the
+    # map run steals on its way and this item only catches up.
+    DailyBatchChild(STEAL_CHILD_KEY, StealTask, weekly=True),
 )
 
 # 每周跑图 runs last by default; the player can move it to the front on 首页
@@ -269,12 +296,18 @@ MAP_FIRST_KEY = "每周跑图最先跑"
 
 
 def ordered_children(children, map_first: bool) -> tuple:
-    """``children`` with 每周跑图 moved to the front when ``map_first``."""
+    """``children`` with 每周跑图 moved to the front when ``map_first``; 偷窃
+    always right behind it (Leo 2026-12-07 「排在跑圖後面」)."""
     children = tuple(children)
-    if not map_first:
+    pair = tuple(child for child in children if child.config_key == MAP_CHILD_KEY)
+    if pair:
+        pair += tuple(child for child in children if child.config_key == STEAL_CHILD_KEY)
+    rest = tuple(child for child in children if child not in pair)
+    if map_first:
+        return pair + rest
+    if not pair:
         return children
-    first = tuple(child for child in children if child.config_key == MAP_CHILD_KEY)
-    return first + tuple(child for child in children if child.config_key != MAP_CHILD_KEY)
+    return rest + pair
 
 
 class ChildBatchTask(BaseTask):
@@ -622,6 +655,17 @@ class ChildBatchTask(BaseTask):
                 run_report.finish(self._report_ended)
                 self._close_clone_if_planned()
 
+    def _map_run_steals(self) -> bool:
+        """每周跑图 runs in this batch with 跑图时顺便偷窃 on (Leo 2026-12-06
+        「跑圖結合偷竊」): its steals and catch-up replace the 偷窃 item."""
+        if not any(child.config_key == MAP_CHILD_KEY for child in self.child_tasks):
+            return False
+        if not self._ticked(MAP_CHILD_KEY):
+            return False
+        task = self._child_task(MapCollectionTask)
+        own = (getattr(self, "_slot_settings", None) or {}).get(MAP_CHILD_KEY) or {}
+        return with_map_run.wanted(ChainMap(own, getattr(task, "config", None) or {}))
+
     def _ticked(self, key: str) -> bool:
         """This run does ``key``: the 定时启动 slot's own list, else the tick."""
         if key == VOTE_CHILD_KEY and self._vote_over():
@@ -742,6 +786,10 @@ class ChildBatchTask(BaseTask):
         # not with the batch's end (a child done at 07:58 is yesterday's).
         self._child_finished: dict[str, float] = {}
         self._child_started: dict[str, float] = {}
+        # 周常 items the screen showed done (done_already): their run record
+        # counts them done this week, as the unticked box already does
+        # (Leo 2026-12-07: 偷窃 「跑图时已经顺便偷完」 left its card 本周未完成).
+        self._week_done_already: dict[str, str] = {}
         self._gacha_finished: set[str] = set()  # GACHA_CHILD_KEY once it finished
         self._title_screen_hit = False
         self._game_crashed = False
@@ -872,12 +920,16 @@ class ChildBatchTask(BaseTask):
                     # right before: the battles' gear comes in between, all
                     # of it marked 「!」 as new too).
                     overlay[AFTER_GACHA_KEY] = GACHA_CHILD_KEY in self._gacha_finished
+                if child.task_class is StealTask:
+                    # 每周跑图 steals on its way (跑图时顺便偷窃): not on top.
+                    overlay[with_map_run.MAP_RUN_STEALS_KEY] = self._map_run_steals()
                 if child.config_key == GUILD_CHILD_KEY:
                     # The card is 公会签到 only, nothing on 每日结算 (Leo
                     # 2026-12-03 「不要跑在每日結算裡面 因為他們是不同東西」).
                     overlay["执行公会签到"] = True
                     overlay.update({key: False for key in GUILD_SETTLE_STEPS})
                 task.config = ChainMap(overlay, original_config or {})
+                task._item_limit_seconds = item_limit_seconds(child.config_key)
                 task.info_clear()
                 task.done_already_note = ""
                 with suppress_task_completion_notifications(task):
@@ -892,6 +944,8 @@ class ChildBatchTask(BaseTask):
                         # counted as done today like a skip from history.
                         skipped.append(child.config_key)
                         pre_completed.append(child.config_key)
+                        if child.weekly:
+                            self._week_done_already[child.config_key] = str(already)
                         publish_outcome()
                         run_report.row_ended(child.config_key, run_report.SKIP, already)
                         self.log_info(f"{self.batch_label}：{child.config_key} {already}，跳过。")
@@ -942,6 +996,7 @@ class ChildBatchTask(BaseTask):
                 stop_remaining = self._after_child_failed(task, child, schedule_store, crashed)
             finally:
                 task.config = original_config
+                task._item_limit_seconds = 0  # the same task run on its own has no limit
                 self.executor.reset_scene(check_enabled=False)
 
         self.info_set("当前子任务", "-")
@@ -1172,6 +1227,7 @@ class ChildBatchTask(BaseTask):
 
             og.app.start_controller.start(None)
         except Exception as exc:
+            reraise_if_stopping()
             self.log_error(f"{self.batch_label}：重新打开游戏失败。", exc)
 
     def _continue_after_failure(self, task, child: DailyBatchChild) -> bool:

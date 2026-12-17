@@ -11,8 +11,13 @@ rows are the hunts, each with its own ☰ settings window:
 
 ☰ opens 「XX 设置」 over the page: 难度 tabs 中游 / 困难 / 极难, then the
 stage list (狩猎场) or the five caves (圣石洞穴, the five stone counts at the
-top right), 取消 / 确认.  A doubled row has an orange 「+100%」 pill above its
-狩猎 button.  MAX sets the row to all the rice (shared by the first three
+top right), 取消 / 确认.  Today's doubled route (金币UP / 史莱姆UP) carries the
+orange ↑ ribbon at its row's top left, the same mark the old 冒险航线 menu
+had (Double.png).  The orange 「+100%」 pill above a 狩猎 button is NOT the
+double: it is the 难度 bonus (the ☰ window shows it beside 难度, the old map
+said 「难度加成+100%」 beside 极难), so every 极难 row has it (12-03 frame:
+哥布林/史莱姆/圣石 at 极难 all show it, 狩猎场 at 中游 does not, and only
+哥布林遗迹 has the ribbon).  MAX sets the row to all the rice (shared by the first three
 rows: Leo's run 12-03 put all 180 on 狩猎场) or all the torches; the bottom
 一键进行 then runs every row at once: free, no confirm dialog, about 20 s of
 「正在进行每日结算。进行中（n/5）」, then 「REWARD 获得N种」 closed by a tap
@@ -30,7 +35,7 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
-from src.tasks import daily_settle
+from src.tasks import daily_settle, run_report
 from src.tasks.quick_hunt import (
     QUICK_HUNT_STONE_ELEMENTS,
     QUICK_HUNT_DIFFICULTIES as DIFFICULTIES,
@@ -41,7 +46,9 @@ from src.tasks.quick_hunt import (
     QUICK_HUNT_TARGETS,
 )
 from src.tasks.daily_settle import one_click_lit
+from src.utils.list_end import ListEnd
 from src.utils.ocr_utils import normalize_ocr_text
+from src.utils.stop_exc import reraise_if_stopping
 
 REFERENCE_SIZE = (1920, 1080)
 
@@ -77,22 +84,23 @@ MENU_ICON_CONTRAST = 45
 MAX_X, MAX_BELOW_TITLE = 1611, 60
 COUNT_LEFT, COUNT_WIDTH = 1040, 620  # 「0次」 at x≈1350, on the title's line
 COUNT_ABOVE_TITLE, COUNT_HEIGHT = 14, 54
-# The 「+100%」 pill: x 1722-1806, y ≈ title - 16 … title + 7.
-BADGE_LEFT, BADGE_RIGHT = 1724, 1804
-BADGE_ABOVE_TITLE, BADGE_BELOW_TOP = 12, 16
-BADGE_MIN_RATIO = 0.3  # live doubled 0.75, plain 0.0
-# The pill's words too (OCR reads 「+100%」 / 「++100%」 over x 1718-1806, its
-# centre 4-5 px over the title box top): a second way to see it, either one
-# counts (player v0.5.6 12-04, 1080p 桌面分身: neither pill seen by colour).
-BADGE_WORDS = re.compile(r"100\s*[%％]")
-BADGE_WORDS_LEFT = 1650
-BADGE_WORDS_ABOVE_TITLE, BADGE_WORDS_BELOW_TITLE = 35, 15
-# No pill seen: looked at again on fresh frames (a page still fading in).
+# Today's double: the orange ↑ ribbon at the row's top left (x 243-260,
+# y 220-240 on 哥布林遗迹 whose title box top is 238; 12-03 4K and player
+# 1280x720 frames).  Read as an orange patch of the ribbon's size with a
+# brighter, paler ↑ inside it.  NOT the 「+100%」 pill (the 难度 bonus, on
+# every 极难 row: a 史莱姆UP day read as 「都双倍」 and the rice went to
+# 都双倍时's 金币, player via Leo 12-09).
+UP_LEFT, UP_RIGHT = 228, 280
+UP_ABOVE_TITLE, UP_BELOW_TITLE = 36, 14
+UP_MIN_AREA = 110  # live ribbon ≈ 290 px at 1080p, the ↑ cut out of it
+UP_SIZE = ((10, 30), (12, 34))  # (width, height) ranges, live 18 × 21
+UP_ARROW_MIN = 8  # pale pixels inside the ribbon (live ≈ 40)
+# No ribbon seen: looked at again on fresh frames (a page still fading in).
 DOUBLE_LOOKS = 3
 DOUBLE_LOOK_SECONDS = 0.5
 # A row already hunted today (by hand, or an earlier run's 一键进行): its
 # button reads 「完成」, the row is greyed (MAX words p95 ≈ 82, lit ≈ 206),
-# its ☰ is dim and its 「+100%」 pill is gone (12-03 4K frame after 一键进行;
+# its ☰ is dim, its 「+100%」 pill is gone and its ribbon dim (12-03 4K frame after 一键进行;
 # player v0.5.6 12-04 cleared it by hand, then 一键日常 stopped at 「没认出
 # +100%」 and 「按了☰，没看到「圣石洞穴 设置」」).  Either way of seeing it
 # counts: the word, or the dim MAX with no lit ☰.
@@ -147,6 +155,8 @@ RADIO_X = 616
 RADIO_HALF = 3
 RADIO_LIT_MIN = 150  # chosen ≈ 215, empty ≈ 31
 LOCK_WORDS = ("消灭该难度", "首领后", "即可进行")
+# 结算 line for a 圣石洞穴 whose 难度 is still locked (Leo 12-15, YES-BD2 #125).
+CAVE_LOCKED_NOTE = "关卡未解锁，材料未消耗，请至设定页修改关卡"
 STAGE_PATTERN = re.compile(r"^\d{1,2}[.．。,]")
 CONFIRM_X, CANCEL_X = 1071, 848
 # A greyed 确认 (the chosen cave or stage is locked in this 难度): flat grey
@@ -156,13 +166,6 @@ CONFIRM_X, CANCEL_X = 1071, 848
 CONFIRM_HALF_WIDTH, CONFIRM_HALF_HEIGHT = 90, 14
 CONFIRM_GREY_RANGE = (60, 140)
 CONFIRM_GREY_SPREAD = 20
-# 圣石洞穴 list rows: 「火之洞穴」 … 「光明洞穴」 「黑暗洞穴」 (简中 1080p, 12-05); a
-# cave not open in this 难度 shows 「消灭该难度的首领后即可进行」 on its row.
-CAVE_PATTERN = re.compile(r"([火水风光暗]).?之?.?洞穴")
-ROW_SAME_LINE = 40
-CAVE_PICKED = "picked"
-CAVE_ALL_LOCKED = "all_locked"
-CAVE_FAILED = "failed"
 CONFIRM_POINT = (CONFIRM_X, TALL_WINDOW[1] - BUTTON_ABOVE_BOTTOM)
 CANCEL_POINT = (CANCEL_X, TALL_WINDOW[1] - BUTTON_ABOVE_BOTTOM)
 
@@ -223,41 +226,36 @@ def difficulty_index(value: object) -> int:
     return DIFFICULTIES.index(text) if text in DIFFICULTIES else DIFFICULTIES.index(DIFFICULTY_DEFAULT)
 
 
-def badge_doubled(frame, title_y: float) -> bool:
-    """The row's orange 「+100%」 pill is there."""
+def up_ribbon(frame, title_y: float) -> bool:
+    """The row carries today's orange ↑ ribbon (金币UP / 史莱姆UP) at its top left."""
     ref = reference_frame(frame)
-    top = max(0, round(title_y - BADGE_ABOVE_TITLE))
-    hsv = cv2.cvtColor(ref[top : top + BADGE_BELOW_TOP, BADGE_LEFT:BADGE_RIGHT], cv2.COLOR_BGR2HSV)
-    if hsv.size == 0:
+    top = max(0, round(title_y - UP_ABOVE_TITLE))
+    patch = ref[top : max(top, round(title_y + UP_BELOW_TITLE)), UP_LEFT:UP_RIGHT]
+    if patch.size == 0:
         return False
-    hue, sat, val = hsv[..., 0], hsv[..., 1], hsv[..., 2]
-    orange = ((hue <= 15) | (hue >= 170)) & (sat > 140) & (val > 140)
-    return float(orange.mean()) >= BADGE_MIN_RATIO
+    hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+    hue, sat, val = hsv[..., 0].astype(int), hsv[..., 1].astype(int), hsv[..., 2].astype(int)
+    orange = ((hue >= 6) & (hue <= 30) & (sat >= 100) & (val >= 100)).astype(np.uint8)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(orange, connectivity=8)
+    if count < 2:
+        return False
+    best = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    x, y, w, h, area = (int(v) for v in stats[best])
+    (w_low, w_high), (h_low, h_high) = UP_SIZE
+    if area < UP_MIN_AREA or not (w_low <= w <= w_high and h_low <= h <= h_high):
+        return False
+    # The ↑: paler and brighter than the ribbon around it, inside its box.
+    inside = labels[y : y + h, x : x + w] == best
+    ribbon_sat = float(np.median(sat[y : y + h, x : x + w][inside]))
+    ribbon_val = float(np.median(val[y : y + h, x : x + w][inside]))
+    box_sat, box_val = sat[y : y + h, x : x + w], val[y : y + h, x : x + w]
+    arrow = (~inside) & (box_sat <= ribbon_sat - 50) & (box_val >= min(250.0, ribbon_val + 20))
+    return int(arrow.sum()) >= UP_ARROW_MIN
 
 
-def badge_read(boxes: list, title_y: float) -> bool:
-    """The row's 「+100%」 read by OCR above its title, right of x 1650."""
-    for box in boxes or ():
-        text = normalize_ocr_text(getattr(box, "name", ""))
-        if not BADGE_WORDS.search(text):
-            continue
-        if float(getattr(box, "x", 0)) < BADGE_WORDS_LEFT:
-            continue
-        centre = box_centre_y(box)
-        if title_y - BADGE_WORDS_ABOVE_TITLE <= centre <= title_y + BADGE_WORDS_BELOW_TITLE:
-            return True
-    return False
-
-
-def rows_doubled(frame, titles: dict[str, float], boxes: list = ()) -> dict[str, bool]:
-    """Each row's 「+100%」: the orange pill or its words, either one."""
-    doubled = {}
-    for label, title_y in titles.items():
-        seen = badge_read(boxes, title_y)
-        if not seen and frame is not None:
-            seen = badge_doubled(frame, title_y)
-        doubled[label] = seen
-    return doubled
+def rows_doubled(frame, titles: dict[str, float]) -> dict[str, bool]:
+    """Each row's ↑ ribbon (today's double)."""
+    return {label: frame is not None and up_ribbon(frame, title_y) for label, title_y in titles.items()}
 
 
 @dataclass(frozen=True)
@@ -505,22 +503,45 @@ def stage_rows(boxes: list) -> list[tuple[float, bool]]:
     return [(y, any(abs(y - lock) < 40 for lock in locks)) for y in stages]
 
 
-def cave_rows(boxes: list) -> dict[str, tuple[float, bool]]:
-    """Element -> (centre y, locked) of each cave read in the 圣石洞穴 list."""
-    caves: dict[str, float] = {}
-    locks = []
+# 「火之洞穴」 「水之洞穴」 「风之洞穴」 「光明洞穴」 「黑暗洞穴」 (繁中 「風之洞穴」
+# comes in as 风 through the word table).  All five are open every day (Leo
+# 12-05); the window shows four at a time.
+CAVE_PATTERN = re.compile(r"([火水风光暗]).?之?.?洞穴")
+
+
+def cave_boxes(boxes: list) -> dict:
+    """Element → name box of each cave the ☰ list shows on screen now."""
+    caves = {}
     for box in boxes:
-        text = normalize_ocr_text(getattr(box, "name", ""))
-        centre = float(box.y) + float(getattr(box, "height", 0) or 0) / 2
-        if any(word in text for word in LOCK_WORDS):
-            locks.append(centre)
-            continue
-        matched = CAVE_PATTERN.search(text)
+        matched = CAVE_PATTERN.search(normalize_ocr_text(getattr(box, "name", "")))
         if matched and matched.group(1) not in caves:
-            caves[matched.group(1)] = centre
+            caves[matched.group(1)] = box
+    return caves
+
+
+def cave_locked(boxes: list, cave_box) -> bool:
+    """The cave's row carries the lock line 「消灭该难度的首领后即可进行」.
+
+    YES-BD2 #125 (player 12-14, v0.5.46 简中): 黑暗洞穴 at 极难 with its boss
+    never beaten; its radio lit, a lock and that line beside it, 确认 grey.
+    The tool pressed the grey 确认 twice per try and failed 「按了确认没关掉」.
+    Same words and distance as a locked 狩猎场 stage (stage_rows)."""
+    centre = float(cave_box.y) + float(getattr(cave_box, "height", 0) or 0) / 2
+    for box in boxes or ():
+        text = normalize_ocr_text(getattr(box, "name", ""))
+        if not any(word in text for word in LOCK_WORDS):
+            continue
+        y = float(getattr(box, "y", -1e9)) + float(getattr(box, "height", 0) or 0) / 2
+        if abs(y - centre) < 40:
+            return True
+    return False
+
+
+def cave_rows(boxes: list) -> dict[str, float]:
+    """Element → centre y of each cave the ☰ list shows on screen now."""
     return {
-        element: (y, any(abs(y - lock) < ROW_SAME_LINE for lock in locks))
-        for element, y in caves.items()
+        element: float(box.y) + float(getattr(box, "height", 0) or 0) / 2
+        for element, box in cave_boxes(boxes).items()
     }
 
 
@@ -540,7 +561,7 @@ def confirm_greyed(frame, window: SettingsWindow = TALL) -> bool:
 
 
 def double_case(doubled: dict[str, bool]) -> str | None:
-    """"金币" / "史莱姆" / "都" from the 哥布林 / 史莱姆 pills; None: neither read."""
+    """"金币" / "史莱姆" / "都" from the 哥布林 / 史莱姆 ribbons; None: neither read."""
     gold, slime = doubled.get(GOBLIN.label, False), doubled.get(SLIME.label, False)
     if gold and slime:
         return "都"
@@ -587,6 +608,7 @@ class SettleQuickHuntMixin(daily_settle.DailySettleMixin):
         try:
             anchored = anchored_titles(self.capture_frame(), titles)
         except Exception as exc:  # a read problem only keeps the OCR rows
+            reraise_if_stopping()
             self.log_info(f"快速狩猎：找☰图示出错（{exc}），用标题位置。")
             return titles
         moved = {
@@ -671,7 +693,12 @@ class SettleQuickHuntMixin(daily_settle.DailySettleMixin):
                 continue
             # This row is skipped with its reason noted; the others go on,
             # unless its window is still in front of the page.
-            ok = False
+            skip = str(getattr(self, "_settle_cave_skip", "") or "") if row is CRYSTAL else ""
+            if skip:
+                self._status_set("快速狩猎火把", skip)
+                run_report.add_current_note(skip)
+            else:
+                ok = False
             rows.remove(row)
             if self._settle_any_window():
                 return False, []
@@ -691,37 +718,34 @@ class SettleQuickHuntMixin(daily_settle.DailySettleMixin):
         try:
             frame = self.capture_frame()
         except Exception:  # no frame: the words alone decide
+            reraise_if_stopping()
             frame = None
         return hunt_rows_done(frame, getattr(self, "_hunt_boxes", None) or [], titles)
 
     @staticmethod
-    def _settle_doubled(frame, titles: dict[str, float], boxes: list = ()) -> dict[str, bool]:
-        return rows_doubled(frame, titles, boxes)
+    def _settle_doubled(frame, titles: dict[str, float]) -> dict[str, bool]:
+        return rows_doubled(frame, titles)
 
     def _settle_doubled_now(self, titles: dict[str, float]) -> dict[str, bool]:
-        """The 「+100%」 of ``titles``, looked at again on fresh frames (and
-        fresh words) while none is seen: a page still fading in."""
-        boxes = getattr(self, "_hunt_boxes", None) or []
+        """The ↑ ribbon of ``titles``, looked at again on fresh frames while
+        none is seen: a page still fading in."""
         doubled = {}
         for look in range(DOUBLE_LOOKS):
             if look:
                 self.sleep(DOUBLE_LOOK_SECONDS)
-            frame = self.capture_frame()
-            if look:
-                boxes = self._reference_boxes(frame, daily_settle.LIST_ROI, "每日结算双倍")
-            doubled = self._settle_doubled(frame, titles, boxes)
+            doubled = self._settle_doubled(self.capture_frame(), titles)
             if any(doubled.values()):
                 break
             if look + 1 < DOUBLE_LOOKS:
-                self.log_info("快速狩猎：这次没看到 +100%，再看一次。")
+                self.log_info("快速狩猎：这次没看到双倍的↑标记，再看一次。")
         return doubled
 
     def _settle_rice_target(self, doubled: dict[str, bool]) -> str | None:
         case = double_case(doubled)
         if case is None:
             # One of the two is always doubled (Leo 2026-10-12 「不會沒有雙倍」).
-            self.log_info("快速狩猎：哥布林遗迹和史莱姆王国都没认出 +100%，米饭先不打。")
-            self._note_why("每日结算上没认出哥布林遗迹/史莱姆王国的 +100%")
+            self.log_info("快速狩猎：哥布林遗迹和史莱姆王国左上角都没认出双倍的↑标记，米饭先不打。")
+            self._note_why("每日结算上没认出哥布林遗迹/史莱姆王国左上角双倍的↑标记")
             self._save_flow_diagnostic("settle_quick_hunt_no_double")
             return None
         key = QUICK_HUNT_TARGET_KEYS[case]
@@ -783,10 +807,10 @@ class SettleQuickHuntMixin(daily_settle.DailySettleMixin):
 
         if row is CRYSTAL:
             # A cave locked in this 难度 (its boss not beaten yet) greys 确认
-            # (bd2 会话 2026-12-05: 极难 暗/光 locked, 暗 the least held):
-            # the least held open cave, else the next 难度 down.
-            self._settle_cave_prefs = None
-            outcome = CAVE_ALL_LOCKED
+            # (bd2 会话 2026-12-05: 极难 暗/光 locked, 暗 the least held;
+            # YES-BD2 #125): the least held open cave, else the next 难度
+            # down; every 难度 locked → skipped with Leo's 结算 line.
+            cave_problem = None
             for level in range(want, -1, -1):
                 if level != want:
                     self.log_info(
@@ -794,14 +818,18 @@ class SettleQuickHuntMixin(daily_settle.DailySettleMixin):
                     )
                     if not self._settle_pick_tab(label, window, level):
                         return self._settle_hunt_give_up(label, f"圣石洞穴的难度「{DIFFICULTIES[level]}」没选上")
-                outcome = self._settle_pick_cave(label)
-                if outcome != CAVE_ALL_LOCKED:
+                self._settle_cave_difficulty = DIFFICULTIES[level]
+                self._settle_cave_skip = ""
+                cave_problem = self._settle_pick_cave(label)
+                if not self._settle_cave_skip:
                     want = level
                     break
-            if outcome == CAVE_ALL_LOCKED:
-                return self._settle_hunt_give_up(label, "圣石洞穴每个难度的洞穴都锁着（要先打败该难度的首领）")
-            if outcome != CAVE_PICKED:
-                return self._settle_hunt_give_up(label, "圣石洞穴没选上要打的洞穴")
+            if cave_problem and self._settle_cave_skip:
+                self.log_info(f"{label}：每个难度能打的洞穴都锁着，跳过，火把不用。")
+                self._settle_hunt_cancel(label)
+                return False
+            if cave_problem:
+                return self._settle_hunt_give_up(label, cave_problem)
         if row is HUNTING_GROUND and not self._settle_keep_stage(label):
             return self._settle_hunt_give_up(label, "狩猎场这个难度没有能打的关卡")
 
@@ -842,6 +870,10 @@ class SettleQuickHuntMixin(daily_settle.DailySettleMixin):
         self.log_info(f"{label}：{why}，按取消。")
         self._note_why(why)
         self._save_flow_diagnostic("settle_quick_hunt_setup_failed")
+        return self._settle_hunt_cancel(label)
+
+    def _settle_hunt_cancel(self, label: str) -> bool:
+        """The open ☰ window's 取消; always False (the row is not set up)."""
         window = self._settle_window()
         self.press_and_confirm(
             f"{label}：取消",
@@ -856,90 +888,108 @@ class SettleQuickHuntMixin(daily_settle.DailySettleMixin):
         return self._reference_boxes(self.capture_frame(), LIST_ROI, name)
 
     def _settle_cave_preferences(self) -> list[str]:
-        """Elements in the order to try: the player's pick first, else the
-        least held first (read once per setup)."""
-        prefs = getattr(self, "_settle_cave_prefs", None)
-        if prefs is None:
-            prefs = list(self._quick_hunt_stone_elements())  # [] when counts were not read
-            if prefs:
-                # A player's pick that is locked: the others after it.
-                prefs += [element for element in QUICK_HUNT_STONE_ELEMENTS if element not in prefs]
-            self._settle_cave_prefs = prefs
-        return prefs
+        """Elements in the order to try: the player's pick (or the least
+        held) first; after it the least held first when the counts were
+        read, else the others in list order.  [] when nothing was read."""
+        element = self._quick_hunt_stone_element()  # the setting, or the least held
+        if element is None:
+            return []
+        counts = getattr(self, "_quick_hunt_last_stone_counts", None)
+        prefs = [element]
+        if counts:
+            prefs = sorted(QUICK_HUNT_STONE_ELEMENTS, key=counts.__getitem__)
+            if prefs[0] != element:
+                prefs = [element] + [e for e in prefs if e != element]
+        return prefs + [e for e in QUICK_HUNT_STONE_ELEMENTS if e not in prefs]
 
-    def _settle_cave_list_to_top(self) -> None:
-        last = None
-        for _scroll in range(LIST_MAX_SCROLLS):
-            text = self._boxes_text(self._settle_list_boxes_now("洞穴列表"))
-            if text == last:
-                return
-            last = text
-            self.scroll_client(LIST_SCROLL_POINT, LIST_SCROLL_NOTCHES, after_sleep=0.6)
+    def _settle_pick_cave(self, label: str) -> str | None:
+        """Choose the most wanted cave open in this 难度; None when chosen, else why.
 
-    def _settle_pick_cave(self, label: str) -> str:
-        """Choose the most wanted cave that is open in this 难度: CAVE_PICKED,
-        CAVE_ALL_LOCKED (every cave read is locked) or CAVE_FAILED."""
+        All five caves are listed, but the list can open scrolled down to the
+        cave chosen last (issue #109 / #111: 光明 and 黑暗 shown, 火 above out
+        of sight), so it is searched up AND down.  A cave locked in this 难度
+        (「消灭该难度的首领后即可进行」 beside it, YES-BD2 #125, bd2 会话
+        2026-12-05) is passed over for the next least held; every one locked
+        sets ``_settle_cave_skip`` (the caller then tries a lower 难度)."""
         prefs = self._settle_cave_preferences()
         if not prefs:
-            return CAVE_FAILED
-        known: dict[str, bool] = {}
-        for sweep in range(2):
-            self._settle_cave_list_to_top()
-            last_text = None
-            for scroll in range(LIST_MAX_SCROLLS + 1):
-                boxes = self._settle_list_boxes_now("洞穴列表")
-                rows = cave_rows(boxes)
-                for element, (_y, locked) in rows.items():
-                    known[element] = locked
-                if sweep == 0:
-                    # Not known locked yet: may still be the one.
-                    target = next((e for e in prefs if not known.get(e, False)), None)
-                else:
-                    # Second sweep: the best one seen open.
-                    target = next((e for e in prefs if known.get(e) is False), None)
-                if target is None:
-                    break
-                if target in rows and not rows[target][1]:
-                    return self._settle_press_cave(label, target, rows[target][0])
-                text = self._boxes_text(boxes)
-                if text == last_text:
-                    break
-                last_text = text
-                if scroll < LIST_MAX_SCROLLS:
-                    self.scroll_client(LIST_SCROLL_POINT, -LIST_SCROLL_NOTCHES, after_sleep=0.6)
-            if not [e for e in prefs if known.get(e) is False]:
-                break
-            # The best open one went by before an earlier wanted one was
-            # known locked: once more from the top.
-        locked = [e for e in prefs if known.get(e)]
-        if known and not [e for e in known if not known[e]]:
-            self.log_info(f"{label}：这个难度读到的洞穴都锁着（{'、'.join(locked)}）。")
-            return CAVE_ALL_LOCKED
-        self.log_info(f"{label}：洞穴列表里没找到能打的洞穴（锁着：{'、'.join(locked) or '-'}）。")
-        return CAVE_FAILED
+            return "圣石数量没读到，不知道打哪个洞穴"
+        difficulty = str(getattr(self, "_settle_cave_difficulty", "") or "")
+        locked: list[str] = []
+        for element in prefs:
+            self._settle_cave_list_boxes = []
+            box, seen = self._settle_find_cave(element)
+            if box is None:
+                if not locked:
+                    # The wanted cave not read at all: a reading problem,
+                    # not a lock (the others are not tried).
+                    self.log_info(
+                        f"{label}：洞穴列表上下都找过，没找到{element}属性洞穴"
+                        f"（看到：{'、'.join(seen) or '没读到洞穴名'}）。"
+                    )
+                    return f"圣石洞穴列表里没找到{element}属性洞穴"
+                continue
+            if cave_locked(self._settle_cave_list_boxes, box):
+                # Its 确认 stays grey (YES-BD2 #125).
+                self.log_info(
+                    f"{label}：{element}属性洞穴{difficulty or '这个难度'}还没解锁（要先打倒该难度首领）。"
+                )
+                locked.append(element)
+                continue
+            if locked:
+                self.log_info(f"{label}：{'、'.join(locked)}属性洞穴这个难度锁着，改打{element}属性洞穴。")
+            return self._settle_press_cave(label, element, box)
+        # Leo's own words for the summary (12-15): skipped, not failed.
+        self._settle_cave_skip = CAVE_LOCKED_NOTE
+        return CAVE_LOCKED_NOTE
 
-    def _settle_press_cave(self, label: str, element: str, y: float) -> str:
-        least = self._settle_cave_prefs[0] if getattr(self, "_settle_cave_prefs", None) else element
-        if element != least:
-            self.log_info(f"{label}：{least}属性洞穴这个难度锁着，改打{element}属性洞穴。")
+    def _settle_press_cave(self, label: str, element: str, box) -> str | None:
         self._status_set("快速狩猎圣石洞穴", f"{element}属性")
+        y = float(box.y) + float(box.height) / 2
         if radio_chosen(self.capture_frame(), y):
-            return CAVE_PICKED
-        point = (RADIO_X, round(y))
-        picked = self.press_and_confirm(
+            self.log_info(f"{label}：{element}属性洞穴已选上。")
+            return None
+        chosen = self.press_and_confirm(
             f"{label}：选{element}属性洞穴",
-            lambda: self._click_reference(*point, after_sleep=0.5),
+            lambda: self._click_reference_box(box, after_sleep=0.5),
             lambda: radio_chosen(self.capture_frame(), y),
             still_before=lambda: not radio_chosen(self.capture_frame(), y),
             timeout=2.0,
         )
-        return CAVE_PICKED if picked else CAVE_FAILED
+        return None if chosen else f"{element}属性洞穴按了没选上"
+
+    def _settle_find_cave(self, element: str) -> tuple[object | None, list[str]]:
+        """The element's name box once on screen: this page, then scrolling up
+        until the list stops moving, then down; and every cave seen."""
+        seen: list[str] = []
+
+        def look() -> tuple[object | None, str]:
+            boxes = self._settle_list_boxes_now(f"{element}之洞穴")
+            self._settle_cave_list_boxes = boxes
+            caves = cave_boxes(boxes)
+            seen.extend(name for name in caves if name not in seen)
+            return caves.get(element), self._boxes_text(boxes)
+
+        box, text = look()
+        if box is not None:
+            return box, seen
+        for notches in (LIST_SCROLL_NOTCHES, -LIST_SCROLL_NOTCHES):  # up, then down
+            end = ListEnd(text)
+            # One more scroll each way: a dropped wheel is tried again.
+            for _ in range(LIST_MAX_SCROLLS + 1):
+                self.scroll_client(LIST_SCROLL_POINT, notches, after_sleep=0.6)
+                box, text = look()
+                if box is not None:
+                    return box, seen
+                if end.reached(text):
+                    break  # this end of the list
+        return None, seen
 
     def _settle_keep_stage(self, label: str) -> bool:
         """Keep the chosen 狩猎场 stage; none chosen in this 难度 → the last open one."""
-        last_text = None
+        end = ListEnd()
         last_open = None
-        for scroll in range(LIST_MAX_SCROLLS + 1):
+        for scroll in range(LIST_MAX_SCROLLS + 2):  # +1: a dropped wheel tried again
             frame = self.capture_frame()
             boxes = self._reference_boxes(frame, LIST_ROI, "狩猎场关卡")
             stages = stage_rows(boxes)
@@ -948,11 +998,9 @@ class SettleQuickHuntMixin(daily_settle.DailySettleMixin):
             open_stages = [y for y, locked in stages if not locked]
             if open_stages:
                 last_open = open_stages[-1]
-            text = self._boxes_text(boxes)
-            if text == last_text:
+            if end.reached(self._boxes_text(boxes)):
                 break
-            last_text = text
-            if scroll < LIST_MAX_SCROLLS:
+            if scroll < LIST_MAX_SCROLLS + 1:
                 self.scroll_client(LIST_SCROLL_POINT, -LIST_SCROLL_NOTCHES, after_sleep=0.6)
         if last_open is None:
             return False
@@ -1014,7 +1062,7 @@ __all__ = [
     "SLIME",
     "SettingsWindow",
     "SettleQuickHuntMixin",
-    "badge_doubled",
+    "cave_locked",
     "count_value",
     "difficulty_index",
     "double_case",
@@ -1025,5 +1073,6 @@ __all__ = [
     "settings_title",
     "settings_window",
     "stage_rows",
+    "up_ribbon",
     "window_edges",
 ]

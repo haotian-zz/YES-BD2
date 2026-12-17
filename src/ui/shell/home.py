@@ -23,7 +23,7 @@ from PySide6.QtGui import QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QAbstractButton, QDialog, QLabel, QSizePolicy, QWidget
 
 from src.tasks import problem_report, run_report
-from src.tasks.DailyBatchTask import MAP_CHILD_KEY
+from src.tasks.DailyBatchTask import MAP_CHILD_KEY, STEAL_CHILD_KEY
 from src.tasks.BaseBD2Task import task_info_snapshot
 from src.tasks.map_trade import account_check
 from src.ui.shell import (
@@ -41,7 +41,7 @@ from src.ui.shell import (
     theme,
 )
 from src.ui.shell.page import Page
-from src.ui.shell.problem_page import ProblemCard
+from src.ui.shell.problem_page import GithubSaved, ProblemCard, ReportBanner
 from src.utils import accounts
 from src.ui.shell.safe import guarded
 from src.ui.shell.trade_line import TradeLine
@@ -668,10 +668,24 @@ class GameSizeCard(Card):
         if self.controller.busy:
             return
         hwnd = self._live_hwnd()
-        due = self._watch.due(hwnd, self._live_size(), self._saved, self._idle(), time.monotonic())
+        due = self._watch.due(
+            hwnd,
+            self._live_size(),
+            self._saved,
+            self._idle(),
+            time.monotonic(),
+            fullscreen=self._fullscreen(hwnd),
+        )
         if due:
             self._watch.done(hwnd)
             self.controller.apply_saved_resolution(self._saved)
+
+    def _fullscreen(self, hwnd: int) -> bool:
+        if not hwnd or self._saved is None:
+            return False
+        from src.ui.manual_resolution import covers_monitor
+
+        return covers_monitor(hwnd)
 
     def set_status(self, status: str) -> None:
         self._message = status
@@ -724,6 +738,7 @@ class GameSizeCard(Card):
 STOP_GRACE_SECONDS = 20
 
 
+
 class HomePage(Page):
     interval = 1000
 
@@ -749,6 +764,11 @@ class HomePage(Page):
         self._stop_pressed_at: float | None = None
         self.logs_button = self.add_action(
             Button("看日志", "secondary", "scroll-text", on_click=actions.open_logs)
+        )
+        # Leo 2026-12-15 「跑完日常或中斷時應該就要有個精緻的匯出鍵」: a clean run
+        # keeps this small one; a run that did not finish gets the big banner.
+        self.github_button = self.add_action(
+            Button("回报到 GitHub", "secondary", "send", on_click=self._report_github)
         )
         # Leo 2026-10-06: after a manual Stop, pick up where it stopped.
         self.resume_summary_button = self.add_action(
@@ -1008,10 +1028,10 @@ class HomePage(Page):
                     on_include=self._set_included,
                     on_move=self._move_map if child.key == MAP_CHILD_KEY else None,
                 )
-                (self.week_tiles if child.weekly else self.tiles).addWidget(tile)
+                (self.week_tiles if data.in_week_box(child) else self.tiles).addWidget(tile)
                 self._tiles[child.key] = tile
             self._tile_keys = keys
-        has_week = any(child.weekly for child in children)
+        has_week = any(data.in_week_box(child) for child in children)
         self.week_head.setVisible(has_week)
         self.week_box.setVisible(has_week)
         self.week_note.set_text(
@@ -1053,9 +1073,13 @@ class HomePage(Page):
         first = not data.map_first()
         if not data.set_map_first(first):
             return
-        cards = [tile for tile in self._tiles.values() if not tile.child.weekly]
+        cards = [tile for tile in self._tiles.values() if not data.in_week_box(tile.child)]
         before = {card: card.pos() for card in cards}
         self.tiles.move_widget(tile, 0 if first else -1)
+        steal = self._tiles.get(STEAL_CHILD_KEY)
+        if steal is not None and steal in cards:
+            # 偷窃 rides right behind 每周跑图 (DailyBatchTask.ordered_children).
+            self.tiles.move_widget(steal, 1 if first else -1)
         # Lay out now (not on the next event) so the cards can be put back and slid.
         self.tiles.activate()
         batch = data.task_by_name(data.DAILY_BATCH)
@@ -1455,6 +1479,14 @@ class HomePage(Page):
         self.sum_skip = self._sum_box(grid, "跳过", "")
         self.sum_fail = self._sum_box(grid, "失败", "bad")
         layout.addWidget(self.sum_boxes)
+        # Leo 2026-12-15 「跑完日常或中斷時應該就要有個精緻的匯出鍵」「不夠明顯」:
+        # the one-click report right under the numbers, then where its file went.
+        self.github_banner = ReportBanner(self._report_github)
+        self.github_banner.hide()
+        layout.addWidget(self.github_banner)
+        # Where the file went: an Alert like the FPS note below.
+        self.github_saved = GithubSaved()
+        layout.addWidget(self.github_saved)
         # Leo 2026-11-04 「報表要說明清楚」: a failed run with an FPS tool open says so.
         from src.ui.shell.fps_notice import WarnIcon
 
@@ -1543,6 +1575,14 @@ class HomePage(Page):
         failed = ended == run_report.ENDED_ERROR or any(
             row.get("state") == run_report.FAIL for row in rows
         )
+        unfinished = not setup and (failed or ended != run_report.ENDED_DONE)
+        self.github_banner.setVisible(unfinished)
+        self.github_button.setVisible(not unfinished)
+        if unfinished:
+            bad = next((row for row in rows if row.get("state") == run_report.FAIL), None)
+            if bad is None:
+                bad = stopped
+            self.github_banner.set_item(stopped_name(bad) if bad else None)
         fps = not setup and failed and bool(report.get("fps_tools"))
         if fps:
             from src.ui.shell.report_page import fps_line
@@ -1561,6 +1601,7 @@ class HomePage(Page):
         key = (report.get("label"), finished)
         if key != self._shown_summary_key:
             self._shown_summary_key = key
+            self.github_saved.clear()  # another run: its file is not this one
             images = report.get("images") or {}
             has_settle = self._fill_pictures(self.settle_grid, images.get("settle") or [])
             has_gacha = self._fill_pictures(self.gacha_grid, images.get("gacha") or [])
@@ -1635,6 +1676,14 @@ class HomePage(Page):
             shown += 1
         return shown > 0
 
+    def show_report(self, report: dict) -> None:
+        """Open the 结算 of a saved run (run_alive: the one the tool did not
+        live to finish), unless a run is already on screen."""
+        if self._mode == "run":
+            return
+        self._summary = report
+        self.refresh()
+
     def _resume_summary(self) -> None:
         label = (self._summary or {}).get("label")
         self._summary = None
@@ -1642,6 +1691,13 @@ class HomePage(Page):
             self._start_batch(label, all_items=False)
         else:
             self.refresh()
+
+    def _report_github(self) -> None:
+        """This run's 问题摘要 (any run, a finished one too), or the logs alone
+        when none was kept, straight to the one-click GitHub report."""
+        report = self._summary or {}
+        record = problem_report.find(report.get("label"), report.get("finished"))
+        self.github_saved.run(self, record)
 
     def _close_summary(self) -> None:
         self._summary = None
@@ -1693,6 +1749,8 @@ class HomePage(Page):
             self.pause_button.setVisible(mode == "run")
             self.stop_button.setVisible(mode == "run")
             self.logs_button.setVisible(mode == "summary")
+            self.github_button.setVisible(mode == "summary" and self.github_banner.isHidden())
+            self.github_saved.clear()
             self.home_button.setVisible(mode == "summary")
             self.resume_summary_button.setVisible(False)
             if mode == "run":

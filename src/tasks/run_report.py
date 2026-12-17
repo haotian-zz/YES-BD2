@@ -31,6 +31,10 @@ logger = Logger.get_logger(__name__)
 REPORT_FILE = ("configs", "run_reports.json")
 IMAGE_ROOT = ("screenshots", "run_report")
 KEEP_IMAGE_DAYS = 7
+# And never more than this on disk: the oldest pictures go first (the home
+# page skips a picture that is gone).  Leo 2026-12-16 「不要越存越多东西堆在
+# 用户的电脑上」; a 塔洛斯 picture alone is 2.2 MB.
+KEEP_IMAGE_BYTES = 60 * 1024 * 1024
 MAX_IMAGES_PER_KIND = 8
 
 # Row states, shared with the UI.
@@ -103,6 +107,22 @@ def begin(label: str, mode: str, rows: list[tuple[str, str]]) -> None:
         with _lock:
             if _active is not None:
                 _active["fps_tools"] = tools
+    _mark_alive()
+
+
+def _mark_alive() -> None:
+    """The running report goes to run_alive's mark too: if the tool itself
+    disappears mid-run, the next start ends it as 「工具意外关闭」."""
+    with _lock:
+        if _active is None:
+            return
+        report = copy.deepcopy(_active)
+    try:
+        from src.tasks import run_alive
+
+        run_alive.write(report, _report_path())
+    except Exception as exc:  # never let the mark break a run
+        logger.error(f"run mark failed: {exc}")
 
 
 def _fps_tools() -> list[str]:
@@ -133,6 +153,7 @@ def row_started(key: str) -> None:
         row["note"] = ""
         row.pop("trade", None)
         _active["current"] = key
+    _mark_alive()
 
 
 def row_ended(key: str, state: str, note: str = "") -> None:
@@ -150,6 +171,7 @@ def row_ended(key: str, state: str, note: str = "") -> None:
         if _active.get("current") == key:
             _active["current"] = None
         _log_row(row, _active.get("label"))
+    _mark_alive()
 
 
 def _log_row(row: dict, label: str | None) -> None:
@@ -290,6 +312,12 @@ def finish(ended: str) -> dict | None:
                 _log_row(row, report.get("label"))
         saved = copy.deepcopy(report)
     _save(saved)
+    try:
+        from src.tasks import run_alive
+
+        run_alive.clear()
+    except Exception as exc:
+        logger.error(f"run mark not cleared: {exc}")
     _notify(saved)
     return saved
 
@@ -409,6 +437,34 @@ def _prune_old_days(root: Path) -> None:
         return
     for old in days[:-KEEP_IMAGE_DAYS]:
         shutil.rmtree(old, ignore_errors=True)
+    _trim_pictures(root)
+    for day in days:
+        try:
+            if day.is_dir() and not any(day.iterdir()):
+                day.rmdir()  # emptied by ok's 7-day clean-up or the size cap
+        except OSError:
+            pass
+
+
+def _trim_pictures(root: Path, limit: int | None = None) -> None:
+    """Oldest pictures out until the folder fits ``limit``; the newest stays."""
+    limit = KEEP_IMAGE_BYTES if limit is None else limit
+    sized = []
+    try:
+        for path in root.glob("*/*"):
+            if path.is_file():
+                sized.append((path.parent.name, path.stat().st_mtime, path.stat().st_size, path))
+    except OSError:
+        return
+    total = sum(size for _day, _at, size, _path in sized)
+    for _day, _at, size, path in sorted(sized)[:-1]:
+        if total <= limit:
+            break
+        try:
+            path.unlink()
+            total -= size
+        except OSError:
+            pass
 
 
 def save_picture(frame, kind: str) -> str | None:

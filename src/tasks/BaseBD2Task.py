@@ -1,6 +1,7 @@
 import contextlib
 import json
 import re
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -19,7 +20,7 @@ from PIL import Image
 
 from src.scene.BD2Scene import BD2Scene
 from src.scene.ScreenPosition import ScreenPosition
-from src.tasks import failure_reason, problem_report
+from src.tasks import failure_reason, hang_watch, problem_report
 from src.tasks.task_notifications import log_task_completion
 from src.utils import (
     field_battle,
@@ -31,21 +32,27 @@ from src.utils import (
     keep_awake,
     known_popups,
     ocr_reread,
+    wait_tally,
 )
 from src.utils.frozen_screen import (
     FROZEN_SCREEN_SECONDS,
     INEFFECTIVE_PRESSES,
     FrozenScreen,
     FrozenWatch,
+    ItemClock,
     loading_sign,
     ring_crop,
     ring_percent,
 )
+from src.utils import click_jitter
 from src.utils.game_day import DAILY_REFRESH_HOUR
 from src.utils.home_confirmation import (
     HOME_ANNOUNCEMENT_CLEAR_RELATIVE_POINT,
+    PAGE_TITLE_BRIGHT_MIN,
     PAGE_TITLE_RELATIVE_ROI,
     home_temporary_announcement_detected,
+    page_title_brightness,
+    page_title_over_home,
     page_title_shown,
 )
 from src.utils.image_utils import (
@@ -65,6 +72,7 @@ from src.utils.press_confirm import press_and_confirm as _press_and_confirm
 from src.utils.template_resolution import offline_template_scale
 from src.utils.wait_limits import STUCK_SECONDS, scene, set_loading_reader, set_popup_closer
 from src.utils import ocr_size
+from src.utils.stop_exc import reraise_if_stopping
 
 logger = Logger.get_logger(__name__)
 PROBE_OUTPUT_DIR = Path("probe_outputs")
@@ -106,12 +114,37 @@ FOREGROUND_WAY_WORDS = {
 # A locked PC takes no key: wait this long for the player to unlock it.
 LOCKED_WAIT_SECONDS = 30 * 60
 LOCKED_LOOK_SECONDS = 2.0
+# Windows calls that move or read the real cursor.  They fail while the
+# input desktop is not the tool's (locked PC, UAC or Ctrl+Alt+Del screen,
+# screen saver): pywin32 raises error(code, name, words) and the press, and
+# with it the whole item, ended (player v0.5.46 2026-12-14 23:17 每周跑图:
+# 「(232, 'SetCursorPos', '管道正在被关闭。')」 on 主页, then the cursor's
+# way back failed the same way).
+CURSOR_CALLS = ("SetCursorPos", "GetCursorPos", "SendInput", "mouse_event", "ClipCursor")
+CURSOR_REFUSED_PAUSE_SECONDS = 2.0
 # A key whose press lost the front half way is pressed once more.
 KEY_FRONT_ROUNDS = 2
+# How a key press (WASD walk, shortcut tap) runs: it never moves the cursor,
+# so the player's mouse is not held (BlockInput / mouse_guard) and the cursor
+# not put back.  Player 2026-12-08 (v0.5.31 每周偷窃, walks of 0.3 s steps):
+# 「人物在移动的时候 我的鼠标会卡住 没办法正常操控」.  Leo 2026-11-07
+# 「那最少滑鼠要可以」 (main_story/borrow.py, which never held it).
+KEY_PRESS_OPERATE = {"block": False, "restore_cursor": False, "cursor": False}
 # How often a press looks whether the player's mouse stood still (Leo 2026-12-04).
 MOUSE_LOOK_SECONDS = 0.1
 # A wait this long goes to the log (shorter ones only show on the task card).
 MOUSE_WAIT_LOG_SECONDS = 3.0
+# Leo 2026-12-12 (優化 2): the wait for the player's mouse had no end.  A
+# button Windows still reports held while the cursor has not moved this long
+# is no player's press (a remote-control tool or a tablet left it down): it
+# no longer holds the run.
+MOUSE_HELD_STILL_IGNORE_SECONDS = 20.0
+# A wait this long is told to the player once (log + notification), so a run
+# that stands still says why.
+MOUSE_WAIT_NOTICE_SECONDS = 60.0
+# A run 定时启动 started (nobody meant to sit at the PC) stops waiting after
+# this long and presses: a jittery mouse must not hold a night run for ever.
+MOUSE_WAIT_SCHEDULED_MAX_SECONDS = 300.0
 # A front change shows within this long when Windows allowed it.
 FOREGROUND_SHOW_SECONDS = 0.15
 # A shortcut tap: long enough for the PC client to read it (WASD holds work live).
@@ -128,6 +161,16 @@ HOME_KEY = "H"
 HOME_ANNOUNCEMENT_ESC_EVERY = 3
 HOME_ANNOUNCEMENT_STREAK_GAP_SECONDS = 15.0
 RECENT_CARTRIDGE_KEY = "F"
+# _recent_cartridge_guard: a 镜中之战 重复战斗 runs; the recent card is not pressed.
+RECENT_CARTRIDGE_BUSY = "running"
+
+
+def _recent_card_busy(task, label: str) -> bool:
+    """A 镜中之战 重复战斗 runs on 主页: the recent card (and F) is not pressed."""
+    guard = getattr(task, "_recent_cartridge_guard", None)
+    return callable(guard) and guard(label) == RECENT_CARTRIDGE_BUSY
+
+
 # The field F button that sends the "!" followers away.  Since the
 # 2026-12-03 game update 派遣 is handed out by 每日结算 (一键进行), so no field
 # waits for the crowd any more (Leo 12-04 「現在都不需要派遣了 已經包含在一鍵
@@ -218,6 +261,25 @@ def _run_watched(task, run, args, kwargs, stepped_in=False, watched=False):
     """
     if not watched:
         return _run_again_after_step_in(task, run, args, kwargs, stepped_in)
+    limit = float(getattr(task, "_item_limit_seconds", 0) or 0)
+    task._item_clock = ItemClock(limit, getattr(task, "name", "")) if limit > 0 else None
+    hang_watch.start(task)
+    try:
+        return _run_watched_tries(task, run, args, kwargs, stepped_in)
+    finally:
+        task._item_clock = None
+        hang_watch.stop(task)
+
+
+def _item_ran_too_long(task) -> bool:
+    clock = getattr(task, "_item_clock", None)
+    if clock is None or not clock.fired:
+        return False
+    clock.off = True  # going home afterwards must not fire it again
+    return True
+
+
+def _run_watched_tries(task, run, args, kwargs, stepped_in):
     from src.tasks.recovery import recover_to_home
 
     name = getattr(task, "name", "")
@@ -236,6 +298,13 @@ def _run_watched(task, run, args, kwargs, stepped_in=False, watched=False):
                 # thing (player v0.3.20 2026-11-17: a window kept in front of
                 # the game, 每日跑商 round and round for 23 minutes).
                 task.log_warning(f"{name}：{no_redo}，回主页重做也一样，不再重做。")
+                return result
+            if result is False and _item_ran_too_long(task):
+                # It caught the time limit itself and gave up: no second try.
+                clock = task._item_clock
+                if clock.why() not in str(getattr(task, "_why", "") or ""):
+                    task._why = clock.why()
+                task.log_warning(f"{name}：{clock.why()}，不再重做，换下一项。")
                 return result
             if result is not False or attempt == 2 or not redo_failed:
                 if result is False and attempt == 2 and first_why:
@@ -262,7 +331,7 @@ def _run_watched(task, run, args, kwargs, stepped_in=False, watched=False):
         finally:
             task._frozen_watch = None
         stepped_in = False
-        again = attempt == 1 and safe_again
+        again = attempt == 1 and safe_again and not _item_ran_too_long(task)
         if _escape_when_stuck(task):
             why += "，已按 Esc"
         if attempt == 2 and first_why and first_why != why:
@@ -295,6 +364,29 @@ def _keep_first_why(task, first_why: str) -> None:
         task._why = f"{second}（回主页再做一次还是一样）"
     else:
         task._why = f"{second}（第一次：{first_why}）" if second else f"第一次：{first_why}"
+
+
+def _run_tallied(task, run, args, kwargs, stepped_in, watched):
+    """``_run_watched``; a daily task's run then logs how long it slept a
+    fixed time and where (wait_tally, Leo 2026-12-12 優化 4: measured before
+    any wait changes)."""
+    if not watched:
+        return _run_watched(task, run, args, kwargs, stepped_in, watched)
+    wait_tally.begin()
+    reads_before = hang_watch.ocr_reads()
+    try:
+        return _run_watched(task, run, args, kwargs, stepped_in, watched)
+    finally:
+        tally = wait_tally.end()
+        try:
+            # The module log, not log_info: never the run's last step.  How
+            # many OCR reads it took too (Leo 2026-12-14 「讀字不要那麼頻繁」).
+            reads = hang_watch.ocr_reads() - reads_before
+            logger.info(
+                f"{getattr(task, 'name', '')}：{wait_tally.summary(tally)}读字 {reads} 次。"
+            )
+        except Exception:
+            pass  # a measurement must never change how the run ends
 
 
 # How much of what the last check read goes into a stuck reason, and how
@@ -468,7 +560,7 @@ def _what_is_in_front() -> str:
         import win32process
 
         if not _input_desktop_open():
-            return "电脑锁屏了，Windows 不让按键送到游戏（鼠标点击照常）"
+            return "电脑锁屏了，Windows 不让按键和鼠标送到游戏"
         foreground = win32gui.GetForegroundWindow()
         if not foreground:
             return "没有任何窗口在最前面（电脑可能开着屏保或熄屏了），Windows 不让按键送到游戏"
@@ -642,6 +734,25 @@ def _game_input_facts(task, relative_point=None) -> list[str]:
             elif on_game is False:
                 facts.append(f"按的位置（屏幕 {point[0]},{point[1]}）是{_window_at_words(point)}")
     return facts
+
+
+def cursor_call_refused(exc: BaseException) -> str:
+    """The Windows cursor call ``exc`` says failed, or ""."""
+    args = getattr(exc, "args", ())
+    if len(args) >= 2 and isinstance(args[1], str) and args[1] in CURSOR_CALLS:
+        return args[1]
+    return ""
+
+
+def cursor_refused_words(call: str, exc: BaseException) -> str:
+    """Why the press failed, in player words (the item's 停在 line)."""
+    code = exc.args[0] if getattr(exc, "args", ()) else "?"
+    if not _input_desktop_open():
+        return f"电脑锁屏了，等了 {LOCKED_WAIT_SECONDS // 60} 分钟没解锁，Windows 不让工具移动鼠标（{call} 出错 {code}）"
+    return (
+        f"Windows 不让工具移动鼠标（{call} 出错 {code}），等了一下再按还是一样；"
+        "可能电脑刚锁屏、开着屏保，或弹出了管理员权限（UAC）窗口"
+    )
 
 
 def _input_desktop_open() -> bool:
@@ -823,6 +934,7 @@ def _click_caption(target: int) -> bool:
             win32api.SetCursorPos(before)
         return True
     except Exception:
+        reraise_if_stopping()
         return False
 
 
@@ -901,7 +1013,7 @@ class BaseBD2Task(BaseTask):
                 # Daily and weekly tasks are watched for a frozen screen.
                 watched = constructed and (wanted or getattr(type(self), "start_from_home", False))
                 try:
-                    result = _run_watched(self, run, args, run_kwargs, stepped_in, watched)
+                    result = _run_tallied(self, run, args, run_kwargs, stepped_in, watched)
                 except TaskDisabledException:
                     problem_report.note_problem(self, "stop")
                     raise
@@ -942,6 +1054,7 @@ class BaseBD2Task(BaseTask):
         cls.run = guarded_run
 
     def sleep(self, timeout):
+        wait_tally.note(timeout, sys._getframe(1))
         super().sleep(timeout)
         # A pause holds the run inside a sleep: after 继续, nothing more is
         # pressed when the player used the game meanwhile (takeover.py).
@@ -1131,6 +1244,13 @@ class BaseBD2Task(BaseTask):
         frame = self.next_frame()
         if frame is None:
             raise RuntimeError("未能从 BD2 截取画面。")
+        # A run's window that the game set back to another size is set to
+        # 1920x1080 again, and looked at anew (player 2026-12-07: 塔洛斯 ran
+        # at 1980x1113 and read no turn).
+        if game_size.keep_fixed(self):
+            frame = self.next_frame()
+            if frame is None:
+                raise RuntimeError("未能从 BD2 截取画面。")
 
         # Every wait asks the task looking at the game whether a still screen
         # shows the loading ring or a loading word before calling it stuck.
@@ -1149,6 +1269,9 @@ class BaseBD2Task(BaseTask):
                     raise
                 watch.hold_for_loading(word)
                 self.log_info(f"画面停着但写着「{word}」，当成加载继续等。")
+        item_clock = getattr(self, "_item_clock", None)
+        if item_clock is not None:
+            item_clock.look()  # 一键日常 item past its time limit: ItemTooLong
         self._last_scene = scene(frame)
         height, width = frame.shape[:2]
         self.info_set("截图方式", self.capture_method_name)
@@ -1203,7 +1326,8 @@ class BaseBD2Task(BaseTask):
         a frame shrunk to 720 high read 戰鬥 as 戰門.
         """
         kwargs["target_height"] = ocr_size.READ_HEIGHT
-        boxes = super().ocr(*args, **kwargs)
+        with hang_watch.ocr_call():
+            boxes = super().ocr(*args, **kwargs)
         if not reread or args or ocr_reread.trusted(boxes):
             return boxes
         frame = kwargs.get("frame")
@@ -1218,7 +1342,8 @@ class BaseBD2Task(BaseTask):
         shorter = None  # a sure read shorter than the first one: last resort
         for attempt in ocr_reread.reread_images(frame):
             retry = dict(kwargs, frame=attempt.image, target_height=0, screenshot=False)
-            found = ocr_reread.trusted(super().ocr(**retry))
+            with hang_watch.ocr_call():
+                found = ocr_reread.trusted(super().ocr(**retry))
             if found and not ocr_reread.keeps_first_read(boxes, found):
                 shorter = shorter or (found, attempt)
             elif found:
@@ -1282,19 +1407,99 @@ class BaseBD2Task(BaseTask):
         if move_back is None:
             move_back = move
 
-        return super().click(
-            x,
-            y,
-            move_back=move_back,
-            name=name,
-            interval=interval,
-            move=move,
-            down_time=down_time,
-            after_sleep=after_sleep,
-            key=key,
-            hcenter=hcenter,
-            vcenter=vcenter,
-        )
+        if not getattr(self, "_click_jitter_inside", False):
+            x, y, after_sleep = self._jitter_click(x, y, after_sleep)
+        self._click_jitter_inside = True
+        try:
+            return super().click(
+                x,
+                y,
+                move_back=move_back,
+                name=name,
+                interval=interval,
+                move=move,
+                down_time=down_time,
+                after_sleep=after_sleep,
+                key=key,
+                hcenter=hcenter,
+                vcenter=vcenter,
+            )
+        finally:
+            self._click_jitter_inside = False
+
+    def _jitter_click(self, x, y, after_sleep):
+        """点击随机偏移和延迟（设置里玩家自己开，src/utils/click_jitter.py）：
+        the point moved 3~5 pixels inside the known button area (else the
+        original point), 10~30 ms more before the press, the wait after it
+        ± 10~30 ms.  Off, ``click_jitter.exact`` or a 补按 of the same point:
+        the press goes where it was going."""
+        try:
+            if not click_jitter.enabled() or getattr(self, click_jitter.EXACT_ATTR, False):
+                return x, y, after_sleep
+            width = float(self.width or 0)
+            height = float(self.height or 0)
+            if width <= 0 or height <= 0:
+                return x, y, after_sleep
+            area = getattr(self, click_jitter.AREA_ATTR, None)
+            if isinstance(x, list):
+                x = x[0] if x else None
+                if x is None:
+                    return [], y, after_sleep
+            if isinstance(x, Box):
+                area = click_jitter.relative_box(x, width, height)
+                if area is None:
+                    return x, y, after_sleep
+                x = area[0] + area[2] / 2
+                y = area[1] + area[3] / 2
+                relative = True
+            elif isinstance(x, (int, float)) and isinstance(y, (int, float)):
+                if x < 0 and y < 0:
+                    return x, y, after_sleep  # the picture's centre (ok's -1)
+                relative = 0 < x < 1 or 0 < y < 1
+            else:
+                return x, y, after_sleep
+            # The pixel ok really presses: it cuts a relative point down to
+            # a whole pixel (click_relative's int()).
+            if relative:
+                px, py = float(int(width * float(x))), float(int(height * float(y)))
+            else:
+                px, py = float(round(float(x))), float(round(float(y)))
+            pixel_area = None
+            if area is not None:
+                ax, ay, aw, ah = area
+                pixel_area = (ax * width, ay * height, aw * width, ah * height)  # area is relative
+            memory = getattr(self, "_click_jitter_memory", None)
+            if memory is None:
+                memory = self._click_jitter_memory = click_jitter.PressMemory()
+            moved = None
+            if memory.offset_allowed(px, py):
+                moved = click_jitter.offset_point(px, py, width, height, pixel_area)
+            memory.remember(px, py, moved is not None)
+            time.sleep(click_jitter.delay_before())
+            after_sleep = click_jitter.vary_after(after_sleep)
+            if moved is None:
+                self._click_jitter_note = "原位"
+                logger.debug(f"点击偏移：原位 {px:.0f},{py:.0f}")
+                return x, y, after_sleep
+            self._click_jitter_note = f"偏移{moved[0] - px:+.0f},{moved[1] - py:+.0f}"
+            logger.debug(f"点击偏移：{px:.0f},{py:.0f} {self._click_jitter_note}")
+            if not getattr(self, "_click_jitter_logged", False):
+                # Once per task: the log shows the setting was on.
+                self._click_jitter_logged = True
+                logger.info(
+                    f"点击随机偏移和延迟已开启：{getattr(self, 'name', '')} 第一下"
+                    f"{self._click_jitter_note}（{px:.0f},{py:.0f}）"
+                )
+            if relative:
+                # The pixel's middle, so ok's int() lands on that pixel.
+                return (moved[0] + 0.5) / width, (moved[1] + 0.5) / height, after_sleep
+            return int(moved[0]), int(moved[1]), after_sleep
+        except (TaskDisabledException, FinishedException):
+            raise
+        except Exception as exc:
+            # Never let the offset stop a press: the original point it is.
+            logger.debug(f"click jitter skipped: {exc!r}")
+            return x, y, after_sleep
 
     def note_progress(self) -> None:
         """A wait recognised its target: the stuck-screen watch counts again
@@ -1311,6 +1516,36 @@ class BaseBD2Task(BaseTask):
         except Exception:
             return False
 
+    def _mouse_button_held_by_player(self) -> bool:
+        """A mouse button the player holds.  One Windows still reports held
+        while the cursor has not moved for MOUSE_HELD_STILL_IGNORE_SECONDS
+        is not counted (logged once): nobody holds a button that long without
+        moving."""
+        from src.utils import mouse_guard
+
+        if not self._mouse_button_held():
+            self._mouse_held_ignored = False
+            return False
+        if mouse_guard.player_still_for() < MOUSE_HELD_STILL_IGNORE_SECONDS:
+            return True
+        if not getattr(self, "_mouse_held_ignored", False):
+            self._mouse_held_ignored = True
+            self.log_info(
+                f"鼠标按键一直显示按着，但鼠标 {MOUSE_HELD_STILL_IGNORE_SECONDS:.0f} 秒没动过："
+                "当成按键卡住（远控软件、手写板常这样），不再等它放开。"
+            )
+        return False
+
+    @staticmethod
+    def _scheduled_run_now() -> bool:
+        """This run was started by 定时启动 (the 一键日常 report says so)."""
+        from src.tasks import run_report
+
+        try:
+            return bool((run_report.active() or {}).get("scheduled"))
+        except Exception:
+            return False
+
     def _wait_player_mouse(self) -> float:
         """Leo 2026-12-04 「只改遊戲外」: a press never moves the cursor or takes
         the front while the player uses the mouse; it waits until the mouse
@@ -1321,12 +1556,28 @@ class BaseBD2Task(BaseTask):
 
         if getattr(self, "player_plays_along", False):
             return 0.0  # the player plays along (推剧情 waits in its own way)
-        if mouse_guard.mouse_quiet(self._mouse_button_held()):
+        if mouse_guard.mouse_quiet(self._mouse_button_held_by_player()):
             return 0.0
         started = time.monotonic()
         self.info_set("鼠标", "等鼠标停下再按")
+        told = False
         try:
-            while not mouse_guard.mouse_quiet(self._mouse_button_held()):
+            while not mouse_guard.mouse_quiet(self._mouse_button_held_by_player()):
+                waited = time.monotonic() - started
+                if not told and waited >= MOUSE_WAIT_NOTICE_SECONDS:
+                    told = True
+                    self.log_info(
+                        f"已经等鼠标停下 {waited:.0f} 秒：鼠标一直在动或有按键按着，"
+                        f"工具要等鼠标停 {mouse_guard.QUIET_SECONDS:g} 秒才会按下一步。"
+                        "不用电脑时请放开鼠标；鼠标会自己漂移的话，请换个位置放或关掉多余的鼠标/手柄软件。",
+                        notify=True,
+                    )
+                if waited >= MOUSE_WAIT_SCHEDULED_MAX_SECONDS and self._scheduled_run_now():
+                    self.log_info(
+                        f"定时启动的这次运行已经等鼠标停下 {waited:.0f} 秒，"
+                        "不再等，直接按下一步（鼠标一直在动或有按键按着）。"
+                    )
+                    break
                 self.sleep(MOUSE_LOOK_SECONDS)
         finally:
             waited = time.monotonic() - started
@@ -1366,7 +1617,10 @@ class BaseBD2Task(BaseTask):
             raise WaitFailedException()
         return result
 
-    def operate(self, func: Callable, block: bool = True, restore_cursor: bool = True):
+    def operate(self, func: Callable, block: bool = True, restore_cursor: bool = True, cursor: bool = True):
+        """``cursor``: the press moves the real cursor (a click, drag, wheel).
+        A key press does not (cursor=False): the player's mouse moves on
+        meanwhile and counts as theirs (mouse_guard.note_player_mouse)."""
         self._wait_player_mouse()
         # What the screen was before this press: a load wait tells a press
         # that changed it (loading) from one that did nothing (wait_limits).
@@ -1396,13 +1650,35 @@ class BaseBD2Task(BaseTask):
         from src.utils import mouse_guard
 
         interaction = getattr(self.executor, "interaction", None)
-        mouse_guard.tool_pressing(True)
-        try:
-            if interaction is not None and hasattr(interaction, "operate"):
-                return interaction.operate(func, block=block, restore_cursor=restore_cursor)
-            return func()
-        finally:
-            mouse_guard.tool_pressing(False)
+        for attempt in (1, 2):
+            if cursor:
+                mouse_guard.tool_pressing(True)
+            try:
+                if interaction is not None and hasattr(interaction, "operate"):
+                    return interaction.operate(func, block=block, restore_cursor=restore_cursor)
+                return func()
+            except Exception as exc:
+                call = cursor_call_refused(exc)
+                if not call:
+                    raise
+                if attempt == 2 or not self._wait_cursor_back(call, exc):
+                    raise RuntimeError(cursor_refused_words(call, exc)) from exc
+            finally:
+                if cursor:
+                    mouse_guard.tool_pressing(False)
+
+    def _wait_cursor_back(self, call: str, exc: BaseException) -> bool:
+        """Windows refused the cursor (``call``): on a locked PC (or the UAC /
+        Ctrl+Alt+Del screen) wait for it to come back like a key press does,
+        else pause a moment.  True: press once more."""
+        if not _input_desktop_open():
+            return bool(self._wait_unlocked(what="鼠标点击"))
+        self.log_warning(
+            f"Windows 这一下不让工具移动鼠标（{call} 出错 {exc.args[0]}），"
+            f"等 {CURSOR_REFUSED_PAUSE_SECONDS:.0f} 秒再按一次。"
+        )
+        self.sleep(CURSOR_REFUSED_PAUSE_SECONDS)
+        return True
 
     def operate_click(
         self,
@@ -1455,7 +1731,10 @@ class BaseBD2Task(BaseTask):
             block=not background_click,
             restore_cursor=restore_cursor and not background_click,
         )
-        self.info_set("鼠标点击", click_log)
+        note, self._click_jitter_note = getattr(self, "_click_jitter_note", ""), ""
+        self.info_set("鼠标点击", f"{click_log} {note}" if note else click_log)
+        if note and not getattr(self, click_jitter.EXACT_ATTR, False):
+            after_sleep = click_jitter.vary_after(after_sleep)
         self.sleep(after_sleep)
         return result
 
@@ -1791,7 +2070,8 @@ class BaseBD2Task(BaseTask):
             return False
         frame = self.capture_frame()
         height, width = frame.shape[:2]
-        self.operate_click(center[0] / width, center[1] / height, after_sleep=after_sleep)  # 不用确认：调用方接着看画面
+        with click_jitter.area(self, click_jitter.relative_box(box, width, height)):
+            self.operate_click(center[0] / width, center[1] / height, after_sleep=after_sleep)  # 不用确认：调用方接着看画面
         return True
 
     def _press_battle_leave(self, label: str, button) -> str:  # 会补点：离开还在再按一次
@@ -2263,6 +2543,8 @@ class BaseBD2Task(BaseTask):
             import win32con
 
             for _round in range(KEY_FRONT_ROUNDS):  # 不是重试点击：按键途中游戏被换下去才再按一次
+                if _round:
+                    self._wait_player_mouse()  # the player clicked their window meanwhile: never snatch it back
                 if not self._bring_game_to_foreground():
                     return
                 scans = {code: win32api.MapVirtualKey(code, 0) for code, _seconds in presses}
@@ -2287,7 +2569,10 @@ class BaseBD2Task(BaseTask):
                 self.log_info("按键途中游戏窗口被换到后面，这一下可能没收到，重新按一次。")
             sent.append(True)
 
-        self.operate(_front_given_back(self, action, pin=True), block=True, restore_cursor=True)
+        # Keys only: the player's mouse is never held and the cursor never
+        # put back (player 2026-12-08 v0.5.31 每周偷窃: 「人物在移动的时候
+        # 我的鼠标会卡住」, each 0.3 s walk step held it; 推剧情 keys never did).
+        self.operate(_front_given_back(self, action, pin=True), **KEY_PRESS_OPERATE)
         return bool(sent)
 
     def tap_key(self, key: str, after_sleep: float = 0.0) -> bool:
@@ -2355,15 +2640,17 @@ class BaseBD2Task(BaseTask):
             return False
         return bool(wait_home(timeout))
 
-    def _wait_unlocked(self) -> bool:
-        """A locked PC takes no key at all: wait for the player to unlock it
-        (up to LOCKED_WAIT_SECONDS), then press.  The run keeps the screen on
-        (keep_awake), so only a PC locked before the run gets here."""
+    def _wait_unlocked(self, what: str = "按键") -> bool:
+        """A locked PC takes no key and no cursor move at all: wait for the
+        player to unlock it (up to LOCKED_WAIT_SECONDS), then press.  The run
+        keeps the screen on (keep_awake), so only a PC locked before the run,
+        or by the player meanwhile, gets here."""
         if _input_desktop_open():
             return True
-        self.info_set("快捷键", "电脑锁屏中，等解锁再按")
+        self.info_set("快捷键" if what == "按键" else what, "电脑锁屏中，等解锁再按")
         self.log_warning(
-            f"电脑锁屏了，Windows 不让按键送到游戏。解锁后接着跑（最多等 {LOCKED_WAIT_SECONDS // 60} 分钟）。",
+            f"电脑锁屏了（或在 UAC/登录画面），Windows 不让{what}送到游戏。"
+            f"解锁后接着跑（最多等 {LOCKED_WAIT_SECONDS // 60} 分钟）。",
             notify=True,
         )
         # Waiting for the player is not a stuck screen: the stuck-screen
@@ -2400,6 +2687,8 @@ class BaseBD2Task(BaseTask):
             import win32con
 
             for _round in range(KEY_FRONT_ROUNDS):  # 不是重试点击：按键途中游戏被换下去才再按一次
+                if _round:
+                    self._wait_player_mouse()  # the player clicked their window meanwhile: never snatch it back
                 if not self._bring_game_to_foreground():
                     return
                 scan = win32api.MapVirtualKey(code, 0)
@@ -2416,7 +2705,10 @@ class BaseBD2Task(BaseTask):
                 self.log_info("按键途中游戏窗口被换到后面，这一下可能没收到，重新按一次。")
             sent.append(True)  # pressed twice with the game in front at key-down
 
-        self.operate(_front_given_back(self, action, pin=True), block=True, restore_cursor=True)
+        # Keys only: the player's mouse is never held and the cursor never
+        # put back (player 2026-12-08 v0.5.31 每周偷窃: 「人物在移动的时候
+        # 我的鼠标会卡住」, each 0.3 s walk step held it; 推剧情 keys never did).
+        self.operate(_front_given_back(self, action, pin=True), **KEY_PRESS_OPERATE)
         if not sent:
             why = getattr(self, "_foreground_why", "")
             if why and why != getattr(self, "_foreground_why_logged", ""):
@@ -2563,15 +2855,28 @@ class BaseBD2Task(BaseTask):
             vision = getattr(self, "_page_title_vision", None)
             if vision is None:
                 vision = self._page_title_vision = Vision(self)
-            text = vision.ocr_text(
-                self.capture_frame(), "主页上的页面标题", relative_roi=PAGE_TITLE_RELATIVE_ROI
-            )
+            frame = self.capture_frame()
+            text = vision.ocr_text(frame, "主页上的页面标题", relative_roi=PAGE_TITLE_RELATIVE_ROI)
         except (TaskDisabledException, FinishedException):
             raise
         except Exception as exc:  # no title read: the notice check stands as before
             self.info_set("主页上的页面标题 OCR 错误", str(exc))
             return ""
-        return str(text).strip() if page_title_shown(text) else ""
+        if not page_title_shown(text):
+            return ""
+        title = str(text).strip()
+        brightness = page_title_brightness(frame)
+        self.info_set("主页上的页面标题亮度", f"{brightness:.0f}/{PAGE_TITLE_BRIGHT_MIN:.0f}")
+        if page_title_over_home(frame, text):
+            return title
+        # Dimmed with 主页: the player's own name on 主页 (YES-BD2 #111).
+        if title != getattr(self, "_nameplate_logged", ""):
+            self._nameplate_logged = title
+            self.log_info(
+                f"左上角读到「{title}」但跟主页一起变暗（亮度 {brightness:.0f}），"
+                "是主页上的玩家名字，不是页面标题，照公告处理。"
+            )
+        return ""
 
     def open_cartridge_quick_switcher(
         self,
@@ -2592,22 +2897,34 @@ class BaseBD2Task(BaseTask):
         if not ensure_home():
             return False
 
-        try:
-            recent_cartridge_is_pvp = self._recent_cartridge_is_pvp()
-        except RuntimeError as exc:
-            self.info_set("最近卡带 PVP 模板错误", str(exc))
-            self.log_warning(str(exc), notify=True)
-            return False
+        # 主页's 镜中之战 重复战斗 (背景模式) covers the recent card: finished,
+        # its result is closed first; running, the card is not pressed at all
+        # (it asks to stop the battles) and 梦幻广场 is entered through 游戏卡
+        # 珍藏集 (2K 桌面分身 2026-12-10, diag/home-stuck-1210).
+        by_collection = False
+        if _recent_card_busy(self, "进卡带"):
+            if not self._square_by_collection("进卡带", home_shown or ensure_home):
+                self._save_flow_diagnostic("cartridge_quick_switch_failed")
+                return False
+            by_collection = True
+            recent_cartridge_is_pvp = False
+        else:
+            try:
+                recent_cartridge_is_pvp = self._recent_cartridge_is_pvp()
+            except RuntimeError as exc:
+                self.info_set("最近卡带 PVP 模板错误", str(exc))
+                self.log_warning(str(exc), notify=True)
+                return False
 
-        self._sleep_after_recognition()
-        self.info_set("当前阶段", "点击最近卡带")
-        self.operate_click(*CARTRIDGE_RECENT_ENTRY_POINT, after_sleep=0.0)
-        special_pages = self._handle_recent_cartridge_special_pages(
-            allow_pvp_pages=recent_cartridge_is_pvp,
-        )
-        if special_pages is CartridgeSpecialPageResult.BLOCKED:
-            self._save_flow_diagnostic("cartridge_quick_switch_failed")
-            return False
+            self._sleep_after_recognition()
+            self.info_set("当前阶段", "点击最近卡带")
+            self.operate_click(*CARTRIDGE_RECENT_ENTRY_POINT, after_sleep=0.0)
+            special_pages = self._handle_recent_cartridge_special_pages(
+                allow_pvp_pages=recent_cartridge_is_pvp,
+            )
+            if special_pages is CartridgeSpecialPageResult.BLOCKED:
+                self._save_flow_diagnostic("cartridge_quick_switch_failed")
+                return False
         self.info_set("当前阶段", "寻找快速切换按钮")
         quick_switch_opened = click_quick_switch()
         if not quick_switch_opened and self._press_field_quick_switch_by_keycaps():  # 不用确认：本身就是补救（按键打开快速切换）
@@ -2622,10 +2939,11 @@ class BaseBD2Task(BaseTask):
             if special_pages is CartridgeSpecialPageResult.HANDLED:
                 self.info_set("当前阶段", "特殊页面后重试快速切换按钮")
                 quick_switch_opened = click_quick_switch()
-            elif not recent_cartridge_is_pvp:
+            elif not recent_cartridge_is_pvp and not by_collection:
                 quick_switch_opened = self._retry_recent_cartridge_entry(
                     ensure_home=ensure_home,
                     click_quick_switch=click_quick_switch,
+                    home_shown=home_shown,
                 )
         if (
             quick_switch_opened
@@ -2654,6 +2972,20 @@ class BaseBD2Task(BaseTask):
             self.info_set("当前阶段", "关掉卡带里的弹窗后重试快速切换按钮")
             if click_quick_switch() and confirm_quick_switch_page():
                 return True
+        if (
+            home_shown is not None
+            and not by_collection
+            and callable(getattr(self, "_recent_cartridge_left_no_field", None))
+            and self._recent_cartridge_left_no_field(home_shown)
+        ):
+            # The recent card opened a page with no field and no quick switch
+            # (FISHING VOYAGE → 码头, 2K 2026-12-10; 魔兽 lobby likely the
+            # same): its keys would only go round there.  Home the generic
+            # way, then 梦幻广场 through 游戏卡珍藏集; after that the recent
+            # card is the square.
+            return self._quick_switch_from_collection(
+                "进卡带", home_shown, click_quick_switch, confirm_quick_switch_page
+            )
         return self._quick_switch_by_key(
             ensure_home,
             confirm_quick_switch_page,
@@ -2676,10 +3008,17 @@ class BaseBD2Task(BaseTask):
         popup takes the key and the page never opens)."""
         home_now = home_shown or ensure_home
         if home_now():
-            self.log_info(f"还在主页，改按快捷键 {RECENT_CARTRIDGE_KEY} 进最近的卡带。")
-            if not self.tap_key(RECENT_CARTRIDGE_KEY, after_sleep=2.0) or home_now():
-                self._save_flow_diagnostic("cartridge_quick_switch_failed")
-                return False
+            if _recent_card_busy(self, "快捷键进卡带"):
+                # F is the recent card too: it would ask to stop the battles.
+                if not self._square_by_collection("快捷键进卡带", home_now):
+                    self._save_flow_diagnostic("cartridge_quick_switch_failed")
+                    return False
+                home_now = lambda: False  # 梦幻广场: P below opens its quick switch
+            else:
+                self.log_info(f"还在主页，改按快捷键 {RECENT_CARTRIDGE_KEY} 进最近的卡带。")
+                if not self.tap_key(RECENT_CARTRIDGE_KEY, after_sleep=2.0) or home_now():
+                    self._save_flow_diagnostic("cartridge_quick_switch_failed")
+                    return False
         for press in (1, 2):
             if press > 1 and home_now():
                 break
@@ -2865,6 +3204,8 @@ class BaseBD2Task(BaseTask):
         elif outcome == FOLLOWERS_ABSENT:
             self.log_info(f"派遣：{where}找了 {waited:.1f} 秒，F键上没出现感叹号。")
         self.note_dispatch(outcome, waited)
+        if outcome in (FOLLOWERS_DISMISSED, FOLLOWERS_STILL_VISIBLE):
+            self.close_npc_panel_after_f()  # 有备案：F 打开了旁边 NPC 的天赋技能就按 Esc 关掉
         return outcome
 
     def note_dispatch(self, outcome: str, waited: float = 0.0) -> None:
@@ -2922,12 +3263,75 @@ class BaseBD2Task(BaseTask):
         self.log_info("派遣：画面上有一群头顶「!」的跟随角色挡着，F 键上没认到「!」，按一次 F 领掉。")
         self.tap_key(FIELD_FOLLOWERS_KEY, after_sleep=FIELD_FOLLOWERS_SETTLE_SECONDS)
         self.note_dispatch(KEY_PRESSED_BLIND)
+        self.close_npc_panel_after_f()  # 有备案：盲按的 F 打开了旁边 NPC 的天赋技能就按 Esc 关掉
         return True
+
+    def close_npc_panel_after_f(self) -> bool:
+        """After an F meant for 派遣: when it opened the 天赋技能 panel of an
+        NPC standing next to the character, close it with Esc.  True when no
+        panel is left open."""
+        return self.close_open_npc_panel("派遣：按 F 后打开了旁边 NPC 的天赋技能面板")
+
+    def npc_panel_open(self) -> bool:
+        """An NPC's 天赋技能 panel is read on screen now (one OCR of its
+        corner).  False when it is not, or the read failed."""
+        from src.utils import npc_panel
+
+        try:
+            frame = self.capture_frame()
+            if frame is None:
+                return False
+            boxes = self.ocr(frame=npc_panel.crop(frame), name="NPC天赋技能面板", reread=False)
+            return npc_panel.talent_panel_shown(npc_panel.texts_of(boxes))
+        except PlayerSteppedIn:
+            raise
+        except Exception as exc:  # 只是备案：读不到就当没开着
+            reraise_if_stopping()
+            self.log_info(f"看 NPC 天赋技能面板时出错（{exc}），当作没开着。")
+            return False
+
+    def close_open_npc_panel(self, why: str = "NPC 的天赋技能面板还开着") -> bool:
+        """An NPC's 天赋技能 panel left open on the field: close it with Esc.
+        True when no panel is left open.
+
+        4K live 2026-12-06 (偷窃 then 跑图 ch5): the F went to 坠入爱河的青年;
+        his panel hid C/H/M/Q, so the minimap, ≡ and the way home all failed
+        and ch5-7 were lost.  Esc only while the panel is read on screen, one
+        look after each press (two Esc in a row go from the field to 主页).
+        """
+        from src.utils import npc_panel
+
+        def shown() -> bool:
+            frame = self.capture_frame()
+            if frame is None:
+                return False
+            boxes = self.ocr(frame=npc_panel.crop(frame), name="NPC天赋技能面板", reread=False)
+            return npc_panel.talent_panel_shown(npc_panel.texts_of(boxes))
+
+        try:
+            if not shown():
+                return True
+            for press in range(npc_panel.CLOSE_PRESSES):
+                self.log_info(f"{why}，按 Esc 关掉（第 {press + 1} 次）。")
+                self.info_set("当前阶段", "NPC 天赋技能开着，按 Esc 关掉")
+                if not self.tap_escape(after_sleep=npc_panel.CLOSE_SETTLE_SECONDS):
+                    return False
+                if not shown():  # 每按一次 Esc 都先看一眼，不连按
+                    return True
+            self.log_warning(f"{why}，按了 Esc 还开着。")
+            self._save_flow_diagnostic("npc_panel_still_open")
+            return False
+        except PlayerSteppedIn:
+            raise
+        except Exception as exc:  # 只是备案：读不到就照原流程走
+            self.log_info(f"看 NPC 天赋技能面板时出错（{exc}），照原流程继续。")
+            return False
 
     def _retry_recent_cartridge_entry(
         self,
         ensure_home: Callable[[], bool],
         click_quick_switch: Callable[[], bool],
+        home_shown: Callable[[], bool] | None = None,
     ) -> bool:
         """Re-click the recent cartridge once after a lost confirmed-home click.
 
@@ -2939,6 +3343,11 @@ class BaseBD2Task(BaseTask):
         self.info_set("当前阶段", "重试点击最近卡带")
         if not ensure_home():
             return False
+        if _recent_card_busy(self, "重试进卡带"):
+            # Read late (the icon came after the first look): not pressed.
+            if not self._square_by_collection("重试进卡带", home_shown or ensure_home):
+                return False
+            return click_quick_switch()
         # The first verdict may have been read through a panel over 主页 (live
         # 4K 2026-12-05: 镜中之战 「反复战斗结果」 over it, p95 57, 「非 PVP」
         # m=0.800; 0.989 PVP once it was gone): judged again on this 主页.
@@ -2954,6 +3363,83 @@ class BaseBD2Task(BaseTask):
         ) is CartridgeSpecialPageResult.BLOCKED:
             return False
         return click_quick_switch()
+
+    def _recent_cartridge_guard(self, label: str) -> str:
+        """Before a press on 主页's recent card (or F): RECENT_CARTRIDGE_BUSY
+        while a 镜中之战 重复战斗 runs in the background, else free (a
+        finished one's result is opened and closed first).  See
+        src/tasks/home_cartridge_guard.py."""
+        from src.tasks import home_cartridge_guard
+
+        try:
+            return home_cartridge_guard.before_recent_cartridge(self, label)
+        except (TaskDisabledException, FinishedException):
+            raise
+        except Exception as exc:  # 只是先看一眼：出错照原流程点最近卡带
+            reraise_if_stopping()
+            self.log_info(f"{label}：看主页的镜中之战重复战斗时出错（{exc!r}），照原流程。")
+            return home_cartridge_guard.FREE
+
+    def _square_by_collection(self, label: str, home_shown: Callable[[], bool]) -> bool:
+        """From 主页 into 梦幻广场 through 游戏卡珍藏集 (no recent card)."""
+        from src.tasks import home_cartridge_guard
+
+        return home_cartridge_guard.enter_square_by_collection(self, label, home_shown)
+
+    def _recent_cartridge_left_no_field(self, home_shown: Callable[[], bool]) -> bool:
+        """After the recent card, no quick switch: True when the screen is a
+        settled page that is neither 主页 nor a field (码头, 魔兽 lobby...),
+        two looks a second apart.  A loading or dark screen is not one."""
+        from src.tasks.recovery import field_shown
+        from src.utils.wait_limits import is_loading_dark
+
+        try:
+            for look in range(2):
+                if look:
+                    self.sleep(1.0)
+                frame = self.capture_frame()
+                if frame is None or is_loading_dark(frame):
+                    return False
+                if home_shown() or field_shown(self):
+                    return False
+        except (TaskDisabledException, FinishedException):
+            raise
+        except Exception as exc:  # 只是备案：看不出来就照原流程按快捷键
+            reraise_if_stopping()
+            self.log_info(f"看最近卡带进了哪里时出错（{exc!r}），照原流程按快捷键。")
+            return False
+        return True
+
+    def _quick_switch_from_collection(
+        self,
+        label: str,
+        home_shown: Callable[[], bool],
+        click_quick_switch: Callable[[], bool],
+        confirm_quick_switch_page: Callable[[], bool],
+    ) -> bool:
+        """The recent card led off the fields: the generic way home, then
+        梦幻广场 through 游戏卡珍藏集, then its quick switch."""
+        from src.tasks.recovery import recover_to_home
+
+        self.log_info(
+            f"{label}：最近卡带进了一个没有快速切换的页面（不是箱庭，例如钓鱼的码头），"
+            "回主页后改从游戏卡珍藏集进梦幻广场。"
+        )
+        self.info_set("当前阶段", "最近卡带不是箱庭，回主页改走游戏卡珍藏集")
+        if not recover_to_home(self):
+            self._save_flow_diagnostic("cartridge_quick_switch_failed")
+            return False
+        if not self._square_by_collection(label, home_shown):
+            self._save_flow_diagnostic("cartridge_quick_switch_failed")
+            return False
+        self.info_set("当前阶段", "梦幻广场里找快速切换按钮")
+        if click_quick_switch() and confirm_quick_switch_page():
+            return True
+        self.log_info(f"{label}：梦幻广场里没认出快速切换按钮，改按快捷键 {QUICK_SWITCH_KEY}。")
+        if self.tap_key(QUICK_SWITCH_KEY, after_sleep=1.5) and confirm_quick_switch_page():
+            return True
+        self._save_flow_diagnostic("cartridge_quick_switch_failed")
+        return False
 
     def _save_flow_diagnostic(self, name: str) -> None:
         """Persist a failure frame; report bundles pick up *_failed/_error stems.

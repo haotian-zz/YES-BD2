@@ -44,6 +44,7 @@ from src.utils.image_utils import template_match_response
 from src.utils.ocr_utils import keyword_match_count, normalize_ocr_text
 from src.utils.press_confirm import SLOW_PC_GRACE_SECONDS, wait_for
 from src.utils.wait_limits import LOADING_MAX_SECONDS, ProgressWait, StillTimer, is_loading_dark
+from src.utils.stop_exc import reraise_if_stopping
 
 # 1920x1080 reference coordinates / ROIs.
 HOME_BANNER_ROI = (1400, 480, 520, 420)
@@ -185,11 +186,25 @@ PROGRESS_ROI = (0, 880, 760, 190)
 STAGE_LIST_ROI = (220, 120, 140, 960)
 # Read numbers off the line through the others by more than this: a misread.
 STAGE_LIST_ROW_TOLERANCE = 24
-# Scrolling the list when a stage is not on it (centre of STAGE_LIST_ROI as a
-# share of the client; one wheel notch is 120).  Not seen live yet.
-STAGE_LIST_SCROLL_POINT = ((220 + 70) / 1920, (120 + 480) / 1080)
-STAGE_LIST_SCROLL_AMOUNT = 120
+# The list as measured live (4K main desktop, 1920x1080 window, 简中,
+# 2026-12-11): 10 rows show, 99 px apart, the top one's centre at y 147; one
+# wheel notch moves it one row (positive = up, the smaller stages), the
+# rows snap.  The wheel only takes on a row (within ~25 px of its centre):
+# the old point y 600 sat between two rows and worked now and then.  More
+# notches than the list can move left it ignoring the wheel until dragged.
+STAGE_LIST_PITCH = 99.0
+STAGE_LIST_FIRST_ROW_Y = 147.0
+STAGE_LIST_VISIBLE_ROWS = 10
+STAGE_LIST_SCROLL_POINT = (290 / 1920, (STAGE_LIST_FIRST_ROW_Y + 5 * STAGE_LIST_PITCH) / 1080)
+STAGE_LIST_SCROLL_INTERVAL = 0.25
+STAGE_LIST_MAX_NOTCHES = 15 - STAGE_LIST_VISIBLE_ROWS
 STAGE_LIST_SCROLLS = 2
+# A wheel the list ignored: drag it instead (reference points along the
+# numbers; measured live: one drag moves the list to its end, 5 rows, and
+# selects nothing; down shows the stages above).
+STAGE_LIST_DRAG_TOP = (290, 260)
+STAGE_LIST_DRAG_BOTTOM = (290, 900)
+STAGE_LIST_DRAG_SECONDS = 0.8
 # The page can draw its title and stage before the top bar's AP (a player's
 # 1080p run, 2026-10-10): the AP is read for up to this long.
 AP_READ_SECONDS = 5.0
@@ -207,6 +222,9 @@ STATE_KEYS = ("stage", "free_ap", "auto", "quick")
 PAGE_STUCK_SECONDS = MAX_WAIT_SECONDS
 # A step's own wait ends first and says why; the guard only after it.
 GUARD_MARGIN_SECONDS = 2.0
+# Each look of look_again holds the guard this long (+ the margin): one slow
+# read, and the popup check after the last look.
+LOOK_GUARD_HOLD_SECONDS = 4.0
 
 NORMAL_MODE = "普通战斗"
 CHALLENGE_MODE = "挑战战斗"
@@ -437,9 +455,9 @@ class EventBattleTask(_ClaimTaskBase):
         # No picture to the still timer: only the loading screen resets it.
         return wait.over(None, monotonic(), loading=is_loading_dark(frame))
 
-    def operate(self, func, block: bool = True, restore_cursor: bool = True):
+    def operate(self, func, block: bool = True, restore_cursor: bool = True, cursor: bool = True):
         self._progressed()  # a press is a step too
-        return super().operate(func, block=block, restore_cursor=restore_cursor)
+        return super().operate(func, block=block, restore_cursor=restore_cursor, cursor=cursor)
 
     def _progressed(self) -> None:
         """A page, stage or battle was reached: the guard starts over."""
@@ -464,6 +482,24 @@ class EventBattleTask(_ClaimTaskBase):
         note = getattr(self, "note_progress", None)
         if callable(note):
             note()
+
+    def look_again(self, look, label: str = "", grace: float = SLOW_PC_GRACE_SECONDS, popups: bool = True):
+        """BaseBD2Task.look_again with the page guard held while it looks.
+
+        Its ``grace`` counts only the sleeps between looks (0.25 s each), not
+        the OCR of each look, so a 5 s look that finds nothing makes 21 reads
+        and runs well past the guard's 10 s: the guard ended it 「10 秒没走到
+        下一步」 before it could say what was missing or try its remedy (player
+        v0.5.39 2026-12-11, the stage list never scrolled).  A look that is
+        running is the step's own wait (as ``_page_wait``); it stays bounded
+        by its grace, and the guard starts again after it.
+        """
+
+        def held():
+            self._hold_guard(LOOK_GUARD_HOLD_SECONDS)
+            return look()
+
+        return super().look_again(held, label, grace, popups)
 
     def _hold_guard(self, seconds: float) -> None:
         """A step's own wait of ``seconds`` is running: the guard does not end it."""
@@ -554,6 +590,17 @@ class EventBattleTask(_ClaimTaskBase):
             mode, stage = farm
             label = f"{mode}{stage}快速战斗"
             result = self._run_quick_battle(mode, stage)
+            if result == "done" and getattr(self, "_quick_short", False) and self._battle_budget() > 0:
+                # Fewer battles than wanted: the window may have held fewer
+                # than the AP allowed (player 2026-12-07 「每次
+                # 只打一次」).  The second try reads the AP first and stops at
+                # 0 (no_ap) before opening anything; MAX still decides.
+                self.log_info(
+                    f"活动每日战斗：快速战斗后还能打 {self._battle_budget()} 场，再看一次活动AP。"
+                )
+                again = self._run_quick_battle(mode, stage)
+                if again in ("failed", "no_event"):
+                    result = again
             if result == "no_event":
                 return self._no_event()
             if result == "failed":
@@ -575,12 +622,13 @@ class EventBattleTask(_ClaimTaskBase):
         """A lost battle ends today's event battles (Leo 2026-10-14 「挑戰失敗的話
         就直接回主畫面每日五場就不打了且要在報表跟玩家說明」)."""
         where = f"{mode}第{self._lost_stage}关" if self._lost_stage else mode
+        unused = "" if self._battles_done else "，活动AP没有用掉"
         note = (
-            f"{where}打输了，今天的活动战斗不再继续，已回主页。"
+            f"{where}打输了{unused}，今天的活动战斗不再继续，已回主页。"
             "可以把「挑战战斗最高关卡」设成打得过的关卡，或打开「只刷普通难度」"
         )
         run_report.add_current_note(note)
-        return self._finish(f"{where}打输了，今天不再打")
+        return self._finish(f"{where}打输了{unused}，今天不再打")
 
     def _modes(self) -> tuple[str, ...]:
         if bool(self.config.get(NORMAL_ONLY_KEY, False)):
@@ -1045,25 +1093,45 @@ class EventBattleTask(_ClaimTaskBase):
         )
         return parse_stage_number(panel, mode)
 
-    def _stage_list_point(self, target: int) -> tuple[int, int] | None:
-        """Where stage ``target`` sits in the left list (reference coordinates).
+    def _stage_list_rows(self) -> dict[int, tuple[float, float]]:
+        """The stage numbers read in the left list: {number: centre} in
+        reference coordinates.
 
-        The numbers' art reads about half the time (Leo's frames: 5, 6, 8, 10
-        and 11 read, 2-4, 7 and 9 not), so a number not read is placed on the
-        line through the read ones; rows are evenly spaced.  None when fewer
-        than two read, or the read ones do not lie on one line (a misread).
-        """
+        A number read twice on one row keeps its longest reading: 「10」 was
+        also read as 「1」 at the same height (4K live 2026-12-11), which put
+        the read numbers off one line."""
         boxes = self._reference_boxes(self.capture_frame(), STAGE_LIST_ROI, "关卡列表")
-        rows: dict[int, tuple[float, float]] = {}
+        found_numbers = []
         for found in boxes:
             match = re.match(r"\s*(\d{1,2})", normalize_ocr_text(getattr(found, "name", "")))
-            if match:
+            if match and 1 <= int(match.group(1)) <= LAST_STAGE:
+                text = match.group(1)
                 centre = (found.x + found.width / 2, found.y + found.height / 2)
-                rows.setdefault(int(match.group(1)), centre)
+                found_numbers.append((len(text), int(text), centre))
+        rows: dict[int, tuple[float, float]] = {}
+        for _digits, number, centre in sorted(found_numbers, key=lambda item: -item[0]):
+            same_row = any(abs(centre[1] - kept[1]) <= STAGE_LIST_ROW_TOLERANCE for kept in rows.values())
+            if number not in rows and not same_row:
+                rows[number] = centre
         self.info_set("关卡列表", " ".join(str(number) for number in sorted(rows)) or "-")
-        if target in rows:
-            x, y = rows[target]
-            return round(x), round(y)
+        self._list_rows = rows
+        if self._list_pitch(rows) is not None:
+            # The stage list is being read: the page is not stuck (player
+            # v0.5.39 2026-12-11, see _select_stage_scrolling).
+            self._recognised()
+        return rows
+
+    @staticmethod
+    def _list_pitch(rows: dict) -> float | None:
+        """Row spacing of the read numbers; None when they do not lie on one
+        line (a misread) or too little was read.
+
+        One number alone places the others only when it has two digits
+        (10-15): the thin one-digit numbers on the moving art read seldom
+        and wrongly (4K live 2026-12-11: with 1-10 shown only 「10」 read),
+        and the rows are a fixed 99 px apart."""
+        if len(rows) == 1:
+            return STAGE_LIST_PITCH if next(iter(rows)) >= 10 else None
         if len(rows) < 2:
             return None
         numbers = sorted(rows)
@@ -1075,12 +1143,54 @@ class EventBattleTask(_ClaimTaskBase):
             expected = rows[first][1] + (number - first) * pitch
             if abs(rows[number][1] - expected) > STAGE_LIST_ROW_TOLERANCE:
                 return None
+        return pitch
+
+    def _rows_to_show(self, target: int, side: str, rows: dict) -> int:
+        """Wheel notches (one row each) that bring ``target`` into the list,
+        at most what the list can move (more left it stuck, live 12-11)."""
+        pitch = self._list_pitch(rows)
+        if pitch is None:
+            return STAGE_LIST_MAX_NOTCHES
+        last = max(rows)
+        y = rows[last][1] + (target - last) * pitch
+        first_y = STAGE_LIST_FIRST_ROW_Y
+        last_y = first_y + (STAGE_LIST_VISIBLE_ROWS - 1) * STAGE_LIST_PITCH
+        away = (first_y - y) if side == "above" else (y - last_y)
+        return max(1, min(STAGE_LIST_MAX_NOTCHES, round(away / pitch)))
+
+    def _find_stage_in_list(self, target: int):
+        """("at", (x, y)) where stage ``target`` sits in the left list,
+        ("above", None) / ("below", None) when the read numbers place it
+        outside the list (scrolled away), None when the list did not read."""
+        rows = self._stage_list_rows()
+        if target in rows:
+            x, y = rows[target]
+            return "at", (round(x), round(y))
+        pitch = self._list_pitch(rows)
+        if pitch is None:
+            return None
+        numbers = sorted(rows)
+        last = numbers[-1]
         y = rows[last][1] + (target - last) * pitch
         top, height = STAGE_LIST_ROI[1], STAGE_LIST_ROI[3]
-        if not top <= y <= top + height:
-            return None
+        if y < top:
+            return "above", None
+        if y > top + height:
+            return "below", None
         x = sum(rows[number][0] for number in numbers) / len(numbers)
-        return round(x), round(y)
+        return "at", (round(x), round(y))
+
+    def _stage_list_point(self, target: int) -> tuple[int, int] | None:
+        """Where stage ``target`` sits in the left list (reference coordinates).
+
+        The numbers' art reads about half the time (Leo's frames: 5, 6, 8, 10
+        and 11 read, 2-4, 7 and 9 not), so a number not read is placed on the
+        line through the read ones; rows are evenly spaced.  None when fewer
+        than two read, the read ones do not lie on one line (a misread), or
+        the stage is scrolled out of the list.
+        """
+        found = self._find_stage_in_list(target)
+        return found[1] if found and found[0] == "at" else None
 
     def _select_unfinished_stage(self, mode: str, state: dict) -> dict:
         """With a cleared stage selected, select the next one until 自动战斗 shows.
@@ -1093,7 +1203,7 @@ class EventBattleTask(_ClaimTaskBase):
         limit = self._stage_cap(mode)
         while state["stage"] is not None and state["stage"] < limit and not state["auto"]:
             current, target = state["stage"], state["stage"] + 1
-            if not self._select_stage(mode, current, target):
+            if not self._select_stage_scrolling(mode, current, target):
                 return state
             state = self._stable_stage_state(mode)
         return state
@@ -1101,17 +1211,32 @@ class EventBattleTask(_ClaimTaskBase):
     def _select_stage(
         self, mode: str, current: int, target: int, grace: float = SLOW_PC_GRACE_SECONDS
     ) -> bool:
-        """Select stage ``target`` in the left list; True once the panel shows it."""
-        point = self.look_again(
-            lambda: self._stage_list_point(target),
+        """Select stage ``target`` in the left list; True once the panel shows it.
+
+        A list that reads but places ``target`` outside it (scrolled away)
+        returns at once, without the slow-PC grace: looking longer cannot
+        show it (``_stage_off_list`` says which way it is).
+        """
+        self._stage_off_list = None
+        found = self.look_again(
+            lambda: self._find_stage_in_list(target),
             f"活动每日战斗：{mode}左边列表找第{target}关",
             grace=grace,
         )
-        if point is None:
+        if found and found[0] != "at":
+            self._stage_off_list = found[0]
+            side = "上面" if found[0] == "above" else "下面"
+            self.log_info(
+                f"活动每日战斗：{mode}左边列表读到第{self._list_numbers()}关，"
+                f"第{target}关在列表{side}，要滚动列表。"
+            )
+            return False
+        if not found:
             self.log_info(
                 f"活动每日战斗：{mode}选在第{current}关，左边列表里没认出第{target}关。"
             )
             return False
+        point = found[1]
         self.info_set("当前阶段", f"{mode}：从第{current}关改选第{target}关")
         self._sleep_after_recognition()
         outcome = self.press_and_confirm(
@@ -1122,6 +1247,7 @@ class EventBattleTask(_ClaimTaskBase):
         )
         if not outcome:
             self.log_info(f"活动每日战斗：{mode}点了第{target}关，右边没换成第{target}关。")
+            self._stage_off_list = "pressed"  # on the list: scrolling cannot help
             return False
         self._progressed()
         return True
@@ -1246,13 +1372,14 @@ class EventBattleTask(_ClaimTaskBase):
                 self._battles_done += fought
                 return self._failed(f"打完后 {AFTER_BATTLE_PAGE_SECONDS:g} 秒没回到{mode}的关卡页")
             after = self._stable_stage_state(mode)
-            # Counted from the dialog (fought >= its 战斗 N), never from the top
-            # bar: Windows read Leo's 5/5 as "8,400 25/5" (the AP icon as a 2,
-            # 4K PC 2026-10-10), and 25 - 0 counted 25 battles.
-            self._battles_done += fought
             lost = getattr(self, "_defeated", False) or (
                 after["auto"] and after["stage"] is not None and after["stage"] == state["stage"]
             )
+            # Counted from the dialog (fought >= its 战斗 N), never from the top
+            # bar alone: Windows read Leo's 5/5 as "8,400 25/5" (the AP icon as
+            # a 2, 4K PC 2026-10-10), and 25 - 0 counted 25 battles.
+            fought = self._battles_really_fought(fought, state, after, lost)
+            self._battles_done += fought
             if lost:
                 self._lost_stage = after["stage"] if after["stage"] is not None else state["stage"]
                 self.log_warning(
@@ -1264,6 +1391,56 @@ class EventBattleTask(_ClaimTaskBase):
             if self._battle_budget() <= 0:
                 return "progressed"
         return "progressed"
+
+    def _battles_really_fought(self, counted: int, before: dict, after: dict, lost: bool = False) -> int:
+        """Fewer battles than counted when the chain stopped early.
+
+        The watch counts at least the planned battles (see
+        _watch_auto_battle), so a chain the game ended after 1 battle was
+        booked as 5 and the run stopped with 4 AP left (player 2026-12-07
+        「每次只打一次」).  Each battle costs 1 活动AP (Leo's 4K 2026-12-06:
+        5/5 → 0/5 after 5).  The AP spent counts instead only when it agrees
+        with what was seen: at least every battle read on screen and below
+        the count.  A misread top bar (25/5, 20/5) never gives more battles
+        to fight than the old count, because MAX decides the next round.
+        """
+        if lost:
+            return self._battles_won_before_loss(counted, before, after)
+        if before.get("free_ap") is None or after.get("free_ap") is None:
+            return counted
+        spent = self._usable_ap(before) - self._usable_ap(after)
+        seen = int(getattr(self, "_chain_seen", 0) or 0)
+        if spent >= counted or spent < max(seen, 1):
+            return counted
+        self.log_info(
+            f"活动每日战斗：连战只打了 {spent} 场就停了（活动AP {self._usable_ap(before)}"
+            f"→{self._usable_ap(after)}），按 {spent} 场记，还有AP就接着打。"
+        )
+        return spent
+
+    def _battles_won_before_loss(self, counted: int, before: dict, after: dict) -> int:
+        """A chain that ended on DEFEAT: only the battles won count.
+
+        YES-BD2 #118 (2K live 2026-12-10, Honest Clause 挑战13): the chain of
+        3 lost its first battle, the 活动AP stayed 5/5 and the stage stayed
+        13, yet the run said 「本次战斗 3 场」 and the card showed done: the
+        player saw 「显示打了活动但是实际上并没有打」.  A lost battle costs no
+        AP and clears no stage, so the AP spent (or, unread, the stages
+        cleared) is what was won; with neither read, nothing is claimed.
+        """
+        if before.get("free_ap") is not None and after.get("free_ap") is not None:
+            won = self._usable_ap(before) - self._usable_ap(after)
+        elif before.get("stage") is not None and after.get("stage") is not None:
+            won = after["stage"] - before["stage"]
+        else:
+            won = 0
+        won = max(0, min(counted, won))
+        if won != counted:
+            self.log_info(
+                f"活动每日战斗：连战打输了，打赢 {won} 场（活动AP {before.get('free_ap')}→{after.get('free_ap')}，"
+                f"关卡 {before.get('stage')}→{after.get('stage')}），按 {won} 场记。"
+            )
+        return won
 
     def _auto_battle(self, mode: str, wanted: int, state: dict) -> int | None:
         """Open the auto dialog, start ``wanted`` battles, return how many ran."""
@@ -1461,6 +1638,10 @@ class EventBattleTask(_ClaimTaskBase):
             return 0
         if cost is not None and cost > wanted:
             cost = self._count_from_min(DIALOG_MIN_POINT, DIALOG_PLUS_POINT, wanted, self._dialog_cost)
+        cost = self._fill_short_count(
+            cost, wanted, free is not None,
+            DIALOG_MAX_POINT, DIALOG_MIN_POINT, DIALOG_PLUS_POINT, self._dialog_cost,
+        )
         if free_only:
             cost = self._count_by_presses(
                 cost, wanted, free, DIALOG_MIN_POINT, DIALOG_PLUS_POINT, self._dialog_cost
@@ -1476,6 +1657,44 @@ class EventBattleTask(_ClaimTaskBase):
             return None
         if free is None:
             self.log_info(f"活动每日战斗：免费AP开关开着，窗口场数 {cost}，按这个打。")
+        return cost
+
+    def _fill_short_count(
+        self, cost, wanted: int, ap_read: bool, max_point, min_point, plus_point, read
+    ) -> int | None:
+        """MAX left fewer battles than today's AP allows: the press was not taken.
+
+        Player 2026-12-07 (v0.5.29, 每次最多战斗场数 5): 「每次只打一次，另外四次要
+        自己手动打」.  The window starts at 1 battle; a MAX press the game did
+        not take (window still opening, slow PC) left it at 1, and 1 was
+        accepted because it is within the budget.  Quick battle starts once,
+        so the run ended after 1 battle with 4 AP left.  Pressing MAX again
+        and +1 only change the window's count (no AP is spent); the game caps
+        the count itself, so the count read afterwards is what is played.
+        With the top bar's AP not read, MAX is the only limit known: it is
+        pressed once more and its read believed.
+        """
+        if cost is None or cost <= 0 or cost >= wanted:
+            return cost
+        self.log_info(
+            f"活动每日战斗：按 MAX 后窗口只有 {cost} 场，"
+            f"{'比今天能打的 ' + str(wanted) + ' 场少' if ap_read else '可能 MAX 没按到'}，再按一次 MAX。"
+        )
+        self.sleep(0.5)
+        again = self._max_count(max_point, read)
+        if again is not None and again > wanted:
+            again = self._count_from_min(min_point, plus_point, wanted, read)
+        if again is not None and again > cost:
+            cost = again
+        if not ap_read or cost is None or cost >= wanted:
+            return cost
+        after = self._count_from_min(min_point, plus_point, wanted, read)
+        if after is not None and after > cost:
+            cost = after
+        if cost < wanted:
+            self.log_info(
+                f"活动每日战斗：窗口场数设到 {wanted} 后读到 {cost}，照游戏给的 {cost} 场打。"
+            )
         return cost
 
     def _count_from_min(self, min_point, plus_point, wanted: int, read) -> int | None:
@@ -1556,6 +1775,7 @@ class EventBattleTask(_ClaimTaskBase):
         per_battle = float(self.config.get("单场战斗超时秒数", 240.0))
         end_at = monotonic() + per_battle * planned + 60.0
         seen = 0
+        self._chain_seen = 0  # battles of the chain read on screen (n of 「第n次」)
         calm = 0
         defeat_calm = 0
         busy_at = monotonic()  # last frame in battle or on a known screen
@@ -1576,6 +1796,7 @@ class EventBattleTask(_ClaimTaskBase):
             progress = parse_progress(progress_text)
             if progress:
                 seen = max(seen, progress[0])
+                self._chain_seen = seen
                 self.info_set("自动战斗进度", f"{progress[0]}/{progress[1]}")
             in_battle = (
                 progress is not None
@@ -1782,6 +2003,7 @@ class EventBattleTask(_ClaimTaskBase):
         exceed the free AP read from the top bar.  Other stages and 普通战斗
         are assumed to use the same dialog (not seen live yet).
         """
+        self._quick_short = False
         # Both modes were just read cleared on their stage page: quick battle
         # starts from there when it is that mode's page (no trip out and in).
         self.info_set("当前阶段", f"{mode}{stage}：准备快速战斗")
@@ -1848,6 +2070,7 @@ class EventBattleTask(_ClaimTaskBase):
         if result != "done":
             return self._failed("快速战斗后没看到奖励画面")
         self._battles_done += cost
+        self._quick_short = cost < wanted
         return "done"
 
     def _quick_ready(self, state: dict, stage: int) -> bool:
@@ -1872,28 +2095,119 @@ class EventBattleTask(_ClaimTaskBase):
         self.log_info(f"活动每日战斗：{mode}选中第{state['stage']}关，没能改选第{stage}关。")
         return None
 
+    def _list_numbers(self) -> str:
+        rows = getattr(self, "_list_rows", None) or {}
+        return "、".join(str(number) for number in sorted(rows)) or "-"
+
     def _select_stage_scrolling(self, mode: str, current, target: int) -> bool:
         """``_select_stage``; when the list does not show ``target``, scroll it
-        toward that end (harmless mouse wheel) and look again."""
+        toward that end (harmless mouse wheel; a drag when the wheel did not
+        move it) and look again.
+
+        Player v0.5.39 2026-12-11 (1920x1080 window, 125%, 挑战战斗最高关卡 5):
+        挑战战斗6 was selected and the game had scrolled the list to show
+        6-15, so 5 was above it.  The list read 「12 13 15」, which placed 5
+        above the list, yet the run looked for it 5 s more (grace, counted
+        without the OCR time) and then for popups, never pressing anything;
+        the page guard ended it 「10 秒没走到下一步」 before the first scroll,
+        went home and the second try stopped the same way (Leo 「设置在第五
+        关，不会往上拖无限循环了」).  Now the read list says where the stage
+        is, the list is scrolled at once, and reading it counts as progress.
+        """
         if self._select_stage(mode, current, target):
             return True
-        down = current is None or target > current
+        side = getattr(self, "_stage_off_list", None)
+        if side == "pressed":
+            return False  # shown and pressed, the panel did not change (locked)
+        if side is None:
+            side = "below" if current is None or target > current else "above"
         for _ in range(STAGE_LIST_SCROLLS):
             self.info_set("当前阶段", f"{mode}：滚动左边列表找第{target}关")
-            try:
-                self.scroll_client(
-                    STAGE_LIST_SCROLL_POINT,
-                    -STAGE_LIST_SCROLL_AMOUNT if down else STAGE_LIST_SCROLL_AMOUNT,
-                    count=3,
-                    after_sleep=0.8,
-                )
-            except Exception as exc:  # no wheel on this input: nothing more to try
-                self.log_info(f"活动每日战斗：滚动关卡列表失败（{exc}）。")
+            before = dict(getattr(self, "_list_rows", None) or {})
+            if not self._scroll_stage_list(side, before, target):
                 return False
-            self._progressed()
             if self._select_stage(mode, current, target, grace=2.0):
                 return True
+            side = getattr(self, "_stage_off_list", None) or side
+            if side == "pressed":
+                return False
+        self.log_info(
+            f"活动每日战斗：{mode}滚动左边列表 {STAGE_LIST_SCROLLS} 次后，"
+            f"列表读到第{self._list_numbers()}关，还是没选到第{target}关。"
+        )
         return False
+
+    @staticmethod
+    def _list_moved(before: dict, after: dict) -> bool:
+        """Whether the list moved between two reads: a number read in both
+        moved by more than a misread's slack, or none read in both.  Not
+        known (a read empty) counts as moved: the next look decides."""
+        if not before or not after:
+            return True
+        common = set(before) & set(after)
+        if not common:
+            return True
+        return any(
+            abs(after[number][1] - before[number][1]) > STAGE_LIST_ROW_TOLERANCE
+            for number in common
+        )
+
+    def _scroll_stage_list(self, side: str, before: dict, target: int | None = None) -> bool:
+        """Wheel the list toward ``side`` by as many rows as ``target`` needs
+        (one notch a row, on a row); when the numbers read the same after it
+        (the wheel did nothing), drag it instead.  False when neither could
+        be made."""
+        down = side == "below"
+        notches = (
+            self._rows_to_show(target, side, before) if target is not None else STAGE_LIST_MAX_NOTCHES
+        )
+        try:
+            self.scroll_client(
+                STAGE_LIST_SCROLL_POINT,
+                -1 if down else 1,  # notches: the input multiplies by 120
+                count=notches,
+                interval=STAGE_LIST_SCROLL_INTERVAL,
+                after_sleep=0.8,
+            )
+        except Exception as exc:  # no wheel on this input: the drag is tried
+            reraise_if_stopping()
+            if isinstance(exc, _StuckOnEventPage):
+                raise
+            self.log_info(f"活动每日战斗：滚轮滚动关卡列表失败（{exc}），改用拖动。")
+        else:
+            self._progressed()
+            if not before or self._list_moved(before, self._stage_list_rows()):
+                return True  # nothing read before: the next look decides
+            self.log_info("活动每日战斗：滚轮后关卡列表没动，改用拖动。")
+        start, end = (
+            (STAGE_LIST_DRAG_BOTTOM, STAGE_LIST_DRAG_TOP)
+            if down
+            else (STAGE_LIST_DRAG_TOP, STAGE_LIST_DRAG_BOTTOM)
+        )
+        try:
+            frame = self.capture_frame()
+            height, width = frame.shape[:2]
+
+            def client(point):
+                return (
+                    round(point[0] / REFERENCE_WIDTH * width),
+                    round(point[1] / REFERENCE_HEIGHT * height),
+                )
+
+            dragged = self.drag_client(  # 不用确认：下一次读列表就是确认
+                client(start), client(end), duration=STAGE_LIST_DRAG_SECONDS, after_sleep=0.8
+            )
+            why = "" if dragged else (getattr(self, "drag_refused_why", "") or "拖动没能执行")
+        except Exception as exc:  # no drag on this input either
+            reraise_if_stopping()
+            if isinstance(exc, _StuckOnEventPage):
+                raise
+            why = str(exc)
+        if why:
+            self.log_info(f"活动每日战斗：拖动关卡列表失败（{why}）。")
+            return False
+        self._progressed()
+        return True
 
     def _quick_dialog_open(self, boxes=None) -> bool:
         if boxes is None:
@@ -1953,6 +2267,10 @@ class EventBattleTask(_ClaimTaskBase):
             cost = self._count_from_min(
                 QUICK_DIALOG_MIN_POINT, QUICK_DIALOG_PLUS_POINT, wanted, self._quick_cost
             )
+        cost = self._fill_short_count(
+            cost, wanted, free is not None,
+            QUICK_DIALOG_MAX_POINT, QUICK_DIALOG_MIN_POINT, QUICK_DIALOG_PLUS_POINT, self._quick_cost,
+        )
         if free_only:
             cost = self._count_by_presses(
                 cost, wanted, free, QUICK_DIALOG_MIN_POINT, QUICK_DIALOG_PLUS_POINT, self._quick_cost

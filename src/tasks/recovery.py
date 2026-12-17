@@ -17,13 +17,15 @@ import numpy as np
 from ok.task.exceptions import FinishedException, TaskDisabledException
 from qfluentwidgets import FluentIcon
 
-from src.tasks.BaseBD2Task import HOME_KEY, BaseBD2Task
+from src.utils import click_jitter
+from src.tasks.BaseBD2Task import HOME_KEY, KEY_TAP_SECONDS, BaseBD2Task
+from src.tasks.main_story import screen as story_screen
 from src.tasks.map_trade.models import ScreenState
 from src.tasks.map_trade.navigator import Navigator
 from src.tasks.map_trade.home_house import HOUSE_POINT, find_house
 from src.tasks.map_trade.vision import Vision
 from src.tasks.task_vision_mixin import REFERENCE_HEIGHT, REFERENCE_WIDTH
-from src.utils import field_battle, home_confirmation, known_popups, title_screen
+from src.utils import field_battle, home_confirmation, known_popups, terms_dialog, title_screen
 from src.utils.home_confirmation import HOME_LEFT_COLUMN_REQUIRED_HITS
 from src.utils.ocr_utils import fuzzy_substring_match, normalize_ocr_text
 from src.utils.square_hud import (
@@ -83,6 +85,16 @@ NAVIGATOR_STATES = frozenset(
 # Buttons that only ever close a dialog, never confirm a spend: chosen by
 # src/utils/known_popups (取消 allowed on the way home).
 CONFIRM_ONLY_TITLES = known_popups.CONFIRM_ONLY_TITLES
+# A story playing (主线, 亲密度故事...): back, the house, H and Esc do
+# nothing there, and Esc on its 「跳过对话」 box only cancels it (2K clone
+# 2026-12-09: 亲密度 failed mid-story, ten rounds in two minutes, the screen
+# never changed).  Only F2 or the top-right skip, then 确认 (Enter), leave it.
+# The screen is told by main_story/screen.py's pictures (F1/F2/F3 row, the
+# box's ESC / ENTER OR SPACE caps), no words, so both clients alike.
+STORY_SKIP_ROUNDS = 3
+STORY_DIALOG_WAIT_SECONDS = 3.0
+STORY_END_WAIT_SECONDS = 8.0
+ENTER_KEY_CODE = 0x0D
 # After the back arrow and H, Esc one press at a time (Leo 2026-10-12 「建議
 # 還是逐步回主頁」); the game's quit dialog means the top was reached.
 ESCAPE_STEPS_MAX = 3
@@ -107,16 +119,35 @@ TOP_RIGHT_HOME_PRESSES_MAX = 2
 # 2026-10-22, 每日跑商 started on it).  Auto-login presses 下载 instead.
 LOGIN_DOWNLOAD_TEXTS = ("下载容量", "将下载游戏所需数据")
 
+# The game's 使用条款 dialog (src/utils/terms_dialog.py): nothing is pressed
+# there, Esc least of all (it closes the game at once, live 4K 桌面分身
+# 2026-12-06).  The player agrees; the auto-login then goes on.
+TERMS_WHY = (
+    "游戏停在「同意《棕色尘埃2》使用条款」的画面，这要你本人同意；"
+    "工具不会替你按，也不会按 Esc（在这个画面按 Esc 游戏会直接关掉）"
+)
+# The 确认年龄 dialog (birth date): the player's own, nothing typed or pressed.
+AGE_WHY = "游戏停在「确认年龄」的画面（填出生年月日），这要你本人填；工具不会替你填，也不会按确认"
+
 
 def _handle_dialog(task, vision: Vision) -> str:
     """Close one known dialog: "dismissed", "quit" (the game's quit dialog,
-    cancelled), "title" (title screen or its data download prompt), "battle" (a field battle being
-    fought) or "none"."""
+    cancelled), "terms" / "age" (the 使用条款 / 确认年龄 dialog, nothing
+    pressed), "title"
+    (title screen or its data download prompt), "battle" (a field battle
+    being fought) or "none"."""
 
     frame = task.capture_frame()
     height, width = frame.shape[:2]
     boxes = vision.ocr_boxes(frame, "恢复主页弹窗")
-    if title_screen.shown(boxes, frame.shape):
+    if terms_dialog.age_shown(boxes):
+        return "age"
+    if terms_dialog.shown(boxes):
+        return "terms"
+    # A server notice (「与服务器断开连接。重新开始游戏(-6)」) over the title:
+    # its 确认 first.  Handed to the auto-login as "title", nobody pressed it
+    # and the run waited 36 minutes (Leo's 4K 桌面分身 log 2026-12-10 18:18).
+    if title_screen.shown(boxes, frame.shape) and known_popups.server_error(boxes) is None:
         return "title"
     text = "".join(normalize_ocr_text(getattr(box, "name", "")) for box in boxes)
     if any(words in text for words in LOGIN_DOWNLOAD_TEXTS):
@@ -157,7 +188,8 @@ def _handle_dialog(task, vision: Vision) -> str:
         )
     else:
         task.log_info(f"恢复主页：点击「{press.label}」关闭弹窗。")
-    task.operate_click(center[0] / width, center[1] / height, after_sleep=1.0)
+    with click_jitter.area(task, click_jitter.relative_box(press.box, width, height)):
+        task.operate_click(center[0] / width, center[1] / height, after_sleep=1.0)
     if quit_dialog:
         return "quit"
     return "channel" if channel_dialog else "dismissed"
@@ -195,6 +227,10 @@ def _rearm_auto_login(task) -> bool:
         return False
     if getattr(login, "_finished", False):
         login._reset_login_state("游戏回到了标题画面，重新自动登录。")
+    else:
+        wake = getattr(login, "wake_from_rest", None)
+        if callable(wake):
+            wake("游戏回到了标题画面，重新开始识别登录画面。")
     return True
 
 
@@ -321,6 +357,17 @@ def _square_shown(navigator, frame) -> bool:
     )
 
 
+def field_shown(task) -> bool:
+    """The field (箱庭) is on screen now: templates only, no OCR, so the
+    auto-login can look on every clearing round (see in_game_page)."""
+
+    vision = Vision(task)
+    frame = vision.capture()
+    if frame is None or _transition_frame(frame):
+        return False
+    return Navigator(task, vision).sandbox_cues_shown(frame)
+
+
 def recover_to_home(task, attempts: int = RECOVERY_ATTEMPTS) -> bool:
     """Try to bring the game back to the confirmed home screen.
 
@@ -445,6 +492,76 @@ def _leave_task_fight(task) -> str:
         return "none"
 
 
+def _story_reading(vision):
+    """The story's own screen now: its F1/F2/F3 row (SKIP) or its 「跳过对话」
+    box (SKIP_DIALOG), else None."""
+    try:
+        frame = vision.capture()
+        if frame is None or getattr(frame, "size", 0) == 0:
+            return None
+        reading = story_screen.read_pictures(story_screen.to_1080(frame))
+    except (TaskDisabledException, FinishedException):
+        raise
+    except Exception:
+        return None
+    if reading is not None and reading.kind in (story_screen.Kind.SKIP, story_screen.Kind.SKIP_DIALOG):
+        return reading
+    return None
+
+
+def _wait_story(task, vision, done, seconds: float):
+    """Look until ``done(reading)``; (True, reading) or (False, last reading)."""
+    end_at = monotonic() + seconds  # 自己等：故事的跳过框/故事结束只靠图片认，不是普通页面
+    while True:
+        reading = _story_reading(vision)
+        if done(reading):
+            return True, reading
+        if monotonic() >= end_at:
+            return False, reading
+        task.sleep(0.3)
+
+
+def _click_1080(task, point, name: str) -> None:
+    task.operate_click(point[0] / REFERENCE_WIDTH, point[1] / REFERENCE_HEIGHT, name=name, after_sleep=0.5)  # 不用确认：调用处接着等跳过框/故事结束
+
+
+def _leave_story(task, vision) -> str:
+    """Skip a story that is playing: "none" (no story), "left" or "stuck".
+    F2 (or the skip button when F2 brings no box), then the box's 确认 by
+    Enter (or its button)."""
+    reading = _story_reading(vision)
+    if reading is None:
+        return "none"
+    dialog = story_screen.Kind.SKIP_DIALOG
+    if reading.kind != dialog:
+        task.log_info("恢复主页：还在播放故事（右上角 F1/F2/F3），返回、H、Esc 在这里都没用，按 F2 跳过。")
+        tap = getattr(task, "tap_key", None)
+        if callable(tap):
+            tap("F2", after_sleep=0.3)
+        shown, found = _wait_story(task, vision, lambda r: r is not None and r.kind == dialog, STORY_DIALOG_WAIT_SECONDS)
+        if not shown and reading.point is not None:
+            task.log_info("恢复主页：F2 没叫出「跳过对话」框，点右上角的跳过按钮。")
+            _click_1080(task, reading.point, "恢复主页：故事跳过按钮")  # 不用确认：下一行等跳过框
+            shown, found = _wait_story(task, vision, lambda r: r is not None and r.kind == dialog, STORY_DIALOG_WAIT_SECONDS)
+        if not shown:
+            return "left" if found is None else "stuck"
+        reading = found
+    task.log_info("恢复主页：故事的「跳过对话」框，按 Enter 确认跳过（Esc 只会取消）。")
+    send = getattr(task, "_send_game_key", None)
+    if callable(send):
+        send(ENTER_KEY_CODE, KEY_TAP_SECONDS)
+    closed, _found = _wait_story(task, vision, lambda r: r is None or r.kind != dialog, STORY_DIALOG_WAIT_SECONDS)
+    if not closed and reading.point is not None:
+        task.log_info("恢复主页：Enter 没关掉跳过框，点它的确认。")
+        _click_1080(task, reading.point, "恢复主页：跳过对话确认")  # 不用确认：下一行等故事结束
+    # About 1 s of black, then the page the story was opened from.
+    ended, _found = _wait_story(task, vision, lambda r: r is None, STORY_END_WAIT_SECONDS)
+    if ended:
+        task.log_info("恢复主页：故事跳过了，接着回主页。")
+        return "left"
+    return "stuck"
+
+
 def _recover_to_home(task, attempts: int) -> bool:
     vision = Vision(task)
     navigator = Navigator(task, vision)
@@ -464,6 +581,7 @@ def _recover_to_home(task, attempts: int) -> bool:
     house_presses = 0
     house_blind_pressed = False
     announcement_clears = 0
+    story_rounds = 0
     for attempt in range(1, attempts + 1):
         if _home_now(navigator):
             return True
@@ -477,6 +595,13 @@ def _recover_to_home(task, attempts: int) -> bool:
             task.log_warning(f"恢复主页：{task._recovery_why}。", notify=True)
             _keep_failure_picture(task, navigator)
             return False
+        if story_rounds < STORY_SKIP_ROUNDS:
+            # Before back / H / Esc, which a story ignores (its box's 取消 must
+            # not be taken for a dialog's way out either).
+            story = _leave_story(task, getattr(navigator, "vision", vision))
+            if story != "none":
+                story_rounds += 1
+                continue
         state = navigator.classify()
         task.info_set("恢复主页", f"第{attempt}次：{state.value}")
         if state == ScreenState.HOME:
@@ -515,6 +640,22 @@ def _recover_to_home(task, attempts: int) -> bool:
             task.log_info("恢复主页：画面在放剧情对话，按跳过。")
             continue
         outcome = _handle_dialog(task, vision)
+        if outcome in ("terms", "age"):
+            # Like the title screen: the login goes on once the player has
+            # agreed (or filled in the birth date), and a waiting 一键日常
+            # then carries on from here.
+            why = AGE_WHY if outcome == "age" else TERMS_WHY
+            done = "填好后" if outcome == "age" else "同意后"
+            task._recovery_saw_title = True
+            rearmed = _rearm_auto_login(task)
+            task._recovery_why = why
+            task.log_warning(
+                f"恢复主页：{why}。"
+                + (f"{done}自动登录会接着登录。" if rearmed else f"{done}请手动登录。"),
+                notify=True,
+            )
+            _keep_failure_picture(task, navigator)
+            return False
         if outcome == "title":
             # Clicking here does nothing useful; auto-login takes over.
             task._recovery_saw_title = True
@@ -705,8 +846,21 @@ def _recover_to_home(task, attempts: int) -> bool:
         task.log_warning(f"恢复主页：{task._recovery_why}。", notify=True)
         _keep_failure_picture(task, navigator)
         return False
-    if channel_seen:
-        task._recovery_why = "还在广场之类的场景里，画面上方的主页按钮没有出现，放开移动键、按 H 和 Esc 也没回到主页"
+    if channel_seen and house_presses:
+        # The house showed and was pressed, as were H and Esc: the game took
+        # none of them (player v0.5.33 2026-12-08, beside 洛兹 in the square:
+        # the stop line said the house had not shown, which sent the report
+        # the wrong way).  What Windows saw goes with it.
+        task._recovery_why = _with_windows_facts(
+            task,
+            f"还在广场之类的场景里，右上角主页按钮点了 {house_presses} 次、放开移动键、"
+            "按 H 和 Esc 都没回到主页，游戏对按键和点击都没反应",
+        )
+        task.log_warning(f"恢复主页：{task._recovery_why}。", notify=True)
+    elif channel_seen:
+        task._recovery_why = _with_windows_facts(
+            task, "还在广场之类的场景里，画面上方的主页按钮没有出现，放开移动键、按 H 和 Esc 也没回到主页"
+        )
         task.log_warning(f"恢复主页：{task._recovery_why}。", notify=True)
     elif navigator_gave_up or real_back_pressed:
         task._recovery_why = _with_windows_facts(

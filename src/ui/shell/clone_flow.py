@@ -33,6 +33,15 @@ logger = Logger.get_logger(__name__)
 
 # Ten minutes to type the password; a job older than that is dropped.
 WAIT_SECONDS = 600
+# After the viewer started the tool in the clone, how long until that tool
+# shows itself (its status file, or the job taken) before the player is told.
+# A cold start of ok-script and OCR in a fresh session takes well under a
+# minute; YES-BD2 #110 waited silently under 「工具正在桌面分身里跑」 while
+# nothing ran there.  Only a notice: the job still waits WAIT_SECONDS for a
+# slow tool (review 2026-12-05: cancelling at 120 s lost late starts).
+TOOL_OPEN_SECONDS = 120
+# The tool in the clone writes its status every second (_publish).
+STATUS_FRESH_SECONDS = 10
 
 
 class _Launch(QObject):
@@ -43,17 +52,30 @@ class _Launch(QObject):
         self.timer.timeout.connect(guarded("clone launch check", self._poll, self.timer.stop))
         self.window = None
         self.scheduled = False
+        # Set once the viewer reported 「started」: now waiting for the tool there.
+        self.started_wall = 0.0
+        self.tool_since: float | None = None
+        self.had_job = False
+        self.told_slow = False
 
     def start(self, window, scheduled: bool = False) -> None:
         self.window = window
         self.scheduled = scheduled
         self.started_at = time.monotonic()
+        # Wall clock, as the status file's 「at」: only a status written after
+        # this start is the new tool (an earlier clone's tool may have left one).
+        self.started_wall = time.time()
+        self.tool_since = None
+        self.told_slow = False
         self.timer.start(1000)
 
     def active(self) -> bool:
         return self.timer.isActive()
 
     def _poll(self) -> None:
+        if self.tool_since is not None:
+            self._wait_for_tool()
+            return
         result = clone_desktop.launch_result()
         waited = time.monotonic() - self.started_at
         if result is None:
@@ -62,15 +84,50 @@ class _Launch(QObject):
                 clone_desktop.clear_job()
                 self._scheduled_failed("桌面分身没有打开")
             return
-        self.timer.stop()
         if result.startswith(("started", "running")):
             # Leo (2026-10-03, 13:04): this tool stays open to show progress,
             # reports and settings while the one in the clone runs.
             message(self.window, "工具已经在分身里开始跑，这里可以看进度和报告")
-        else:
-            clone_desktop.clear_job()
-            message(self.window, launch_failure_text(result), error=True)
-            self._scheduled_failed(launch_failure_text(result))
+            # Started is not running: make sure the tool there really came up.
+            self.tool_since = time.monotonic()
+            self.had_job = clone_desktop.job_waiting(WAIT_SECONDS)
+            return
+        self.timer.stop()
+        clone_desktop.clear_job()
+        message(self.window, launch_failure_text(result), error=True)
+        self._scheduled_failed(launch_failure_text(result))
+
+    def _tool_alive(self) -> bool:
+        if clone_desktop.read_status(STATUS_FRESH_SECONDS, since=self.started_wall) is not None:
+            return True
+        # Taken: the job file is gone (its age does not matter here, an
+        # expired job is not a taken one).
+        return self.had_job and not clone_desktop.job_waiting(float("inf"))
+
+    def _wait_for_tool(self) -> None:
+        if self._tool_alive():
+            self.timer.stop()
+            logger.info("clone: the tool in the clone is up")
+            return
+        if not clone_desktop.viewer_running():
+            # Closed by the player before the tool came up: nothing to tell.
+            self.timer.stop()
+            return
+        now = time.monotonic()
+        if not self.told_slow and now - (self.tool_since or now) > TOOL_OPEN_SECONDS:
+            # A notice only: the job keeps waiting for a slow tool.
+            self.told_slow = True
+            logger.warning(f"clone: the tool in the clone is not up after {TOOL_OPEN_SECONDS} s, still waiting")
+            message(self.window, tool_slow_text())
+        if now - self.started_at <= WAIT_SECONDS:
+            return
+        # The job's own limit (take_job drops it after WAIT_SECONDS): now it is over.
+        self.timer.stop()
+        logger.warning(f"clone: the tool in the clone never came up, job dropped after {WAIT_SECONDS} s")
+        clone_desktop.clear_job()
+        why = tool_not_up_text()
+        message(self.window, why, error=True)
+        self._scheduled_failed(why)
 
     def _scheduled_failed(self, why: str) -> None:
         """定时启动 sent it: the 跑完通知 says why nothing ran, now."""
@@ -80,6 +137,23 @@ class _Launch(QObject):
         from src.ui.shell import schedule_ui
 
         schedule_ui.clone_failed(why)
+
+
+def tool_slow_text() -> str:
+    """The tool in the clone is slow to come up: the job still waits for it."""
+    return tf(
+        "分身里的工具 {seconds} 秒还没打开，会继续等它。一直没打开的话，请在分身里自己打开 YES-BD2；还是不行请把 {folder} 里的 viewer.log 传给我们",
+        seconds=str(TOOL_OPEN_SECONDS),
+        folder=str(clone_desktop.DATA_DIR),
+    )
+
+
+def tool_not_up_text() -> str:
+    """The tool in the clone never came up while the job could wait."""
+    return tf(
+        "分身里的工具一直没有打开，这次没有开始跑。请在分身里自己打开 YES-BD2 再按一次开始；还是不行请把 {folder} 里的 viewer.log 传给我们",
+        folder=str(clone_desktop.DATA_DIR),
+    )
 
 
 def launch_failure_text(result: str) -> str:
@@ -467,6 +541,11 @@ def run_pending_job_soon() -> None:
     global _job_timer, _startup_timer, _publish_timer, _live_timer
     if not clone_desktop.in_clone() or _job_timer is not None:
         return
+    # Proof for next time (YES-BD2 #110): how the viewer started this tool.
+    logger.info(
+        f"clone: tool up in the clone (Administrator={clone_desktop.is_admin()}, "
+        f"started with the clone flag={clone_desktop.launched_in_clone()})"
+    )
     # Also covers a tool that was already open in the clone when the button was pressed.
     _job_timer = QTimer()
     _job_timer.timeout.connect(guarded("clone job check", _run_pending_job))
@@ -535,15 +614,62 @@ def drop_waiting_job() -> bool:
 
 
 def _login_pending() -> bool:
-    try:
-        from src.tasks.trigger.AutoLoginTask import AutoLoginTask
-
-        login = data.executor().get_task_by_class(AutoLoginTask)
-    except Exception:
-        return False
+    login = _login_task()
     if login is None or not getattr(login, "_enabled", False):
         return False
     return not getattr(login, "_finished", False)
+
+
+def _login_task():
+    try:
+        from src.tasks.trigger.AutoLoginTask import AutoLoginTask
+
+        return data.executor().get_task_by_class(AutoLoginTask)
+    except Exception:
+        return None
+
+
+def _login_waits_on_terms() -> bool:
+    """The auto-login stands on the game's 使用条款 dialog, waiting for the
+    player to agree (it never presses there)."""
+    login = _login_task()
+    waits = getattr(login, "waiting_on_terms", None)
+    try:
+        return bool(callable(waits) and waits())
+    except Exception:
+        return False
+
+
+def terms_job_text(task_name: str) -> str:
+    """The clone job given up on the terms dialog: what the player reads."""
+    return tf(
+        "「{task}」没有开始：游戏停在「同意《棕色尘埃2》使用条款」的画面，等了 {minutes} 分钟没人同意。"
+        "这要你本人同意，工具不会替你按，也不会按 Esc（这个画面按 Esc 游戏会直接关掉）。"
+        "请在桌面分身里勾「全部同意」再按「开始游戏」，然后重新开始",
+        task=data.tr(task_name),
+        minutes=str(LOGIN_WAIT_SECONDS // 60),
+    )
+
+
+def _drop_job_on_terms(task) -> None:
+    """The job is not started on the terms dialog: say why (the tray notice
+    is shown outside too, clone notices) and end a 定时启动 run as failed."""
+    name = str(getattr(task, "name", "") or "")
+    why = terms_job_text(name)
+    logger.warning(f"clone job: {name} not started, the game waits on its terms dialog")
+    _started_job.clear()
+    try:
+        from src.utils import scheduled_start
+
+        scheduled_start.mark_run_pending(False)
+    except Exception:
+        pass
+    try:
+        from ok.core.events import communicate
+
+        communicate.notification.emit(why, data.tr(name) or None, True, True, "start", None, None)
+    except Exception as error:
+        logger.warning(f"clone job: the terms notice was not sent ({error})")
 
 
 def _run_pending_job() -> None:
@@ -560,6 +686,12 @@ def _run_pending_job() -> None:
         if waiting and time.time() < _waiting_job["until"]:
             return
         _waiting_job.clear()
+        if waiting and _login_waits_on_terms():
+            # Live 4K 桌面分身 2026-12-06: after the ten minutes 领取邮件
+            # started anyway, its way home pressed Esc on this dialog and the
+            # game closed.  Nothing runs on it; the player is told why.
+            _drop_job_on_terms(task)
+            return
     else:
         if not clone_desktop.JOB_FILE.exists():
             return
@@ -577,6 +709,7 @@ def _run_pending_job() -> None:
         _reload_settings()
         log_in_this_run()
         actions.rearm_login_for_closed_game()
+        actions.wake_login()
         # A batch waits for the login itself; a single task would start on the
         # title screen (live 2026-10-04: 跑图路线测试 failed 进入卡带失败).
         single = task.name not in (data.DAILY_BATCH, data.WEEKLY_BATCH)
@@ -648,8 +781,16 @@ def _check_started_job() -> bool:
     if not _started_job:
         return False
     task = _started_job["task"]
-    if data.busy() or data.waiting_for_login() or task in data.onetime_tasks() and task.enabled:
+    running = (
+        data.busy() or data.waiting_for_login() or task in data.onetime_tasks() and task.enabled
+    )
+    # A task that ran and ended between two checks (5 s) was never seen
+    # running: 回到主页 on the home screen takes about a second, and the tool
+    # here then said 「正在打开游戏」 for ten minutes (live 4K clone
+    # 2026-12-06 09:50).  ok stamps start_time when it picks the task up.
+    if running or _ran_since_started(task):
         _started_job["seen"] = True
+    if running:
         return False
     if _started_job["seen"]:
         _started_job.clear()  # it ran and ended
@@ -670,6 +811,15 @@ def _check_started_job() -> bool:
         task, None, _started_job["run_mode"], by_player=_started_job.get("by_player", True)
     )
     return True
+
+
+def _ran_since_started(task) -> bool:
+    """ok's executor stamps start_time when it picks the task up: a stamp
+    from after this start means it ran, even if it already ended."""
+    try:
+        return float(getattr(task, "start_time", 0) or 0) >= float(_started_job.get("at") or 0)
+    except (TypeError, ValueError):
+        return False
 
 
 def _open_game_only() -> None:
@@ -716,10 +866,6 @@ LIVE_WIDTH = 960
 LIVE_INTERVAL_MS = 250
 
 
-_fullscreen_tries: dict[int, list[float]] = {}
-FULLSCREEN_TRIES = 2
-
-
 def _game_window() -> int | None:
     import win32gui
 
@@ -750,48 +896,12 @@ def _is_game_process(hwnd) -> bool:
         return False
 
 
-def _make_game_fullscreen() -> None:
-    """In the clone, switch a windowed game to fullscreen (Alt+Enter), as Leo plays it.
-
-    Live 2026-10-03: windowed 1920x1080 on the 1920x1080 clone desktop put
-    the title bar off the top and the clone's taskbar over the bottom of the
-    game; fullscreen fills the clone exactly.  Twice per game window at most.
-    """
-    import ctypes
-
-    import win32con
-    import win32gui
-
-    hwnd = _game_window()
-    if hwnd is None:
-        return
-    if not win32gui.GetWindowLong(hwnd, win32con.GWL_STYLE) & win32con.WS_CAPTION:
-        return  # already fullscreen
-    _left, _top, width, _height = win32gui.GetClientRect(hwnd)
-    if width < 1280:
-        return  # the small start-up splash
-    tries = _fullscreen_tries.setdefault(hwnd, [])
-    if len(tries) >= FULLSCREEN_TRIES or (tries and time.time() - tries[-1] < 8):
-        return
-    tries.append(time.time())
-    from src.tasks.BaseBD2Task import _set_foreground_attached
-
-    try:
-        _set_foreground_attached(hwnd)
-    except Exception as exc:
-        logger.debug(f"clone: bring game to front failed: {exc}")
-    time.sleep(0.3)
-    if win32gui.GetForegroundWindow() != hwnd:
-        # Keys go to whatever is in front: never Alt+Enter another window.
-        # The next look tries again (FULLSCREEN_TRIES).
-        logger.info("clone: game not in front, Alt+Enter not sent")
-        return
-    keybd_event = ctypes.windll.user32.keybd_event
-    keybd_event(win32con.VK_MENU, 0, 0, 0)
-    keybd_event(win32con.VK_RETURN, 0, 0, 0)
-    keybd_event(win32con.VK_RETURN, 0, win32con.KEYEVENTF_KEYUP, 0)
-    keybd_event(win32con.VK_MENU, 0, win32con.KEYEVENTF_KEYUP, 0)
-    logger.info("clone: game was windowed, sent Alt+Enter for fullscreen")
+# No Alt+Enter in the clone any more (player 2026-12-05: 「怎么会把我游戏搞全屏，
+# 怎么设置都换不回来窗口化」): it changed the game's own 画面模式, put it back
+# to fullscreen after the player chose 窗口模式, and the game most likely keeps
+# it on the normal desktop too (the clone signs in as the same Windows user).  A windowed game that does not fit the clone's screen is laid
+# over it only while a run goes, and given back after
+# (game_size.cover_clone_screen).
 
 
 _play_games_check = {"at": 0.0}
@@ -819,20 +929,34 @@ def _close_remote_tools() -> None:
     if time.time() - _remote_tool_check["at"] < 5:
         return
     _remote_tool_check["at"] = time.time()
-    closed = clone_desktop.close_remote_tools()
+    left: list[str] = []
+    closed = clone_desktop.close_remote_tools(left)
     if closed:
         logger.info(
             f"clone: closed remote-control programs started in the clone {closed},"
             " so remote control stays on the real desktop"
         )
+    if left:
+        # YES-BD2 #116: its service keeps starting it here; closing it again
+        # would only take the PC offline for remote control.
+        logger.warning(
+            f"clone: remote-control program {left} came back in the clone"
+            f" {clone_desktop.REMOTE_RESPAWN_TIMES} times after being closed;"
+            " left open from now on (its service only runs it in the newest sign-in)"
+        )
+        remember_notice(remote_tool_left_text(left[0]), t("桌面分身"), False, True)
+
+
+def remote_tool_left_text(program: str) -> str:
+    """The remote tool's service keeps putting it in the clone (YES-BD2 #116)."""
+    return tf(
+        "远控软件（{program}）的服务一直把它开在分身里，关掉它这台电脑就会显示离线，所以分身开着时不再关它，这期间远控看到的会是分身画面。想远控主桌面：先关掉桌面分身，再重新打开远控软件（或重启它的服务）",
+        program=program,
+    )
 
 
 def _publish() -> None:
     """In the clone: write the run state and a small game picture for the tool outside."""
-    try:
-        _make_game_fullscreen()
-    except Exception as exc:
-        logger.debug(f"clone fullscreen check failed: {exc}")
     try:
         _close_play_games_error()
     except Exception as exc:

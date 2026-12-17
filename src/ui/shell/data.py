@@ -51,6 +51,7 @@ CHILD_META = {
     "领取活动奖励": ("活动奖励", "star", "claim"),
     "制作装备": ("制作装备", "hammer", "week"),
     "末日之书": ("末日之书", "book-open", "week"),
+    "偷窃": ("偷窃", "hand", "week"),
     "领取人气投票": ("人气投票", "heart", "claim"),
 }
 # Task display name -> (icon, kind) for tasks outside the batches.
@@ -218,6 +219,16 @@ def batch_children(batch) -> list[Child]:
             )
         )
     return children
+
+
+def in_week_box(child) -> bool:
+    """Shown among the 周常 (本周任务), not today's: every 周常 except 偷窃,
+    whose card sits right behind 每周跑图 among today's (Leo 2026-12-07
+    「偷竊應該也做成小卡片排在跑圖後面」); it is still done once a week.
+    The home board and the run-confirm window group the same way."""
+    from src.tasks.DailyBatchTask import STEAL_CHILD_KEY
+
+    return bool(child.weekly) and child.key != STEAL_CHILD_KEY
 
 
 def batch_cards(batch) -> list[Child]:

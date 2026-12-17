@@ -1400,6 +1400,21 @@ def read_dialog_title(frame: np.ndarray, ocr: Ocr) -> str:
 # TURN digits: the crop is scaled to its 4K size before thresholding (the
 # reader was tuned there: 54/54 at 1080p/2K/4K).
 _TURN_WORK_SIZE = (240, 140)
+TURN_LETTER_MIN = 0.5  # a letter of TURN, as a share of the digits' height
+TURN_LETTERS_NEEDED = 3  # letters of TURN seen left of the digits when the dot is lost
+# YES-BD2 issue #121 (player 2026-12-11, v0.5.39, 1920x1080 fullscreen in
+# 桌面分身): TURN 1 was read as 11 and TURN 3 as 31, so 塔洛斯 stage 5 stopped
+# 「存档里没有第 11 回合」 and stage 6 played turn 11's all-attack plan on
+# turn 1.  Right of the digits the crop holds the edge of the dark TURN pill
+# (x 195 of the 240 px work crop) and the left rim of the light BATTLE pill
+# (x 225); both are thin upright lines that, on a slightly brighter or
+# sharper capture (x1.05 brightness, gamma 0.9, light sharpening), grow as
+# tall as the digits and passed for a narrow 「1」.  The digits never reach
+# past x 170 (「TURN. 15」), so only what lies left of the pill's edge is
+# read, and a blob thinner than the thinnest glyph (「1」 is 0.24 as wide as
+# tall, the lines 0.03-0.15) is no glyph either.
+TURN_PILL_EDGE = 186  # work-crop x; every glyph of 「TURN. N」 ends left of it
+TURN_GLYPH_MIN_WIDTH = 0.12
 
 
 def _turn_glyphs(frame: np.ndarray) -> tuple[np.ndarray, list[tuple[int, int, int, int]]]:
@@ -1418,6 +1433,8 @@ def _turn_glyphs(frame: np.ndarray) -> tuple[np.ndarray, list[tuple[int, int, in
         and stats[index][1] > 0
         and stats[index][0] + stats[index][2] < width
         and stats[index][1] + stats[index][3] < height
+        and stats[index][0] + stats[index][2] <= TURN_PILL_EDGE
+        and stats[index][2] >= stats[index][3] * TURN_GLYPH_MIN_WIDTH
     ]
     if not blobs:
         return white, []
@@ -1434,9 +1451,19 @@ def _turn_glyphs(frame: np.ndarray) -> tuple[np.ndarray, list[tuple[int, int, in
         and min(blob[2], blob[3]) >= 2
         and 0.5 <= blob[2] / blob[3] <= 2.0
     ]
-    if not dots:
-        return white, []
-    dot_x = max(dot[0] for dot in dots)
+    if dots:
+        dot_x = max(dot[0] for dot in dots)
+    else:
+        # The dot is a few pixels: at window sizes other than 1080p/2K/4K
+        # (a player's 1980x1113 window, 2026-12-07) it can blur below the
+        # white cut and TURN was never read.  Then the word itself marks
+        # where the number starts: TURN's letters are shorter than the
+        # digits (about 0.65 of their height); at least three of them must
+        # stand left of the digits, or nothing is read.
+        letters = [blob for blob in blobs if tall * TURN_LETTER_MIN <= blob[3] <= tall * 0.8]
+        if len(letters) < TURN_LETTERS_NEEDED:
+            return white, []
+        dot_x = max(letter[0] for letter in letters)
     digits = sorted(blob for blob in blobs if blob[0] > dot_x and blob[3] > tall * 0.8)
     return white, digits
 

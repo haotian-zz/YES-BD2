@@ -479,6 +479,33 @@ FIELD_EXTRA_KEYCAP_TEMPLATES = (
     ),
 )
 FIELD_ALL_KEYCAP_TEMPLATES = FIELD_KEYCAP_TEMPLATES + FIELD_EXTRA_KEYCAP_TEMPLATES
+# An NPC talk (对话) over the field: top right 「F1 记录 / F2 跳过 / F3 自动」
+# caps over the scene, every field key cap hidden.  Esc does not close it,
+# F2 (跳过) does (2K 桌面分身 繁中 2026-12-08, diag/steal-ch5-1208 T3/T4b:
+# Esc ×2 left it up, F2 went back to the NPC's panel, Esc to the field).
+# The caps are opaque white boxes, cut 1:1 from that 1080p frame; the
+# F1/F2 of 丝路商团商人's 对话/商店 balloons sit bottom right, outside the
+# ROI.  Both F2 and F3 must pass.
+TALK_DIALOG_CAP_TEMPLATES = (
+    TemplateSpec(
+        "对话跳过F2",
+        "field/talk_dialog_F2.png",
+        0.80,
+        relative_roi=(1590 / 1920, 80 / 1080, 1690 / 1920, 132 / 1080),
+        min_pixel_score=0.75,
+        minimum_safe_threshold=0.80,
+    ),
+    TemplateSpec(
+        "对话自动F3",
+        "field/talk_dialog_F3.png",
+        0.80,
+        relative_roi=(1710 / 1920, 80 / 1080, 1810 / 1920, 132 / 1080),
+        min_pixel_score=0.75,
+        minimum_safe_threshold=0.80,
+    ),
+)
+TALK_DIALOG_SKIP_KEY = "f2"
+TALK_DIALOG_SKIP_PRESSES = 2
 FIELD_KEYCAP_H_NAME = "箱庭按键H"
 SANDBOX_MINIMAP_TEMPLATE_NAME = SANDBOX_TEMPLATES[0].name
 # How many of the four caps prove the field (C and H both, as before, or
@@ -583,6 +610,16 @@ TRADE_MERCHANT_TALENTS_REGION = reference_rect_to_relative_roi(
     TRADE_MERCHANT_TALENTS_REFERENCE_ROI,
     FHD_1080,
 )
+# The menu's own keycaps F1 (对话) / F2 (商店) under its two round buttons at
+# the bottom right.  An account with no talent character (no 席比雅) has no
+# 天赋技能 cards at all (player v0.5.39 2560x1440 2026-12-12): the keycaps are
+# the menu's second cue then (real OCR on that frame: 「F1 F2」, on the 4K
+# 1080 menu 「FI F2」, scaled down 「FI Fa」).
+TRADE_MERCHANT_KEYCAPS_REFERENCE_ROI = (1530, 860, 280, 90)
+TRADE_MERCHANT_KEYCAPS_REGION = reference_rect_to_relative_roi(
+    TRADE_MERCHANT_KEYCAPS_REFERENCE_ROI,
+    FHD_1080,
+)
 # The merchant is found by the name on his interaction prompt ("F 无聊收集狂
 # 大叔"), which only shows while the character stands next to him; its
 # position moves with the camera (live: (1153,321), (1008,397) at 1080p).
@@ -597,14 +634,27 @@ MERCHANT_PROMPT_FAILURE_MESSAGE = "未识别到商人（洛兹／无聊收集狂
 # Navigation toast when the destination is the area the character is in,
 # e.g. choosing 商店 while already inside the shop room.
 MERCHANT_NAV_UNREACHABLE_KEYWORD = "无法移动"
+# Any one of them; the 繁中 client writes 「現在無法移動的區域」.
+MERCHANT_NAV_UNREACHABLE_KEYWORDS = (MERCHANT_NAV_UNREACHABLE_KEYWORD, "無法移動")
+# The toast comes 1-4 s after the 立即前往 dialog's 确认 (4K clone 2026-12-07).
+MERCHANT_NAV_TOAST_AFTER_CONFIRM_SECONDS = 4.0
+# 梦幻广场: a step of 0.6 s or more out of 洛兹's shop area, then 立即前往,
+# walked to him every time (4K clone 2026-12-07); 0.3 s stayed inside.  S
+# first (his stall is the square's north-west corner), then D.
+SQUARE_STEP_OUT_KEYS = ("s", "d")
+SQUARE_STEP_OUT_SECONDS = 1.0
+# His menu (砍价) after the talk key F: up within ~1-2 s when in reach.
+SQUARE_TALK_MENU_SECONDS = 4.0
 MERCHANT_NAV_TOAST_OCR_ROI = (430, 115, 420, 100)
 # Titles of the optional travel confirmation ("不再显示" can hide it).
 MERCHANT_TRAVEL_DIALOG_KEYWORDS = ("立即前往", "自动移动")
 MERCHANT_TRAVEL_DIALOG_OCR_ROI = (400, 260, 480, 140)
 MERCHANT_NAV_OUTCOME_TIMEOUT = 4.0
-# 前往确认: the dialog must go after 确认; pressed at most this many times.
-MERCHANT_TRAVEL_CONFIRM_PRESSES = 3
-MERCHANT_TRAVEL_CONFIRM_RECHECK_SECONDS = 2.0
+# After 确认: the dialog seen on this many looks in a row (~0.5 s apart; it
+# fades in 0.8 s after_sleep) is a lost press, and 确认 is pressed again,
+# up to TRAVEL_CONFIRM_PRESSES presses in all (player v0.5.39 2026-12-13).
+TRAVEL_DIALOG_STILL_LOOKS = 2
+TRAVEL_CONFIRM_PRESSES = 2
 # Walks may take this long while the screen moves; a still screen ends the
 # wait after STUCK_SECONDS (Leo 2026-10-14 「頂多等8秒到10秒」).
 MERCHANT_ARRIVAL_TIMEOUT = 40.0
@@ -677,6 +727,10 @@ MERCHANT_NAV_GUIDE_REFERENCE_POINT = (288 * 1280 / 1920, 112 * 720 / 1080)
 # 参考系，由 vision.reference_roi / match 统一缩放（代码质量阶段 B-1 补注）。
 MERCHANT_NAV_MENU_OCR_ROI = (220, 40, 360, 340)
 MERCHANT_NAV_CONFIRM_OCR_ROI = (620, 350, 230, 240)
+# 取消 sits left of 确认 (720p x ~540 vs ~700): the 确认 box above never held
+# it, so a dialog to be cancelled stayed up (2K 桌面分身 2026-12-15, #810 T4).
+# Both buttons and 「不再显示」 fit here; the 取消 pattern is exact.
+MERCHANT_NAV_CANCEL_OCR_ROI = (440, 350, 440, 240)
 MERCHANT_NAV_GUIDE_TIMEOUT = 3.0
 MERCHANT_NAV_MENU_OCR_TIMEOUT = 6.0
 MERCHANT_NAV_MENU_OCR_INTERVAL = 0.5
@@ -898,6 +952,12 @@ HAND_TEMPLATE = TemplateSpec(
     min_pixel_score=0.90,
     minimum_safe_threshold=0.95,
     min_zncc_score=0.85,
+    # 画面整体变暗或变亮时像素分会掉到门槛下：形状对了再按亮度对齐比一次。
+    # 4K 简中桌面分身 2026-12-05：站在传送阵上 0.984/0.929/0.883，同一张画面
+    # 暗 10% 或亮 10% 手势就认不到（繁中 Leo 帧暗 15%、亮 20% 认不到），每张图
+    # 都在传送阵上等 45 秒、再经艾琳绕回来（玩家「每张图进去吸完第一面就在传送阵
+    # 卡半天，一直艾琳→传送阵」）。10-12 的亮度根治只测了变亮，没测变暗。
+    brightness_tolerant=True,
 )
 SANDBOX_TELEPORT_SKILL_TEMPLATE = TemplateSpec(
     "箱庭5号传送阵技能",
@@ -962,6 +1022,28 @@ SANDBOX_CONFIRM_ACTION_TEMPLATES = (
 SANDBOX_MAP_TELEPORT_MIN_PIXEL = 0.90
 SANDBOX_MAP_TELEPORT_GLYPH_RADIUS = 12.5 / 40  # of the icon width
 SANDBOX_MAP_TELEPORT_MIN_GLYPH = 0.70
+# The character one step beside the circle, outside its ring (no hand on the
+# field): the own marker on the area map covers part of the icon and the whole
+# glyph falls to 0.52-0.54 (2K clone 繁中 2026-12-08, diag/circle-menu-1208
+# x1x2), so no circle was found and the run went to 狩猎场 (+30 s).  The half
+# of the glyph the marker leaves still matches 0.83-0.90 (S top 0.90, W bottom
+# 0.83, D left 0.83; other round icons 0.52 at most, and no icon on the 287
+# 16:9 fixture frames reaches 0.60 on a half).  A press on that uncovered edge
+# opened the 魔法阵 menu each time (S (513,596), W (513,630), D (497,613), icon
+# centre (513,613)); a press on the marker opens nothing.  Covered past one
+# half (right only 0.66, all 0.54) is still no circle.  The marker takes
+# presses a little past its drawing: live 7bb2c80, 17 px off centre (0.34)
+# opened the menu 1 time in 10 at S and never on the diagonal; 2 px further
+# 2/2, the icon's rim (22 px, (513,591)) 3/3.  So the press goes to the rim.
+SANDBOX_MAP_TELEPORT_MIN_HALF_GLYPH = 0.78
+SANDBOX_MAP_TELEPORT_HALF_PRESS_SHIFT = 0.44  # of the icon width, off centre (its rim)
+# A marker over a smaller part (live e5ae77b, one step S / diagonal SE): the
+# whole glyph still passes (0.78, 0.73) and the centre press, 6 px from the
+# marker, opened nothing twice → 狩猎场.  Its halves differ: S top 0.91 vs
+# bottom 0.63, SE top/left 0.90 vs bottom/right 0.58.  An uncovered circle's
+# halves differ by 0.03 at most (11 frames: fixtures + 2K clone), covered ones
+# by 0.15 or more.  That axis then moves the press to the far rim.
+SANDBOX_MAP_TELEPORT_MARKER_ASYMMETRY = 0.12
 # The circle seen on the field itself (field_circle).  One click walks
 # there when the player moves by clicking.  The screen not moving for this
 # long after the click means keyboard movement (or, after it moved, that the
@@ -1097,6 +1179,31 @@ TELEPORT_MAP_TELEPORT_CIRCLE_TEMPLATE = TemplateSpec(
     min_zncc_score=0.85,
 )
 TELEPORT_MAP_TELEPORT_CIRCLE_TEMPLATES = (TELEPORT_MAP_TELEPORT_CIRCLE_TEMPLATE,)
+# An activated circle on the teleport page whose pixel score fell under the
+# template's 0.90 still counts when its gold ring is seen (player via Leo
+# 2026-12-05, 简中 1080p 桌面分身: 角色卡2 「废墟地道（前段）的传送页上没有可用
+# 的传送阵」 though the player says every circle is open; his page picture
+# shows the gold ring there, gold share 0.21, an unopened page 0.00).  Live
+# 4K clone 12-05: that circle passed at pixel 0.916 only, and the same frame
+# 10-15 % darker or brighter fell to 0.885-0.896 (shape scores unchanged).
+# The pixel score is an absolute difference: a dimmer or brighter screen, or
+# the blurred field behind the page, lowers it while the shape still matches.
+# Grey unopened circles have no gold ring (0.00), so they stay refused.
+TELEPORT_CIRCLE_GOLD_MIN_PIXEL = 0.80
+# Gold ring: share of gold pixels (OpenCV HSV hue 12-35, saturation >= 70,
+# value >= 110) on the ring 15-32 px from the centre at 1080p.  Activated
+# circles on the fixtures 0.13-0.39 (a player's dark ch19 page the lowest);
+# an unopened page's best spot 0.00.
+TELEPORT_CIRCLE_GOLD_RING_RADII = (15, 32)
+TELEPORT_CIRCLE_GOLD_HUE = (12, 35)
+TELEPORT_CIRCLE_GOLD_MIN_SATURATION = 70
+TELEPORT_CIRCLE_GOLD_MIN_VALUE = 110
+TELEPORT_CIRCLE_GOLD_MIN_SHARE = 0.05
+# 传送页第一张图没认到可用传送阵时，再隔一小段看几张才判「没有可用的传送阵」：
+# 那个判断会让整张卡这周跳过（不回艾琳重来、最后补跑也跳过），只凭一张画面
+# 太冒险，例如刚好截在传送页淡入的一瞬间（审查 2026-12-06）。
+TELEPORT_CIRCLE_RECHECK_FRAMES = 2
+TELEPORT_CIRCLE_RECHECK_GAP_SECONDS = 0.4
 TELEPORT_MAP_SKILL_TEMPLATE = TemplateSpec(
     "传送阵地图传送技能",
     "image/green/TpSkillMapGE.png",

@@ -130,6 +130,10 @@ class DarkPageIsNotLoadingTest(unittest.TestCase):
         self.assertFalse(navigator._wait_for_loading_screen(0.2))
 
 
+# A grace long enough that only the frames decide (see the tests below).
+_FRAMES_NOT_SECONDS = 120.0
+
+
 class TeleportThatNeverStartedTest(unittest.TestCase):
     def _press(self, navigator):
         teleport = MatchResult(0.99, (1062, 338), (40, 40), pixel_score=0.98)
@@ -180,7 +184,10 @@ class TeleportThatNeverStartedTest(unittest.TestCase):
         page = _read(PLAYER_PAGE)
         black = np.full((1080, 1920, 3), 6, np.uint8)
         navigator = _navigator([page] * 40 + [black])
-        with self._patched(grace=10.0):
+        # The grace is a wall-clock limit while these 40 looks are counted
+        # frames: the Windows Build runner took 10.8 s for them (v0.5.40
+        # Build failed at grace 10).  The wait ends at the 41st frame anyway.
+        with self._patched(grace=_FRAMES_NOT_SECONDS):
             self.assertTrue(self._press(navigator))
         self.assertEqual(2, len(navigator.clicks))
         self.assertTrue(navigator._teleport_loading_seen)
@@ -189,7 +196,7 @@ class TeleportThatNeverStartedTest(unittest.TestCase):
         # No black screen at all: started, and the area map confirms after.
         page = _read(PLAYER_PAGE)
         navigator = _navigator([page] * 40 + [_read("map_trade/ch14_town_field_leo_tw.jpg")])
-        with self._patched(grace=10.0):
+        with self._patched(grace=_FRAMES_NOT_SECONDS):
             self.assertTrue(self._press(navigator))
         self.assertFalse(navigator._teleport_loading_seen)
 
@@ -217,6 +224,9 @@ class TeleportThatNeverStartedTest(unittest.TestCase):
         for here, arrived in ((target.key, True), (card.targets[1].key, False)):
             with self.subTest(here=here):
                 navigator = _navigator([_read(PLAYER_PAGE)])
+                # The marker hides the circle on every look, the page's
+                # re-checks too (this picture itself shows the circle).
+                navigator._teleport_map_teleports = lambda _frame: ()
                 closed = []
                 navigator._close_confirmed_map_page = lambda modes, closed=closed, **_k: (
                     closed.append(modes) or NavigationResult(True, ScreenState.SANDBOX, "关了")

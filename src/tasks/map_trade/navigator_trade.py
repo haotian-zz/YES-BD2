@@ -5,7 +5,11 @@ from time import monotonic
 
 from ok.task.exceptions import FinishedException, TaskDisabledException
 
-from src.tasks.BaseBD2Task import CARTRIDGE_RECENT_ENTRY_POINT
+from src.tasks.BaseBD2Task import (
+    CARTRIDGE_RECENT_ENTRY_POINT,
+    QUICK_SWITCH_HOME_LOOK_SECONDS,
+    RECENT_CARTRIDGE_BUSY,
+)
 from src.tasks.map_trade.models import (
     MAP_TRADE_REFERENCE,
     MERCHANT_CARD_ID,
@@ -37,24 +41,29 @@ from src.tasks.map_trade.navigator_constants import (
     MERCHANT_ARRIVAL_TIMEOUT,
     MERCHANT_MENU_RECHECK_SECONDS,
     MERCHANT_MENU_REPRESSES,
+    MERCHANT_NAV_CANCEL_OCR_ROI,
     MERCHANT_NAV_CONFIRM_OCR_ROI,
     MERCHANT_NAV_LANDMARK_TIMEOUT,
     MERCHANT_NAV_MENU_OCR_INTERVAL,
     MERCHANT_NAV_MENU_OCR_ROI,
     MERCHANT_NAV_MENU_OCR_TIMEOUT,
     MERCHANT_NAV_OUTCOME_TIMEOUT,
+    MERCHANT_NAV_TOAST_AFTER_CONFIRM_SECONDS,
     MERCHANT_NAV_TOAST_OCR_ROI,
-    MERCHANT_NAV_UNREACHABLE_KEYWORD,
+    MERCHANT_NAV_UNREACHABLE_KEYWORDS,
     MERCHANT_PROMPT_FAILURE_MESSAGE,
     MERCHANT_PROMPT_OCR_ROI,
     MERCHANT_PROMPT_PATTERN,
     MERCHANT_QUICK_ARRIVAL_TIMEOUT,
     MERCHANT_SHOP_KEY,
     MERCHANT_TALK_KEY,
-    MERCHANT_TRAVEL_CONFIRM_PRESSES,
-    MERCHANT_TRAVEL_CONFIRM_RECHECK_SECONDS,
     MERCHANT_TRAVEL_DIALOG_KEYWORDS,
+    TRAVEL_CONFIRM_PRESSES,
+    TRAVEL_DIALOG_STILL_LOOKS,
     MERCHANT_TRAVEL_DIALOG_OCR_ROI,
+    SQUARE_STEP_OUT_KEYS,
+    SQUARE_STEP_OUT_SECONDS,
+    SQUARE_TALK_MENU_SECONDS,
     MINIMAP_CENTER_REFERENCE,
     PLAIN_SHOP_OPTION_TIMEOUT,
     Q_SP6_BARGAIN_CLICK_DELAY,
@@ -95,12 +104,14 @@ from src.tasks.map_trade.vision import normalize_text
 from src.utils.cartridge_quick_switch import FIXED_CARTRIDGE_SLOT_PRE_CLICK_DELAY_SECONDS
 from src.utils.fantasia_square import (
     SQUARE_CARTRIDGE_SLOT_POINT,
+    recent_card_is_square,
     square_card_point,
     square_shown,
 )
 from src.utils.field_followers import dismiss_once_per_run
 from src.utils.press_confirm import wait_for
 from src.utils.press_next import Next, per_frame, press_next
+from src.utils.settle import SETTLE_POLL_SECONDS, ReadWhenMoved, settle_pause, wait_settled
 from src.utils.frozen_screen import FrozenScreen
 from src.utils.screen_unchanged import screen_changed, small_screen
 from src.utils.wait_limits import STUCK_SECONDS, HeldFor, is_loading_dark, ProgressWait, StillTimer, scene_at_press
@@ -121,6 +132,18 @@ BARGAIN_UPGRADE_MESSAGE = "砍价技能可以升星了，请先在游戏里手�
 # resources); today's popup only shows the field currency icon and its cost.
 BARGAIN_PAID_WORDS = ("钻石", "付费", "鸡尾酒")
 BARGAIN_PAID_MESSAGE = "砍价弹窗提到付费货币，为了不花钱没有按砍价"
+# 砍价 is a talent card of 席比雅 (Leo 2026-12-12 「原因就是他沒有席比雅」
+# 「你要做的就是跟玩家說要有席比雅」): with no 席比雅 the merchant's menu has
+# only 对话/商店.  买 is skipped with this line (as for the star-up, user
+# 2026-09-28: never buy at full price), 料理/卖 go on.
+NO_BARGAIN_TALENT_MESSAGE = (
+    "商人菜单里没有「砍价」（左下角没有砍价天赋卡）：要有角色「席比雅」才能砍价买东西，"
+    "请先在游戏里拿到席比雅。"
+)
+# His menu (bubbles + F1/F2) read this often with no 砍价, MERCHANT_MENU_RECHECK_SECONDS
+# apart: the cards come up before the bubbles (live 2026-09-27), so this is
+# no slow card.
+NO_BARGAIN_MENU_READS = 3
 # 循环砍价 trains the skill up to 传说 (Leo 2026-10-11: the best buying
 # discount comes at 传说); once the 砍价 card reads 传说 it stops pressing.
 BARGAIN_LEGEND_RANK = "传说"
@@ -144,6 +167,14 @@ SQUARE_ICON_GRACE_SECONDS = 3.0
 # A dropped 广场 card press: the unchanged page after this long is pressed again.
 SQUARE_CARD_REPRESS_SECONDS = 2.5
 SQUARE_CARD_REPRESSES = 2
+# Leo 2026-12-12 「看到下一個畫面後 在等待0.1~0.3秒 再走」: the 生活玩法 row is
+# looked at until the square card stood still on two looks (src/utils/settle.py),
+# for as long as the old fixed 0.8 s plus its 1.0 s second look.
+SQUARE_CARD_LOOK_SECONDS = FIXED_CARTRIDGE_SLOT_PRE_CLICK_DELAY_SECONDS + 1.0
+# The selection page counts as left after this many looks in a row without it.
+SQUARE_PAGE_GONE_LOOKS = 2
+# The fixed sleep after the menu's 商店 press, now part of the shop-page wait.
+PLAIN_SHOP_PRESS_SECONDS = 1.0
 SHOP_ENTRY_STAGE = "进入商店"
 
 
@@ -189,15 +220,25 @@ class TradeNavigationMixin:
         self.task.sleep(Q_SP6_BARGAIN_RECHECK_DELAY)
         self._status("当前阶段", SHOP_ENTRY_STAGE)
         self._status("导航状态", "确认砍价入口")
+        self.menu_without_bargain = False
         if not self._confirm_merchant_menu():
-            return NavigationResult(False, self.classify(), "商店页面未识别到砍价入口")
+            if not self.menu_without_bargain:
+                return NavigationResult(False, self.classify(), "商店页面未识别到砍价入口")
+            if bargain:
+                # No 席比雅: nothing to bargain with.  Close his menu so 料理
+                # starts on the field (Esc only cancels).
+                self.close_merchant_menu()
+                return NavigationResult(False, self.classify(), NO_BARGAIN_TALENT_MESSAGE)
+            # 卖 needs no 砍价: his menu is open, its 商店 is pressed below.
         # The plain shop never asks 是否关闭折扣商店; remember so leaving it
         # does not wait for that dialog.
         self.shop_bargained = bargain
         if not bargain:
             if not self._click_plain_shop_option():  # 不用确认：下面等商店页时 reclick_plain_option 会再点
                 return NavigationResult(False, self.classify(), "商人菜单未找到「商店」选项")
-            if not self._wait_for_bargain_shop_confirmation(reclick_plain_option=True):
+            if not self._wait_for_bargain_shop_confirmation(
+                reclick_plain_option=True, press_wait=PLAIN_SHOP_PRESS_SECONDS
+            ):
                 return NavigationResult(False, self.classify(), "进入商店后未通过OCR确认商店页面")
             return NavigationResult(True, ScreenState.SHOP, "已进入商店（未砍价）")
         return self.bargain_in_menu(refuse_paid=refuse_paid, stop_at_legend=stop_at_legend)
@@ -208,7 +249,11 @@ class TradeNavigationMixin:
         """From the open merchant menu: press 砍价, confirm, reach the discount shop."""
 
         self.shop_bargained = True
-        self.task.sleep(Q_SP6_BARGAIN_CLICK_DELAY)
+        # The talent cards slide in: the 砍价 card is pressed once it stood
+        # still on two looks, then 0.1-0.3 s (was a fixed 1.5 s; Leo
+        # 2026-12-12 「看到下一個畫面後 在等待0.1~0.3秒 再走」).  Not settled
+        # by then: pressed as before, its tip wait re-presses a dropped press.
+        self._bargain_card_settled()
         if stop_at_legend and self._bargain_card_is_legend():
             return NavigationResult(False, ScreenState.MERCHANT_DIALOG, BARGAIN_LEGEND_MESSAGE)
         self.task.operate_click(*BARGAIN_POINT, after_sleep=0.0)
@@ -232,6 +277,20 @@ class TradeNavigationMixin:
                 "砍价确认后未通过OCR确认商店页面",
             )
         return NavigationResult(True, ScreenState.SHOP, "已通过OCR确认商店页面")
+
+    def _bargain_card_settled(self) -> bool:
+        """The menu's 砍价 card read on two still looks (then 0.1-0.3 s),
+        looked for as long as the old fixed Q_SP6_BARGAIN_CLICK_DELAY plus a
+        look."""
+        return bool(
+            wait_settled(
+                self.vision.capture,
+                lambda frame: self._ocr_keywords_in_frame(frame, ("砍价",), "砍价入口")[0],
+                Q_SP6_BARGAIN_CLICK_DELAY + SETTLE_POLL_SECONDS,
+                sleep=self.task.sleep,
+                clock=monotonic,
+            )
+        )
 
     def _bargain_card_is_legend(self) -> bool:
         """The 砍价 talent card shows 传说 under it (any of two reads)."""
@@ -290,12 +349,25 @@ class TradeNavigationMixin:
             after_sleep=0.0,
             interval=interval,
         ):
-            if getattr(self, "_merchant_prompt_unread", False) and self.task.tap_key(
-                MERCHANT_TALK_KEY, after_sleep=0.0
+            if getattr(self, "_merchant_prompt_unread", False) and self._merchant_menu_in_frame(
+                self.vision.capture()
             ):
-                # 砍价 read next (_confirm_merchant_menu) proves the menu opened.
-                self._status("商店进入", f"商人互动按钮读不到，已按 {MERCHANT_TALK_KEY} 键")
+                # The F check in the square left his menu open: F again
+                # would not open it.
+                self._status("商店进入", "商人菜单已经开着")
                 return True
+            if getattr(self, "_merchant_prompt_unread", False):
+                # An earlier trip ended with his name unread.  F counts only
+                # when his menu shows: Leo's 4K 2026-12-07 18:00:55, the retry
+                # after a failed 买 kept the last round's flag, pressed F a
+                # step away from 洛兹 without walking, waited 10 s on a menu
+                # that never came and failed 买 again.  No menu: the flag is
+                # dropped and the caller walks to him (go_to_trade_merchant).
+                if self._talk_key_reaches_roz("商人名字读不到（上次是按 F 和他说话的）"):
+                    self._status("商店进入", f"商人互动按钮读不到，按 {MERCHANT_TALK_KEY} 键打开了菜单")
+                    return True
+                self._merchant_prompt_unread = False
+                self.task.log_info(f"跑商：按 {MERCHANT_TALK_KEY} 键没打开商人菜单，重新去找商人。")
             if log_timeout:
                 self.task.log_warning(f"跑商：{MERCHANT_PROMPT_FAILURE_MESSAGE}。")
             return False
@@ -360,7 +432,9 @@ class TradeNavigationMixin:
             center = self._plain_shop_option_center(frame)
             if center is not None:
                 self._status("商店进入", "点击「商店」（卖东西不砍价）")
-                self.vision.click_client(center, frame.shape, after_sleep=1.0)
+                # No fixed 1 s: the shop wait looks until the page stood
+                # still (PLAIN_SHOP_PRESS_SECONDS longer, as before).
+                self.vision.click_client(center, frame.shape, after_sleep=0.0)  # 不用确认：下面等商店页，菜单还在会补点
                 return True
             if monotonic() >= end_at:
                 break
@@ -392,22 +466,35 @@ class TradeNavigationMixin:
 
         end_at = monotonic() + Q_SP6_BARGAIN_OCR_TIMEOUT
         presses = 0
+        bare_reads = 0
         while True:
-            matched, _text = self._ocr_keywords_in_frame(
-                self.vision.capture(), ("砍价",), "砍价入口"
-            )
+            frame = self.vision.capture()
+            matched, _text = self._ocr_keywords_in_frame(frame, ("砍价",), "砍价入口")
             if matched:
                 return True
+            # His menu up with no 砍价 card: no 席比雅 (player v0.5.39
+            # 2026-12-12: 「未打开对话/商店菜单」 logged over the open menu, then
+            # home and back again).  It is not pressed again (the prompt is
+            # gone under it); a few reads decide.
+            bare_reads = bare_reads + 1 if self._merchant_menu_in_frame(frame) else 0
+            if bare_reads >= NO_BARGAIN_MENU_READS:
+                return self._plain_menu_has_bargain(bare_reads)
             if monotonic() >= end_at:
                 break
             self.task.sleep(MERCHANT_MENU_RECHECK_SECONDS)
+            if bare_reads:
+                continue
             if presses < MERCHANT_MENU_REPRESSES and self._click_merchant_interaction(  # 不用确认：这就是补点
                 0.0, after_sleep=0.0
             ):
                 presses += 1
                 self._status("商店进入", f"菜单未打开，第{presses}次补点商人互动按钮")
+        if bare_reads:
+            return self._plain_menu_has_bargain(bare_reads)
         if self._talk_key_opens_menu():
             return True
+        if getattr(self, "menu_without_bargain", False):
+            return False
         self.task.log_warning("跑商：点击商人后未打开对话/商店菜单（未识别到砍价）。")
         return False
 
@@ -426,17 +513,42 @@ class TradeNavigationMixin:
         self.task.log_info(f"跑商：点商人后菜单没打开，改按 {MERCHANT_TALK_KEY} 键和他说话。")
         if not tap_key(MERCHANT_TALK_KEY, after_sleep=0.0):
             return False
-        return bool(
-            wait_for(
-                lambda: self._ocr_keywords_in_frame(
-                    self.vision.capture(), ("砍价",), "砍价入口"
-                )[0],
-                Q_SP6_BARGAIN_OCR_TIMEOUT,
-                sleep=self.task.sleep,
-                poll=MERCHANT_MENU_RECHECK_SECONDS,
-                clock=monotonic,
-            )
+        menu = wait_for(
+            self._merchant_menu_kind,
+            Q_SP6_BARGAIN_OCR_TIMEOUT,
+            sleep=self.task.sleep,
+            poll=MERCHANT_MENU_RECHECK_SECONDS,
+            clock=monotonic,
         )
+        if menu == "plain":
+            return self._plain_menu_has_bargain(1)
+        return menu == "bargain"
+
+    def _plain_menu_has_bargain(self, reads: int) -> bool:
+        """His menu was read ``reads`` times with no 砍价: read it up to
+        NO_BARGAIN_MENU_READS times in all.  True = 砍价 showed after all (a
+        misread); else ``menu_without_bargain`` is set (no 席比雅) and False."""
+        while reads < NO_BARGAIN_MENU_READS:
+            self.task.sleep(MERCHANT_MENU_RECHECK_SECONDS)
+            kind = self._merchant_menu_kind()
+            if kind == "bargain":
+                return True
+            if kind is None:
+                return False  # the menu went away: not his plain menu
+            reads += 1
+        self.menu_without_bargain = True
+        self._status("商店进入", "商人菜单开着，但没有砍价（没有席比雅）")
+        return False
+
+    def _merchant_menu_kind(self) -> str | None:
+        """bargain (砍价 read) / plain (his menu with no 砍价: no 席比雅) /
+        None (no menu) — one frame."""
+        frame = self.vision.capture()
+        if self._ocr_keywords_in_frame(frame, ("砍价",), "砍价入口")[0]:
+            return "bargain"
+        if self._merchant_menu_in_frame(frame):
+            return "plain"
+        return None
 
     def _merchant_prompt_box(self, frame):
         """The merchant's interaction prompt, visible only right next to him."""
@@ -569,40 +681,61 @@ class TradeNavigationMixin:
         """From 主页 into 梦幻广场.
 
         Right after 广场女神像 the recent cartridge is the square, so the
-        recent-cartridge press lands there with no quick switch.  Any other
-        field: back home, then the 生活玩法 tab's slot 2, as 广场女神像 does.
+        recent-cartridge press lands there with no quick switch.  The recent
+        card is pressed only when its logo shows the square; any other goes
+        through 游戏卡珍藏集's square card.  Last way (珍藏集 failed, or the
+        recent card led to another field): home, then the 生活玩法 tab.
         """
 
         returned = self.return_home()
         if not returned.success:
             return returned
-        try:
-            recent_is_pvp = self.task._recent_cartridge_is_pvp()
-        except (AttributeError, RuntimeError):
-            recent_is_pvp = True
-        if not recent_is_pvp:
+        guard = getattr(self.task, "_recent_cartridge_guard", None)
+        if callable(guard) and guard("跑商") == RECENT_CARTRIDGE_BUSY:
+            # A 镜中之战 重复战斗 runs in the background: the recent card would
+            # ask to stop it (2K 桌面分身 2026-12-10, player 「一直卡在主页」).
+            return self._square_by_collection("后台镜中之战还在打")
+        if not self._recent_card_is_square():
+            # Leo 2026-12-12 「不能點廣場卡帶 直接傳送到商人嗎」: any other recent
+            # card (钓鱼的码头 cost 22 s live: its moving sea read as loading,
+            # then two refused trips home) is not pressed; the square card is
+            # pressed in 游戏卡珍藏集 instead.  Only when that fails, home
+            # again and the quick switch below, as before.
+            entered = self._square_by_collection("最近卡带不是梦幻广场")
+            if entered.success:
+                return entered
+            returned = self.return_home()
+            if not returned.success and not self._generic_home("珍藏集没进到梦幻广场"):
+                return returned
+        else:
             self._status("导航状态", "点最近卡带进梦幻广场")
             recent = CARTRIDGE_RECENT_ENTRY_POINT
-            self.task.operate_click(*recent, after_sleep=1.0)  # 不用确认：下面等进场
+            # No fixed 1 s: the square wait below looks until it shows.
+            self.task.operate_click(*recent, after_sleep=0.0)  # 不用确认：下面等进场
             landed = self._wait_for_field_or_square()
             if landed == SQUARE_ARRIVED:
                 return NavigationResult(True, ScreenState.SANDBOX, "梦幻广场（最近卡带）")
             returned = self.return_home()
+            if landed is None:
+                # Not a field at all (FISHING VOYAGE → 码头, 2K 2026-12-10):
+                # the quick switch below would press the same card again.
+                # The trade's own way home presses nothing on a page it does
+                # not know; the generic one does (its top-right 主页 there).
+                if not returned.success and not self._generic_home("最近卡带进的页面跑商不认识"):
+                    return returned
+                return self._square_by_collection("最近卡带进的不是箱庭")
             if not returned.success:
                 return returned
-        menu = self._open_story_quick_switcher("life")
+        menu = self._open_story_quick_switcher("life", settle=True)
         if not menu.success:
             return menu
         self._status("导航状态", "选择广场卡带")
-        self.task.sleep(FIXED_CARTRIDGE_SLOT_PRE_CLICK_DELAY_SECONDS)
         slot = self._square_card_slot()
         self.task.operate_click(*slot, after_sleep=0.0)  # 不用确认：页还在就重点
         for _repress in range(SQUARE_CARD_REPRESSES):
-            # A dropped press leaves the selection page as it was.
-            self.task.sleep(SQUARE_CARD_REPRESS_SECONDS)
-            if not self._wait_for_ocr_keywords(
-                QUICK_SWITCH_PAGE_KEYWORDS, 0.5, "卡带选择页", quiet=True
-            ):
+            # A dropped press leaves the selection page as it was: pressed
+            # again only once it still shows after the old 2.5 s.
+            if self._card_page_left(SQUARE_CARD_REPRESS_SECONDS):
                 break
             self._status("导航状态", "广场卡带点击没反应，再点一次")
             self.task.operate_click(*slot, after_sleep=0.0)  # 不用确认：下面等广场
@@ -610,20 +743,99 @@ class TradeNavigationMixin:
             return NavigationResult(True, ScreenState.SANDBOX, "梦幻广场")
         return NavigationResult(False, self.classify(), "点广场卡带后没认出梦幻广场")
 
+    def _recent_card_is_square(self) -> bool:
+        """主页's recent cartridge is 梦幻广场: its 「FANTASIA SQUARE」 logo on
+        the F card (fantasia_square.recent_card_is_square)."""
+        cache = self.__dict__.setdefault("_square_templates", {})
+        try:
+            square, score = recent_card_is_square(
+                self.vision.capture(), getattr(self.task, "config", None), cache
+            )
+        except (FinishedException, TaskDisabledException):
+            raise
+        except Exception as exc:  # 只是先看一眼：认不出就当不是广场，走珍藏集
+            self.task.log_info(f"跑商：看最近卡带是不是梦幻广场时出错（{exc!r}），改走游戏卡珍藏集。")
+            return False
+        self._status("最近卡带是梦幻广场", f"{'是' if square else '不是'} {score:.2f}")
+        return square
+
+    def _generic_home(self, why: str) -> bool:
+        """The generic way home (recovery: popups, the top-right 主页, back,
+        H, Esc) from a page the trade does not know."""
+        from src.tasks.recovery import recover_to_home
+
+        self.task.log_info(f"跑商：{why}，改用通用返回回主页。")
+        return bool(recover_to_home(self.task))
+
+    def _square_by_collection(self, why: str) -> NavigationResult:
+        """梦幻广场 through 游戏卡珍藏集 from 主页, without the recent card."""
+        enter = getattr(self.task, "_square_by_collection", None)
+        if not callable(enter):
+            return NavigationResult(False, self.classify(), f"{why}，没有别的路进梦幻广场")
+        self._status("导航状态", "从游戏卡珍藏集进梦幻广场")
+        self.task.log_info(f"跑商：{why}，不点最近卡带，改从游戏卡珍藏集进梦幻广场。")
+        if enter(
+            "跑商",
+            lambda: self._wait_for_cartridge_home(timeout=QUICK_SWITCH_HOME_LOOK_SECONDS),
+        ):
+            return NavigationResult(True, ScreenState.SANDBOX, "梦幻广场（游戏卡珍藏集）")
+        return NavigationResult(
+            False, self.classify(), f"{why}，从游戏卡珍藏集也没进到梦幻广场"
+        )
+
     def _square_card_slot(self):
         """The square card where its picture is in the 生活玩法 row (a
         player's row can be in another order); slot 2 when it can't be read."""
         cache = self.__dict__.setdefault("_square_templates", {})
         config = getattr(self.task, "config", None)
-        score = -1.0
-        for look in range(2):
-            if look:
-                self.task.sleep(1.0)
-            point, score = square_card_point(self.vision.capture(), config, cache)
-            if point is not None:
-                return point
-        self._status("导航状态", f"没认出广场卡带的图（{score:.2f}），点第2格")
+        best = {"score": -1.0}
+
+        def card_point(frame):
+            point, best["score"] = square_card_point(frame, config, cache)
+            return point
+
+        # The row slides in after the tab lights: the card counts once it
+        # stood still on two looks, then 0.1-0.3 s (was a fixed 0.8 s).
+        point = wait_settled(
+            self.vision.capture,
+            card_point,
+            SQUARE_CARD_LOOK_SECONDS,
+            sleep=self.task.sleep,
+            clock=monotonic,
+        )
+        if point is not None:
+            return point
+        self._status("导航状态", f"没认出广场卡带的图（{best['score']:.2f}），点第2格")
         return SQUARE_CARTRIDGE_SLOT_POINT
+
+    def _card_page_left(self, seconds: float) -> bool:
+        """The selection page went away after a card press (two looks in a
+        row without it), looked for ``seconds`` plus the old 0.5 s look."""
+        gone = {"looks": 0}
+        # The page still shown on a still picture is not read twice in a row
+        # (Leo 2026-12-14 「讀字不要那麼頻繁」): the same page reads the same.
+        # Once it read as gone, every look reads, as before.
+        page_shown = ReadWhenMoved(
+            lambda frame: self._ocr_keywords_in_frame(
+                frame, QUICK_SWITCH_PAGE_KEYWORDS, "卡带选择页"
+            )[0],
+            reuse_if=bool,
+        )
+
+        def left() -> bool:
+            shown = page_shown(self.vision.capture())
+            gone["looks"] = 0 if shown else gone["looks"] + 1
+            return gone["looks"] >= SQUARE_PAGE_GONE_LOOKS
+
+        return bool(
+            wait_for(
+                left,
+                max(0.0, seconds) + 0.5,
+                sleep=self.task.sleep,
+                poll=SETTLE_POLL_SECONDS,
+                clock=monotonic,
+            )
+        )
 
     def _wait_for_field_or_square(self) -> str | None:
         """SQUARE_ARRIVED on two square frames, SQUARE_OTHER_FIELD once a field
@@ -641,6 +853,7 @@ class TradeNavigationMixin:
             if square_shown(frame, config, cache):
                 square_hits += 1
                 if square_hits >= TRADE_CARD_SANDBOX_HITS:
+                    settle_pause(self.task.sleep)
                     return SQUARE_ARRIVED
                 continue
             square_hits = 0
@@ -743,6 +956,10 @@ class TradeNavigationMixin:
             outcome = self._confirm_travel()
         if outcome == "stuck":
             return False
+        if outcome == "unreachable" and self._in_square_now():
+            # In 洛兹's shop area but maybe out of his talk ring (4K clone
+            # 2026-12-07); the square's map has no merchant icon.
+            return self._reach_roz_in_square(refused=True)
         if outcome == "unreachable":
             self._status("导航状态", "已在商店区域，改点地图商人图标")
             if not self._walk_via_area_map():
@@ -750,24 +967,29 @@ class TradeNavigationMixin:
         elif (
             outcome != "walked"
             and not self._wait_for_merchant_prompt(MERCHANT_QUICK_ARRIVAL_TIMEOUT)
+            # The 立即前往 dialog left up (came late, or 确认 lost) dims the
+            # field: 确认 once more first (player v0.5.39 2026-12-13).
+            and not (
+                self.press_travel_dialog_left_up()  # 不用确认：它自己看确认窗关了没，下面再等商人名字
+                and self._wait_for_merchant_prompt(MERCHANT_QUICK_ARRIVAL_TIMEOUT)
+            )
             and self.classify() == ScreenState.SANDBOX
         ):
             # Inside the shop but away from the merchant, 立即前往 moves
             # nothing and no toast says so (live 2026-09-27): walk there via
             # the area map's merchant icon, as the user does.
             if self._in_square_now():
-                # 梦幻广场: 立即前往 always ends next to 洛兹, but another
-                # player's name can sit over his prompt (live 1080p
-                # 2026-10-20), and the square's map has no merchant icon.
-                # The talk key F reaches him; the menu read decides.
-                self._merchant_prompt_unread = True
-                self.task.log_info("跑商：广场前往商店后读不到商人名字，改用 F 键和他说话。")
-                return True
+                # 梦幻广场: other players standing on 洛兹 cover his prompt
+                # (live 1080p 2026-10-20, player 2026-12-07), and the
+                # square's map has no merchant icon.
+                return self._reach_roz_in_square(refused=False)
             self._status("导航状态", "前往后未到商人旁，改点地图商人图标")
             if not self._walk_via_area_map():
                 self._no_map_icon_in_shop_area()
         if self._wait_for_merchant_prompt(MERCHANT_ARRIVAL_TIMEOUT):
             return True
+        if self.classify() == ScreenState.SANDBOX and self._in_square_now():
+            return self._reach_roz_in_square(refused=False)
         if self.classify() == ScreenState.SANDBOX:
             # The trip ended in the field but his name over the prompt never
             # read (Leo 2026-10-20 「點不到商人怎麼辦」): the game's own talk
@@ -779,6 +1001,75 @@ class TradeNavigationMixin:
             return True
         self.task.log_warning(f"跑商：前往商店后{MERCHANT_PROMPT_FAILURE_MESSAGE}。")
         return False
+
+    def _reach_roz_in_square(self, *, refused: bool) -> bool:
+        """In 梦幻广场 with 洛兹's prompt unread: True once he is in reach.
+
+        Player 2026-12-07 (简中, v0.5.29): 「找商人洛兹」 stayed with no line
+        after 「广场前往商店后读不到商人名字，改用 F 键和他说话」.  Another
+        player stood on 洛兹 and covered his name, and the character stood
+        in his shop area but outside his talk ring: the game answers 立即前往
+        there with 「现在无法移动的区域」 and does not move (4K clone, a step
+        of S 0.3 s / D 0.6 s off him, 4 of 4), so F talked to nobody.  The
+        old code took any trip in the square for one that ends beside him.
+
+        Now F itself is the check: his menu opens = he is in reach (covered
+        or not).  Otherwise step out of his shop area (a step of 0.6 s or
+        more, then 立即前往 walked to him every time) and go again; still
+        nothing = the caller's way out (home, the other merchant)."""
+        if self._talk_key_reaches_roz(
+            "广场里已在商店区域，读不到洛兹的名字" if refused else "广场前往商店后读不到商人名字"
+        ):
+            return True
+        for key in SQUARE_STEP_OUT_KEYS:
+            self._status("导航状态", f"按 F 没打开洛兹的菜单，先按 {key.upper()} 走开再前往商店")
+            self.task.log_info(
+                f"跑商：按 F 没打开洛兹的菜单（可能被其他玩家挡住或站在他旁边差一步），"
+                f"按 {key.upper()} 走开 {SQUARE_STEP_OUT_SECONDS:g} 秒再前往商店。"
+            )
+            hold_key = getattr(self.task, "hold_key", None)
+            if not callable(hold_key) or not hold_key(key, SQUARE_STEP_OUT_SECONDS, after_sleep=0.5):
+                break
+            if not self._open_minimap_nav_menu() or not self._click_merchant_nav_destination():  # 不用确认：下面看前往的结果
+                break
+            outcome = self._confirm_travel()
+            if outcome == "stuck":
+                break
+            if outcome == "unreachable":
+                continue  # still in his shop area: step out further
+            if self._wait_for_merchant_prompt(MERCHANT_ARRIVAL_TIMEOUT):
+                return True
+            if self._talk_key_reaches_roz("走开后再前往商店，还是读不到商人名字"):
+                return True
+        self.task.log_warning("跑商：广场里走不到洛兹旁边（按 F 打不开他的菜单）。")
+        return False
+
+    def _talk_key_reaches_roz(self, why: str) -> bool:
+        """Press the talk key F once and wait for 洛兹's menu (砍价 read).
+
+        The menu is left open: cooking closes it first
+        (wait_for_q_sp6_sandbox), the shop entry uses it."""
+        tap_key = getattr(self.task, "tap_key", None)
+        if not callable(tap_key):
+            return False
+        self.task.log_info(f"跑商：{why}，改用 F 键和他说话。")
+        if not tap_key(MERCHANT_TALK_KEY, after_sleep=0.0):
+            return False
+        # His menu with no 砍价 (no 席比雅) is his menu too: he is in reach.
+        opened = bool(
+            wait_for(
+                self._merchant_menu_kind,
+                SQUARE_TALK_MENU_SECONDS,
+                sleep=self.task.sleep,
+                poll=0.5,
+                clock=monotonic,
+            )
+        )
+        if opened:
+            # Beside him; his name may stay covered once the menu closes.
+            self._merchant_prompt_unread = True
+            self._status("导航状态", "按 F 打开了洛兹的菜单")
+        return opened
 
     def _no_map_icon_in_shop_area(self) -> None:
         """The trip to 商店 ended in his room but the area map showed no
@@ -822,44 +1113,128 @@ class TradeNavigationMixin:
         when the dialog stayed up (it is cancelled, never left open).
         """
 
+        self._travel_stuck_why = ""
         end_at = monotonic() + MERCHANT_NAV_OUTCOME_TIMEOUT
         dialog_up = False
-        presses = 0
         while monotonic() <= end_at:
             frame = self.vision.capture()
-            toast = self.vision.ocr_text(frame, "导航提示", roi=MERCHANT_NAV_TOAST_OCR_ROI)
-            if MERCHANT_NAV_UNREACHABLE_KEYWORD in normalize_text(toast):
+            if self._unreachable_toast(frame):
                 return "unreachable"
-            title = normalize_text(
-                self.vision.ocr_text(frame, "前往确认", roi=MERCHANT_TRAVEL_DIALOG_OCR_ROI)
-            )
-            dialog_up = any(keyword in title for keyword in MERCHANT_TRAVEL_DIALOG_KEYWORDS)
-            if not dialog_up and presses:
-                return "moving"
-            if dialog_up and presses >= MERCHANT_TRAVEL_CONFIRM_PRESSES:
-                break
-            if dialog_up and self.vision.click_ocr(
+            dialog_up = self._travel_dialog_shown(frame)
+            if dialog_up:
+                if self._press_travel_confirm():  # 不用确认：_outcome_after_travel_confirm 看确认窗还在会再按
+                    return self._outcome_after_travel_confirm()
+            self.task.sleep(MERCHANT_NAV_MENU_OCR_INTERVAL)
+        if dialog_up:
+            self._cancel_travel_dialog("前往确认窗的「确认」读不到")
+            return "stuck"
+        return "moving"
+
+    def _travel_dialog_shown(self, frame) -> bool:
+        """The 立即前往 dialog (「是否立即前往所选目的地？」, 繁中 「確定要立即
+        前往所選目的地嗎？」) is up on ``frame``: its title is read."""
+        title = normalize_text(
+            str(self.vision.ocr_text(frame, "前往确认", roi=MERCHANT_TRAVEL_DIALOG_OCR_ROI))
+        )
+        return any(keyword in title for keyword in MERCHANT_TRAVEL_DIALOG_KEYWORDS)
+
+    def _press_travel_confirm(self) -> bool:
+        return bool(
+            self.vision.click_ocr(
                 [r"确认"],
                 roi=MERCHANT_NAV_CONFIRM_OCR_ROI,
                 after_sleep=0.8,
                 name="前往确认按钮",
-            ):
-                # Live 2026-10-25 (第10章 in 埃兰旅馆): a lost 确认 left the
-                # dialog up for 45 s while the trip was awaited.  The next
-                # look checks it went; still up, it is pressed again.
-                if presses:
-                    self.task.log_info("跑图：前往确认按了没关掉，再按一次「确认」。")
-                presses += 1
-                end_at = max(end_at, monotonic() + MERCHANT_TRAVEL_CONFIRM_RECHECK_SECONDS)
-                continue
-            self.task.sleep(MERCHANT_NAV_MENU_OCR_INTERVAL)
-        if dialog_up:
-            self.vision.click_ocr(
-                [r"^取消$"], roi=MERCHANT_NAV_CONFIRM_OCR_ROI, after_sleep=0.8, name="前往取消按钮"
             )
-            self.task.log_warning("跑商：前往确认弹窗的「确认」读不到，已取消。")
-            return "stuck"
-        return "moving"
+        )
+
+    def _cancel_travel_dialog(self, why: str) -> None:
+        """The dialog is never left up: it dims the field and hides every key
+        cap, and the next step waited 45 s for a field it could not see."""
+        self._travel_stuck_why = why
+        self.vision.click_ocr(
+            [r"^取消$"], roi=MERCHANT_NAV_CANCEL_OCR_ROI, after_sleep=0.8, name="前往取消按钮"
+        )
+        self.task.log_warning(f"跑商：{why}，已按取消关掉确认窗。")
+
+    def press_travel_dialog_left_up(self) -> bool:
+        """After a trip that never reached the field: the 立即前往 dialog
+        still up (it came late, or a 确认 press was lost) gets 确认 once
+        more.  True when 确认 was pressed and the dialog went away."""
+        if not self._travel_dialog_shown(self.vision.capture()):  # 有备案：没有确认窗就照旧，调用处接着等/改走地图
+            return False
+        self.task.log_info("跑商：立即前往的确认窗还开着（确认没按上），再按一次确认。")
+        if not self._press_travel_confirm():  # 不用确认：下面看确认窗还在不在
+            self._cancel_travel_dialog("立即前往的确认窗还开着，「确认」读不到")
+            return False
+        if self._travel_dialog_shown(self.vision.capture()):
+            self._cancel_travel_dialog("再按确认后立即前往的确认窗还在")
+            return False
+        return True
+
+    def _unreachable_toast(self, frame) -> bool:
+        """The game's 「现在无法移动的区域」 (繁中 「現在無法移動的區域」):
+        the destination is the area the character already stands in."""
+        toast = normalize_text(
+            str(self.vision.ocr_text(frame, "导航提示", roi=MERCHANT_NAV_TOAST_OCR_ROI))
+        )
+        return any(word in toast for word in MERCHANT_NAV_UNREACHABLE_KEYWORDS)
+
+    def _outcome_after_travel_confirm(self) -> str:
+        """After 确认 on the 立即前往 dialog: "unreachable" when the game
+        answers 「现在无法移动的区域」, else "moving".
+
+        The toast comes only after the 确认 press, 1-4 s later (4K clone
+        2026-12-07, 梦幻广场 a step away from 洛兹): it used to be looked
+        for before the press only, so the refusal read as a trip and the run
+        took the spot it stood on for 洛兹's side.  The merchant's prompt or
+        a dark fade ends the look at once: the trip is on.
+
+        The dialog still up after the press is a lost press (player v0.5.39
+        2026-12-13, 第6章 ≡商店 to 仓库管理石怪): it was taken for a trip,
+        the dialog stayed over the field and the field wait ran out after
+        45 s.  Same button still there → pressed once more; still up after
+        that → 取消 and "stuck"."""
+
+        state = {"presses": 1, "seen": 0}
+
+        def look() -> str | None:
+            frame = self.vision.capture()
+            if self._unreachable_toast(frame):
+                return "unreachable"
+            if is_loading_dark(frame):
+                return "moving"
+            # Before the prompt: beside 洛兹 his prompt reads through the
+            # dimmed dialog (4K 桌面分身 2026-12-07 frame, pages.json).
+            if not self._travel_dialog_shown(frame):
+                state["seen"] = 0
+                return "moving" if self._merchant_prompt_box(frame) is not None else None
+            state["seen"] += 1
+            if state["seen"] < TRAVEL_DIALOG_STILL_LOOKS:
+                return None
+            if state["presses"] >= TRAVEL_CONFIRM_PRESSES:
+                return "stuck"
+            self._status("导航状态", "按了确认，立即前往的确认窗还在，再按一次确认")
+            self.task.log_info("跑商：按了「确认」后立即前往的确认窗还在，再按一次。")
+            state["presses"] += 1
+            state["seen"] = 0
+            self._press_travel_confirm()  # 不用确认：下一次 look 看确认窗还在不在
+            return None
+
+        outcome = wait_for(
+            look,
+            MERCHANT_NAV_TOAST_AFTER_CONFIRM_SECONDS,
+            sleep=self.task.sleep,
+            poll=MERCHANT_NAV_MENU_OCR_INTERVAL,
+            clock=monotonic,
+        )
+        if outcome is None and self._travel_dialog_shown(self.vision.capture()):
+            outcome = "stuck"
+        if outcome == "stuck":
+            self._cancel_travel_dialog(
+                f"按了 {state['presses']} 次「确认」，立即前往的确认窗还在"
+            )
+        return outcome or "moving"
 
     def _walk_via_area_map(self) -> bool:
         """Area map → the merchant's money-bag icon → the trip there.
@@ -888,7 +1263,14 @@ class TradeNavigationMixin:
             self.task.log_info("跑商：广场地图上读不到商人图标，点它平常的位置。")
             x, y = SQUARE_MAP_MERCHANT_POINT
             self.task.operate_click(x / 1920, y / 1080, after_sleep=0.8)  # 不用确认：等前往
-            return self._confirm_travel() != "stuck"
+            outcome = self._confirm_travel()
+            if self._area_map_kind(0.5):
+                # Standing by his shop, the player's own marker covers that
+                # place and the press does nothing (4K clone 2026-12-07): the
+                # map stayed open over the field.
+                self.task.log_info("跑商：点广场地图上商人的位置没反应，关掉地图。")
+                self._close_area_map_quietly()
+            return outcome != "stuck"
         self.task.log_warning("跑商：区域地图上未识别到商人图标。")
         if map_open:
             self._close_area_map_quietly()
@@ -969,6 +1351,7 @@ class TradeNavigationMixin:
         timeout: float | None = None,
         *,
         reclick_plain_option: bool = False,
+        press_wait: float = 0.0,
     ) -> bool:
         """Wait until the discounted shop page is confirmed by stable OCR.
 
@@ -980,7 +1363,10 @@ class TradeNavigationMixin:
         """
 
         timeout = self._loading_timeout() if timeout is None else float(timeout)
-        started = monotonic()
+        # ``press_wait``: the fixed sleep the press no longer makes; the page
+        # gets that much longer and a re-press comes no sooner than before.
+        # Confirmed then, it is followed by the 0.1-0.3 s settle pause.
+        started = monotonic() + max(0.0, press_wait)  # 自己等：原本按完的固定等待挪进这里，补点不比以前早
         end_at = started + max(0.0, timeout)
         consecutive_hits = 0
         # A swallowed 确认 / 商店 press leaves the bargain popup or the merchant
@@ -990,13 +1376,21 @@ class TradeNavigationMixin:
         sold_out_hits = 0
         last_text = ""
         popup_marker = normalize_text(self.vision.simplify(BARGAIN_SHOP_CONFIRM_POPUP_KEYWORD))
-        while True:
-            frame = self.vision.capture()
-            matched, text = self._ocr_keywords_in_frame(
+        # The shop page read on a still picture is not read again for its
+        # stable second hit (Leo 2026-12-14 「讀字不要那麼頻繁」): the same
+        # page reads the same.  Until it is read, every look reads, as before.
+        shop_read = ReadWhenMoved(
+            lambda frame: self._ocr_keywords_in_frame(
                 frame,
                 Q_SP6_SHOP_PAGE_KEYWORDS,
                 "砍价后商店页面",
-            )
+            ),
+            reuse_if=lambda read: bool(read[0])
+            and normalize_text(self.vision.simplify(read[1])).find(popup_marker) < 0,
+        )
+        while True:
+            frame = self.vision.capture()
+            matched, text = shop_read(frame)
             last_text = text or last_text
             normalized = normalize_text(self.vision.simplify(text))
             popup_present = popup_marker in normalized
@@ -1027,11 +1421,15 @@ class TradeNavigationMixin:
                 f"{consecutive_hits}/{BARGAIN_SHOP_CONFIRM_STABLE_HITS}",
             )
             if consecutive_hits >= BARGAIN_SHOP_CONFIRM_STABLE_HITS:
+                if press_wait:
+                    settle_pause(self.task.sleep)
                 return True
             if sold_out_hits >= BUY_TO_SELL_SOLD_OUT_STABLE_HITS:
                 self.task.log_info(
                     "跑商：未显示一键购买全部收藏，售罄模板已稳定命中，确认当天已购买完。"
                 )
+                if press_wait:
+                    settle_pause(self.task.sleep)
                 return True
             if monotonic() >= end_at:
                 break
@@ -1180,10 +1578,22 @@ class TradeNavigationMixin:
             if result.success:
                 return result
             after = self._screen_now()
-            if (
+            unchanged = not screen_changed(before, after)
+            # "Loading" that outlasted the pass's whole load wait without
+            # one change and is not black is no loading screen: a page read
+            # as one (人气投票's 「BROWNDUST2」 marquee, 4K 桌面分身
+            # 2026-12-14: 20 minutes of waits, nothing pressed).  The generic
+            # way home (back, H, Esc) gets its turn instead.
+            stale_loading = (
+                result.state == ScreenState.LOADING
+                and after is not None
+                and not is_loading_dark(after[..., None])
+                and unchanged
+            )
+            if stale_loading or (
                 result.state not in {ScreenState.LOADING, ScreenState.UNKNOWN}
                 and not (after is not None and is_loading_dark(after[..., None]))
-                and not screen_changed(before, after)
+                and unchanged
             ):
                 # A pass presses the back, once more, then Esc: when none of
                 # them changed the screen, the next pass is the same three
@@ -1192,7 +1602,7 @@ class TradeNavigationMixin:
                 # Stop here; the generic way home tries H and Esc instead.
                 self.return_home_changed_nothing = True
                 self.task.log_warning(
-                    f"跑商：第{attempt}次返回主页未完成（{result.message}），"
+                    f"{self._who()}：第{attempt}次返回主页未完成（{result.message}），"
                     "这一轮按的键画面都没变，不再重复同样的按法。"
                 )
                 return NavigationResult(
@@ -1202,7 +1612,7 @@ class TradeNavigationMixin:
                     map_page_mode=result.map_page_mode,
                 )
             if attempt < RETURN_HOME_PASSES:
-                self.task.log_info(f"跑商：第{attempt}次返回主页未完成（{result.message}），再试。")
+                self.task.log_info(f"{self._who()}：第{attempt}次返回主页未完成（{result.message}），再试。")
                 self.task.sleep(1.0)
         return result
 
@@ -1248,6 +1658,27 @@ class TradeNavigationMixin:
     def _merchant_menu_shown(self) -> bool:
         # The shared classify reads the merchant's 对话/商店 menu as SHOP.
         return self.classify_trade() == ScreenState.MERCHANT_DIALOG
+
+    def _closed_npc_panel_left_open(self) -> bool:
+        """An NPC's 天赋技能 panel over the field: Esc closes it (with a look
+        after each press), then the field's own way home works.
+
+        Player v0.5.29 2026-12-07 (1920x1080 windowed): 每周偷窃 left
+        吹风的青年's panel open (three grey 「6天」 cards); every later
+        cartridge failed 「回不到主页…当前页面没有已确认的安全返回路径」 for
+        four minutes (ch5-8 lost) while the panel sat there."""
+        # An NPC talk over the field goes first: Esc leaves it up, F2 跳过
+        # goes back to his panel (2K 桌面分身 2026-12-08 T4b: a talk left
+        # by 偷窃 at 丝路商团商人 made 第6章 「回不到主页」 too).
+        skip = getattr(self, "_skip_talk_dialog", None)
+        talk = skip("回主页") if callable(skip) else ""
+        if talk == "stuck":
+            return False
+        close = getattr(self.task, "close_open_npc_panel", None)
+        if not callable(close) or not close("回主页：NPC 的天赋技能面板还开着"):
+            return False
+        # No panel (or closed now): the field decides, as everywhere else.
+        return self.classify() == ScreenState.SANDBOX
 
     def _return_home_pass(self) -> NavigationResult:
         leave_battle = getattr(self, "leave_field_battle_first", None)
@@ -1338,6 +1769,8 @@ class TradeNavigationMixin:
             )
             if state == ScreenState.HOME:
                 return NavigationResult(True, state)
+        if state != ScreenState.SANDBOX and self._closed_npc_panel_left_open():
+            state = ScreenState.SANDBOX
         if state != ScreenState.SANDBOX:
             return NavigationResult(
                 False,

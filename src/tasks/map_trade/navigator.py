@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+import re
 from time import monotonic
 
 import numpy as np
@@ -110,6 +112,7 @@ from src.tasks.map_trade.navigator_constants import (
     TELEPORT_MAP_RETURN_RELATIVE_POINT,
     TELEPORT_MAP_TITLE_OCR_RELATIVE_ROI,
     TRADE_MERCHANT_OPTIONS_REGION,
+    TRADE_MERCHANT_KEYCAPS_REGION,
     TRADE_MERCHANT_TALENTS_REGION,
     TRADE_STORY_NUMBER,
     LocatedStoryCard,
@@ -136,7 +139,15 @@ from src.utils.home_confirmation import (
     home_left_column_brightness,
 )
 from src.utils.ocr_utils import keyword_read
-from src.utils.wait_limits import LOADING_MAX_SECONDS, STUCK_SECONDS, is_loading_dark, load_wait, scene_at_press
+from src.utils.wait_limits import (
+    LOADING_MAX_SECONDS,
+    STUCK_SECONDS,
+    is_loading_dark,
+    load_wait,
+    logo_loading_dark,
+    scene_at_press,
+)
+from src.utils.stop_exc import reraise_if_stopping
 
 __all__ = [
     "BARGAIN_CONFIRM_POINT",
@@ -223,11 +234,28 @@ __all__ = [
 TELEPORT_MAP_PAGE_LABEL_RELATIVE_ROI = (640 / 1920, 950 / 1080, 1280 / 1920, 1030 / 1080)
 
 
+def _vision_scope(vision, name: str):
+    """``vision.<name>()`` (Vision.presence_reads / full_reads); nothing for a
+    stand-in vision without it."""
+    scope = getattr(vision, name, None)
+    return scope() if callable(scope) else contextlib.nullcontext()
+
+
 class Navigator(StoryCardNavigationMixin, SandboxNavigationMixin, TradeNavigationMixin):
     def __init__(self, task, vision: Vision) -> None:
         self.task = task
         self.vision = vision
         self.card_status = CardStatusDetector(vision)
+
+    def _who(self) -> str:
+        """The task a shared log line belongs to.  The ways home and the
+        screen checks here also run inside 领取人气投票、快速狩猎、每周跑图 and
+        every recovery; logged as 「跑商：」 there, a 问题摘要 of the vote
+        task read like a 跑商 problem (Leo's 4K log 2026-12-14 01:15)."""
+        name = getattr(self.task, "name", "")
+        if not isinstance(name, str) or not name or "跑商" in name or "砍价" in name:
+            return "跑商"
+        return name
 
     def _map_page_template_signal(
         self,
@@ -262,6 +290,7 @@ class Navigator(StoryCardNavigationMixin, SandboxNavigationMixin, TradeNavigatio
                 )
             )
         except Exception as exc:
+            reraise_if_stopping()
             self._status("地图页面左上标题 OCR错误", str(exc))
             return MapPageDetection(MapPageMode.UNKNOWN)
 
@@ -326,6 +355,7 @@ class Navigator(StoryCardNavigationMixin, SandboxNavigationMixin, TradeNavigatio
                     )
                 )
             except Exception as exc:
+                reraise_if_stopping()
                 self._status("箱庭大地图底部控件 OCR错误", str(exc))
                 footer_text = ""
             normalized_footer = normalize_text(footer_text)
@@ -410,14 +440,10 @@ class Navigator(StoryCardNavigationMixin, SandboxNavigationMixin, TradeNavigatio
         self._status("页面被遮挡", f"{state.value} 顶栏亮度p99={top:.0f} {'被遮挡' if covered else '未遮挡'}")
         return covered
 
-    def _classify_frame(self, frame) -> ScreenState:
-        frame = self.vision.capture() if frame is None else frame
-        if self._home_confirmation_signals(frame)[0]:
-            return ScreenState.HOME
-        if self.vision.match(frame, LOADING_TEMPLATE).score >= self.vision.threshold_for(
-            LOADING_TEMPLATE
-        ):
-            return ScreenState.LOADING
+    def sandbox_cues_shown(self, frame) -> bool:
+        """The field (箱庭) cues on ``frame``: the minimap zoom button, the
+        quick-switch button with a C/M/Q key, or enough key caps.  Templates
+        only, no OCR (logged as 箱庭确认信号)."""
         sandbox_signals = []
         template_passes = {}
         for spec in SANDBOX_TEMPLATES:
@@ -456,19 +482,41 @@ class Navigator(StoryCardNavigationMixin, SandboxNavigationMixin, TradeNavigatio
             + ")"
         )
         self._status("箱庭确认信号", "; ".join(sandbox_signals))
+        return sandbox_confirmed
+
+    def _classify_frame(self, frame) -> ScreenState:
+        frame = self.vision.capture() if frame is None else frame
+        # Every read here asks whether a page's words are there; an empty box
+        # is the usual answer, not one to read three more times (優化 1).
+        with _vision_scope(self.vision, "presence_reads"):
+            return self._classify_read(frame)
+
+    def _classify_read(self, frame) -> ScreenState:
+        if self._home_confirmation_signals(frame)[0]:
+            return ScreenState.HOME
+        if self.vision.match(frame, LOADING_TEMPLATE).score >= self.vision.threshold_for(
+            LOADING_TEMPLATE
+        ):
+            return ScreenState.LOADING
+        sandbox_confirmed = self.sandbox_cues_shown(frame)
         if sandbox_confirmed:
             return ScreenState.SANDBOX
 
-        loading_text = normalize_text(
-            self.vision.simplify(
-                self.vision.ocr_text(
-                    frame,
-                    "界面分类加载",
-                    relative_roi=CLASSIFY_LOADING_RELATIVE_ROI,
+        # Read again when empty, as before: the map name read here lets
+        # arrival skip the map page (last_loading_title).
+        with _vision_scope(self.vision, "full_reads"):
+            loading_text = normalize_text(
+                self.vision.simplify(
+                    self.vision.ocr_text(
+                        frame,
+                        "界面分类加载",
+                        relative_roi=CLASSIFY_LOADING_RELATIVE_ROI,
+                    )
                 )
             )
-        )
-        if "browndust" in loading_text:
+        if "browndust" in loading_text and logo_loading_dark(frame):
+            # The logo word on black; on a bright page it is the page's own
+            # art (人气投票's 「BROWNDUST2 CHARACTER VOTE」 marquee).
             return ScreenState.LOADING
         # The game has more than one loading screen (Leo 2026-11-05 「還有轉圈圈
         # 不能一言堂」); any of these is one, beside the logo above (4K PC
@@ -568,7 +616,12 @@ class Navigator(StoryCardNavigationMixin, SandboxNavigationMixin, TradeNavigatio
         return self.classify(frame)
 
     def _merchant_menu_in_frame(self, frame) -> bool:
-        """The merchant's 对话/商店 menu: its option bubbles and talent cards."""
+        """The merchant's 对话/商店 menu: its option bubbles, then its talent
+        cards or its F1/F2 keycaps (either one).
+
+        An account with no talent character (no 席比雅) gets the menu with no
+        天赋技能 cards (player v0.5.39 2026-12-12): read as no menu, 买 went
+        home and back for nearly an hour."""
         options_passed, _ = self._ocr_keywords_in_frame(
             frame,
             ("对话", "商店"),
@@ -583,7 +636,19 @@ class Navigator(StoryCardNavigationMixin, SandboxNavigationMixin, TradeNavigatio
             "跑商商人天赋技能",
             relative_roi=TRADE_MERCHANT_TALENTS_REGION,
         )
-        return bool(talents_passed)
+        return bool(talents_passed) or self._merchant_keycaps_in_frame(frame)
+
+    def _merchant_keycaps_in_frame(self, frame) -> bool:
+        """The menu's F1 and F2 keycaps (OCR reads 1 as I/l, 2 as a/z)."""
+        text = self.vision.ocr_text(
+            frame, "跑商商人菜单F1F2", relative_roi=TRADE_MERCHANT_KEYCAPS_REGION
+        )
+        words = [normalize_text(word) for word in str(text or "").split()]
+        shown = any(re.fullmatch(r"f[1il|]", word) for word in words) and any(
+            re.fullmatch(r"f[2az]", word) for word in words
+        )
+        self._status("商人菜单F1F2", "读到" if shown else "没读到")
+        return shown
 
     @staticmethod
     def _card_menu_text(text: str) -> bool:
@@ -772,7 +837,7 @@ class Navigator(StoryCardNavigationMixin, SandboxNavigationMixin, TradeNavigatio
                     continue
             self.task.sleep(interval)
         self.task.log_warning(
-            "跑商：还没认出主页（左边按钮字样、画面亮度、抽抽乐字样没有同时对上），"
+            f"{self._who()}：还没认出主页（左边按钮字样、画面亮度、抽抽乐字样没有同时对上），"
             f"left={last_left_hits}/{HOME_LEFT_COLUMN_REQUIRED_HITS}, "
             f"p95={last_p95:.0f}/{HOME_DIMMED_P95_THRESHOLD:.0f}, ocr={last_gacha_text or '-'}。"
         )
@@ -816,7 +881,7 @@ class Navigator(StoryCardNavigationMixin, SandboxNavigationMixin, TradeNavigatio
             )
             return True
         self.task.log_info(
-            "跑商：返回主页时确认更新公告遮挡，点击公告清理位置后重新严格确认主页，"
+            f"{self._who()}：返回主页时确认更新公告遮挡，点击公告清理位置后重新严格确认主页，"
             f"keywords={'+'.join(matched_group)}, p95={brightness:.0f}。"
         )
         self.task.operate_click(
@@ -909,7 +974,7 @@ class Navigator(StoryCardNavigationMixin, SandboxNavigationMixin, TradeNavigatio
                 return True
             self.task.sleep(interval)
         if not quiet:
-            self.task.log_warning(f"跑商：{name} OCR确认超时，OCR={last_text or '-'}。")
+            self.task.log_warning(f"{self._who()}：{name} OCR确认超时，OCR={last_text or '-'}。")
         return False
 
     def _ocr_keywords_in_frame(

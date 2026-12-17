@@ -38,6 +38,15 @@ def read(rows, traditional=False):
     ]
 
 
+def slime_up_frame():
+    """settle_1203_cn_before with the ↑ ribbon moved from 哥布林遗迹 to 史莱姆王国."""
+    page = sqh.reference_frame(frame("settle_1203_cn_before")).copy()
+    goblin = page[210:250, 236:268].copy()
+    page[329:369, 236:268] = goblin  # 史莱姆王国 title 119 px lower
+    page[210:250, 236:268] = page[90:130, 236:268]  # 狩猎场's plain corner
+    return page
+
+
 # 每日结算 at the top, before 一键进行 (settle_1203_cn_before), list ROI.
 BEFORE_CN = [
     ("风狩猎场", 257, 116, 148, 34),
@@ -111,17 +120,62 @@ class PageReadTest(unittest.TestCase):
             self.assertLessEqual(abs(titles[label] + sqh.MENU_BELOW_TITLE - menu_y), 3, label)
             self.assertLessEqual(abs(titles[label] + sqh.MAX_BELOW_TITLE - menu_y - 1), 3, label)
 
-    def test_double_pills(self):
+    def test_double_is_the_up_ribbon_not_the_difficulty_pill(self):
+        # Player via Leo 12-09: 「史莱姆up好像也是打金币」.  12-03 was a 金币UP
+        # day: only 哥布林遗迹 has the ↑ ribbon, but 哥布林/史莱姆/圣石 (all
+        # 极难) have the 「+100%」 难度 pill, which was read as 「都双倍」.
         image = frame("settle_1203_cn_before")
         titles = sqh.hunt_row_titles(read(BEFORE_CN))
-        doubled = {label: sqh.badge_doubled(image, y) for label, y in titles.items()}
+        doubled = sqh.rows_doubled(image, titles)
         self.assertEqual(
-            doubled, {"狩猎场": False, "哥布林遗迹": True, "史莱姆王国": True, "圣石洞穴": True}
+            doubled, {"狩猎场": False, "哥布林遗迹": True, "史莱姆王国": False, "圣石洞穴": False}
         )
-        self.assertEqual(sqh.double_case(doubled), "都")
-        self.assertEqual(sqh.double_case({"哥布林遗迹": True}), "金币")
+        self.assertEqual(sqh.double_case(doubled), "金币")
+        self.assertEqual(sqh.double_case({"哥布林遗迹": True, "史莱姆王国": True}), "都")
         self.assertEqual(sqh.double_case({"史莱姆王国": True}), "史莱姆")
         self.assertIsNone(sqh.double_case({"圣石洞穴": True}))
+
+    def test_slime_up_day_reads_slime_only(self):
+        # The same page with the ribbon on 史莱姆王国 instead (a 史莱姆UP day;
+        # made from the 12-03 frame: the ribbon moved down one row).
+        image = slime_up_frame()
+        titles = sqh.hunt_row_titles(read(BEFORE_CN))
+        doubled = sqh.rows_doubled(image, titles)
+        self.assertEqual(
+            doubled, {"狩猎场": False, "哥布林遗迹": False, "史莱姆王国": True, "圣石洞穴": False}
+        )
+        self.assertEqual(sqh.double_case(doubled), "史莱姆")
+
+    def test_up_ribbon_through_brightness_and_row_shift(self):
+        page = sqh.reference_frame(frame("settle_1203_cn_before")).astype(float)
+        titles = sqh.hunt_row_titles(read(BEFORE_CN))
+        variants = {
+            "dark 80%": page * 0.8,
+            "bright 120%": page * 1.2,
+            "gamma 1.5": 255 * (page / 255) ** 1.5,
+            "gamma 0.7": 255 * (page / 255) ** 0.7,
+            "-20": page - 20,
+            "+20": page + 20,
+            "HDR grey": page * 0.6 + 0.4 * page.mean(axis=2, keepdims=True),
+        }
+        for name, picture in variants.items():
+            picture = np.clip(picture, 0, 255).astype(np.uint8)
+            self.assertEqual(sqh.double_case(sqh.rows_doubled(picture, titles)), "金币", name)
+        image = frame("settle_1203_cn_before")
+        for moved in (-11, -6, 6, 11):  # the OCR title box drifting
+            shifted = {label: y + moved for label, y in titles.items()}
+            self.assertEqual(sqh.double_case(sqh.rows_doubled(image, shifted)), "金币", moved)
+
+    def test_no_ribbon_on_rows_hunted_or_under_a_window(self):
+        titles = sqh.hunt_row_titles(read(BEFORE_CN))
+        for name in (
+            "settle_1203_cn_after",
+            "settle_1203_cn_menu_hunt",
+            "settle_1203_cn_menu_crystal_end",
+            "settle_1203_cn_menu_goblin_player",
+            "settle_1205_cn_menu_crystal_scrolled_player",
+        ):
+            self.assertFalse(any(sqh.rows_doubled(frame(name), titles).values()), name)
 
     def test_one_click_lit_before_grey_after(self):
         self.assertTrue(sqh.one_click_lit(frame("settle_1203_cn_before")))
@@ -413,7 +467,7 @@ class ClearedTodayTest(unittest.TestCase):
 
 
 class ClearedFlow(sqh.SettleQuickHuntMixin):
-    """The real page reads (done rows, pills) on one frame; presses scripted."""
+    """The real page reads (done rows, ribbons) on one frame; presses scripted."""
 
     def __init__(self, page, rows):
         self.config = {}
@@ -459,29 +513,38 @@ class ClearedFlow(sqh.SettleQuickHuntMixin):
         return True
 
 
-class PillWordsTest(unittest.TestCase):
-    def test_pill_read_by_its_words(self):
-        boxes = read(BEFORE_CN)
-        titles = sqh.hunt_row_titles(boxes)
-        read_only = sqh.rows_doubled(None, titles, boxes)
-        self.assertEqual(
-            {"狩猎场": False, "哥布林遗迹": True, "史莱姆王国": True, "圣石洞穴": True}, read_only
-        )
-        # The words alone, or the colour alone: either one is enough.
-        before = frame("settle_1203_cn_before")
-        self.assertEqual(read_only, sqh.rows_doubled(before, titles, []))
-        self.assertEqual(read_only, sqh.rows_doubled(before, titles, boxes))
-        self.assertFalse(any(sqh.rows_doubled(frame("settle_1203_cn_after"), titles, read(AFTER_CN)).values()))
-
-    def test_pill_looked_at_again_while_none_is_seen(self):
+class RibbonLookTest(unittest.TestCase):
+    def test_ribbon_looked_at_again_while_none_is_seen(self):
         flow = ClearedFlow(None, BEFORE_CN)
-        flow._hunt_boxes = []  # first look: nothing read yet
-        looks = []
-        flow._reference_boxes = lambda *_a: looks.append(1) or read(BEFORE_CN)
+        pictures = [frame("settle_1203_cn_menu_hunt"), frame("settle_1203_cn_before")]
+        flow.capture_frame = lambda: pictures.pop(0)
         titles = sqh.hunt_row_titles(read(BEFORE_CN))
         doubled = flow._settle_doubled_now({k: titles[k] for k in ("哥布林遗迹", "史莱姆王国")})
-        self.assertEqual({"哥布林遗迹": True, "史莱姆王国": True}, doubled)
-        self.assertEqual(1, len(looks))
+        self.assertEqual({"哥布林遗迹": True, "史莱姆王国": False}, doubled)
+        self.assertEqual([], pictures)
+
+    def test_slime_up_page_sends_rice_to_the_players_slime_choice(self):
+        # The player's settings: 金币UP → 金币, 史莱姆UP → 狩猎场 (都双倍时 left 金币).
+        for traditional in (False, True):
+            flow = ClearedFlow(slime_up_frame(), BEFORE_CN)
+            if traditional:
+                flow._hunt_boxes = read(BEFORE_TW, True)
+            flow.config = {"金币双倍时": "金币", "史莱姆双倍时": "狩猎场", "都双倍时": "金币"}
+            flow._counts = {"狩猎场": 18, "圣石洞穴": 6}
+            self.assertTrue(flow._settle_quick_hunt_on_page(), traditional)
+            self.assertIn(("setup", "狩猎场"), flow.calls, traditional)
+            self.assertNotIn(("setup", "哥布林遗迹"), flow.calls, traditional)
+            self.assertIn(("one_click", ("狩猎场", "圣石洞穴")), flow.calls, traditional)
+
+    def test_gold_up_page_sends_rice_to_gold(self):
+        for traditional in (False, True):
+            flow = ClearedFlow(frame("settle_1203_cn_before"), BEFORE_CN)
+            if traditional:
+                flow._hunt_boxes = read(BEFORE_TW, True)
+            flow.config = {"金币双倍时": "金币", "史莱姆双倍时": "狩猎场", "都双倍时": "狩猎场"}
+            flow._counts = {"哥布林遗迹": 18, "圣石洞穴": 6}
+            self.assertTrue(flow._settle_quick_hunt_on_page(), traditional)
+            self.assertIn(("one_click", ("哥布林遗迹", "圣石洞穴")), flow.calls, traditional)
 
 
 class OldRouteNotWalkedTest(unittest.TestCase):
@@ -696,16 +759,17 @@ STONES_1205 = {"火": 36274, "水": 31199, "风": 32814, "光": 24305, "暗": 15
 
 class LockedCaveTest(unittest.TestCase):
     def test_locked_caves_are_read_on_both_clients(self):
-        rows = sqh.cave_rows(read(CAVES_END_CN))
-        self.assertEqual({"风": False, "光": True, "暗": True}, {k: v[1] for k, v in rows.items()})
+        def locks(boxes):
+            return {k: sqh.cave_locked(boxes, box) for k, box in sqh.cave_boxes(boxes).items()}
+
+        self.assertEqual({"风": False, "光": True, "暗": True}, locks(read(CAVES_END_CN)))
         tw = [
             ("風之洞穴", 640, 411, 80, 24),
             ("光明洞穴", 640, 511, 80, 24),
             ("消滅該難度的首領後即可進行", 970, 511, 258, 24),
             ("黑暗洞穴", 640, 611, 80, 24),
         ]
-        rows = sqh.cave_rows(read(tw, traditional=True))
-        self.assertEqual({"风": False, "光": True, "暗": False}, {k: v[1] for k, v in rows.items()})
+        self.assertEqual({"风": False, "光": True, "暗": False}, locks(read(tw, traditional=True)))
 
     def test_grey_confirm(self):
         self.assertTrue(sqh.confirm_greyed(frame("settle_1205_cn_menu_crystal_locked")))
@@ -726,7 +790,7 @@ class CaveFlow(sqh.SettleQuickHuntMixin):
         self.chosen = None
         self.logs = []
 
-    def _quick_hunt_stone_elements(self):
+    def _settle_cave_preferences(self):
         return list(self._prefs)
 
     def _settle_list_boxes_now(self, _name):
@@ -745,10 +809,10 @@ class CaveFlow(sqh.SettleQuickHuntMixin):
             image[y - 5 : y + 6, sqh.RADIO_X - 5 : sqh.RADIO_X + 6] = 220
         return image
 
-    def _click_reference(self, x, y, after_sleep=0.0):
-        self.clicks.append((x, y))
-        if x == sqh.RADIO_X:
-            self.chosen = y
+    def _click_reference_box(self, box, after_sleep=0.0):
+        y = float(box.y) + float(box.height) / 2
+        self.clicks.append((round(float(box.x) + float(box.width) / 2), round(y)))
+        self.chosen = y
 
     def press_and_confirm(self, _label, press, confirmed, still_before=None, timeout=0.0, **_kw):
         press()
@@ -764,9 +828,10 @@ class CaveFlow(sqh.SettleQuickHuntMixin):
 class LockedCaveFlowTest(unittest.TestCase):
     def test_least_held_open_cave_is_chosen(self):
         flow = CaveFlow([CAVES_TOP_CN, CAVES_END_CN])
-        self.assertEqual(sqh.CAVE_PICKED, flow._settle_pick_cave("快速狩猎·圣石洞穴"))
+        self.assertIsNone(flow._settle_pick_cave("快速狩猎·圣石洞穴"))
         # 暗 and 光 locked: 水 (31199) is the least held open one.
-        self.assertEqual([(sqh.RADIO_X, 523)], flow.clicks)
+        self.assertEqual([(680, 523)], flow.clicks)
+        self.assertFalse(getattr(flow, "_settle_cave_skip", ""))
         self.assertTrue(any("改打水属性洞穴" in line for line in flow.logs), flow.logs)
 
     def test_every_cave_locked(self):
@@ -775,12 +840,14 @@ class LockedCaveFlowTest(unittest.TestCase):
         ]
         end = CAVES_END_CN + [("消灭该难度的首领后即可进行", 970, 411, 258, 24)]
         flow = CaveFlow([locked, end])
-        self.assertEqual(sqh.CAVE_ALL_LOCKED, flow._settle_pick_cave("快速狩猎·圣石洞穴"))
+        self.assertEqual(sqh.CAVE_LOCKED_NOTE, flow._settle_pick_cave("快速狩猎·圣石洞穴"))
+        self.assertEqual(sqh.CAVE_LOCKED_NOTE, flow._settle_cave_skip)
         self.assertEqual([], flow.clicks)
 
     def test_no_stone_counts_is_a_failure(self):
         flow = CaveFlow([CAVES_TOP_CN, CAVES_END_CN], prefs=())
-        self.assertEqual(sqh.CAVE_FAILED, flow._settle_pick_cave("快速狩猎·圣石洞穴"))
+        self.assertEqual("圣石数量没读到，不知道打哪个洞穴", flow._settle_pick_cave("快速狩猎·圣石洞穴"))
+        self.assertFalse(getattr(flow, "_settle_cave_skip", ""))
 
 
 class SetupFlow(sqh.SettleQuickHuntMixin):
@@ -811,7 +878,10 @@ class SetupFlow(sqh.SettleQuickHuntMixin):
         return True
 
     def _settle_pick_cave(self, _label):
-        return self.caves_by_level[self.level]
+        if self.caves_by_level[self.level] == "locked":
+            self._settle_cave_skip = sqh.CAVE_LOCKED_NOTE
+            return sqh.CAVE_LOCKED_NOTE
+        return None
 
     def capture_frame(self):
         return self.confirm_frame
@@ -842,22 +912,24 @@ class SetupFlow(sqh.SettleQuickHuntMixin):
 
 class LockedCaveSetupTest(unittest.TestCase):
     def test_all_locked_at_extreme_goes_down_a_difficulty(self):
-        caves = {2: sqh.CAVE_ALL_LOCKED, 1: sqh.CAVE_PICKED, 0: sqh.CAVE_PICKED}
+        caves = {2: "locked", 1: "picked", 0: "picked"}
         flow = SetupFlow(caves, frame("settle_1203_cn_menu_crystal_end"))
         self.assertTrue(flow._settle_hunt_setup(sqh.CRYSTAL, 476), flow.notes)
         self.assertEqual([2, 1], flow.tabs)
         self.assertEqual(["确认"], flow.presses)
 
-    def test_every_difficulty_locked_cancels(self):
-        caves = {2: sqh.CAVE_ALL_LOCKED, 1: sqh.CAVE_ALL_LOCKED, 0: sqh.CAVE_ALL_LOCKED}
+    def test_every_difficulty_locked_is_skipped(self):
+        # Skipped with Leo's 结算 line (YES-BD2 #125), not a failure reason.
+        caves = {2: "locked", 1: "locked", 0: "locked"}
         flow = SetupFlow(caves, frame("settle_1203_cn_menu_crystal_end"))
         self.assertFalse(flow._settle_hunt_setup(sqh.CRYSTAL, 476))
         self.assertEqual([2, 1, 0], flow.tabs)
         self.assertEqual(["取消"], flow.presses)
-        self.assertIn("锁着", flow.notes[0])
+        self.assertEqual([], flow.notes)
+        self.assertEqual(sqh.CAVE_LOCKED_NOTE, flow._settle_cave_skip)
 
     def test_grey_confirm_is_never_pressed(self):
-        flow = SetupFlow({2: sqh.CAVE_PICKED}, frame("settle_1205_cn_menu_crystal_locked"))
+        flow = SetupFlow({2: "picked"}, frame("settle_1205_cn_menu_crystal_locked"))
         self.assertFalse(flow._settle_hunt_setup(sqh.CRYSTAL, 476))
         self.assertEqual(["取消"], flow.presses)
         self.assertIn("灰的", flow.notes[0])

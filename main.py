@@ -202,8 +202,10 @@ if __name__ == "__main__":
 
         # 以管理员身份启动：Windows 确认一次，取代 ok-script 的「需要管理员权限」
         # 对话框（Leo, 2026-10-03）。桌面分身里不问。
-        from src.compat.elevate import relaunch_as_admin
+        from src.compat.elevate import relaunch_as_admin, take_clone_flag
 
+        # 桌面分身的视窗打开工具时带着「在分身里」的标记（YES-BD2 #110），先拿掉。
+        take_clone_flag()
         if relaunch_as_admin():
             raise SystemExit(0)
 
@@ -293,6 +295,12 @@ if __name__ == "__main__":
         with open(_crash_path, "a", encoding="utf-8") as _crash_log:
             faulthandler.enable(file=_crash_log, all_threads=True)
 
+            # Qt 自己说的致命原因（qFatal）也写进这个 crash log，不再只看到
+            # 「Aborted」（YES-BD2 #128, 2026-12-15）。
+            from src.compat.qt_messages import install as install_qt_messages
+
+            install_qt_messages(_crash_log)
+
             # 旧的空崩溃日志、过长的依赖日志、一周前的失败截图（Leo, 2026-10-05：
             # 别在玩家电脑里留太多文件）。
             from src.utils.disk_cleanup import clean_up
@@ -327,6 +335,12 @@ if __name__ == "__main__":
             from src.compat.launcher_shortcut import install_launcher_shortcut_fix
 
             install_launcher_shortcut_fix(os.path.dirname(os.path.abspath(sys.argv[0])))
+
+            # 关启动器前先拿掉它右下角的图示：强制结束会留下「殘影」，开几次
+            # 就一排 YES-BD2（Leo 2026-12-07）。
+            from src.compat.launcher_tray import install as install_launcher_tray_fix
+
+            install_launcher_tray_fix(script_dir=os.path.dirname(os.path.abspath(sys.argv[0])))
             _opening = False
             ok_instance.start()
     except Exception:

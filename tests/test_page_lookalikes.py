@@ -25,7 +25,7 @@ except ImportError:  # pragma: no cover - CI without OCR
 from src.tasks.map_trade.models import ScreenState
 from src.tasks.map_trade.navigator import Navigator
 from src.tasks.map_trade.vision import Vision
-from src.utils import field_battle, known_popups, title_screen
+from src.utils import field_battle, known_popups, pvp_repeat, terms_dialog, title_screen
 
 FIXTURES = Path(__file__).parent / "fixtures"
 MANIFEST = FIXTURES / "pages.json"
@@ -50,6 +50,8 @@ TRADE_STATES = {
     "price_list": ScreenState.SHOP,
     "teleport_map": ScreenState.AREA_MAP,
     "field_map": ScreenState.SANDBOX_MAP,
+    # The area map with its 「自动移动」 travel dialog over it.
+    "field_map_travel_dialog": ScreenState.SANDBOX_MAP,
     # The 珍藏集 page and the quick-switch bar both show the 剧情游戏卡 tab.
     "card_collection": ScreenState.CARD_MENU,
     "quick_switch_bar": ScreenState.CARD_MENU,
@@ -72,13 +74,21 @@ CHECKS = {
     # 「beside him on the field」 is the prompt with the menu closed.
     "商人互动按钮": (
         lambda nav, frame: nav._merchant_prompt_box(frame) is not None,
-        {"merchant_field", "merchant_menu"},
+        # Beside 洛兹, his prompt reads through the dimmed 立即前往 dialog.
+        {"merchant_field", "merchant_menu", "travel_dialog_square"},
     ),
     # 跑图 presses ≡ once more only while no menu row reads, and a tab once
     # more only while the bar's tab names show.
     "≡菜单": (
         lambda nav, frame: nav._nav_menu_shown(frame),
-        {"field_nav_menu"},
+        # The 立即前往 dialog opens over the still-listed menu.
+        {"field_nav_menu", "travel_dialog_nav_menu", "travel_dialog_square"},
+    ),
+    # 确认 is pressed again only while it reads (player v0.5.39 2026-12-13:
+    # left up over the field, the field wait ran out after 45 s).
+    "立即前往确认窗": (
+        lambda nav, frame: nav._travel_dialog_shown(frame),
+        {"travel_dialog_nav_menu", "travel_dialog_square", "field_map_travel_dialog"},
     ),
     "快速切换栏": (
         lambda nav, frame: nav._story_category_read(frame, "story")[1],
@@ -120,7 +130,8 @@ CHECKS = {
     # opens 选择频道 (player v0.2.29 2026-11-03, square buttons hidden).
     "频道按钮": (
         lambda nav, frame: _channel_button(nav, frame),
-        {"field_nav_menu", "square_hud_hidden"},
+        # The square's 「Ch.<n>」 stays readable under the 立即前往 dialog.
+        {"field_nav_menu", "square_hud_hidden", "travel_dialog_square"},
     ),
     # The dialog that button opens is the second cue: recovery never
     # presses the top-left spot again once it shows (player report
@@ -134,7 +145,16 @@ CHECKS = {
     # carries its title at the top left (player 4K v0.4.1 2026-11-19: 10
     # taps, never the back arrow).  No picture of a notice over 主页 that
     # reads the home signs yet: it may say yes on none of these.
-    "主页上的公告": (lambda nav, frame: _notice_over_home(nav, frame), set()),
+    # The 3.5周年 「成长支援30日」 notice over 主页 (YES-BD2 #111, v0.5.7
+    # 2026-12-04): the player's name 「生活老师」 read in the title box but is
+    # dimmed with 主页, so it is no title and the notice is tapped away.
+    # The 简中 「停止自动战斗」 dialog over 主页 (YES-BD2 #117) reads as one
+    # too (the 主页 signs read through the dimming): recovery's dialog look
+    # (_handle_dialog) comes first and presses its 取消.
+    "主页上的公告": (
+        lambda nav, frame: _notice_over_home(nav, frame),
+        {"home_notice_dimmed", "pvp_repeat_interrupt_cn"},
+    ),
     "抽卡结果页": (
         lambda nav, frame: _gacha_result(nav, frame),
         {"gacha_result"},
@@ -144,6 +164,12 @@ CHECKS = {
     "标题画面": (
         lambda nav, frame: title_screen.shown(nav.task.ocr(frame=frame), frame.shape),
         {"title", "title_starting"},
+    ),
+    # The game's 使用条款 dialog: nothing is pressed there, Esc least of all
+    # (it closed the game, live 4K 桌面分身 2026-12-06); recovery stops on it.
+    "使用条款弹窗": (
+        lambda nav, frame: terms_dialog.shown(nav.task.ocr(frame=frame)),
+        {"terms_dialog"},
     ),
     # While 「啟動遊戲中」 shows nothing is tapped.
     "启动游戏中": (
@@ -161,6 +187,17 @@ CHECKS = {
     "剧情黑底旁白": (
         lambda nav, frame: _story_narration(nav, frame),
         {"story_narration"},
+    ),
+    # 主页's recent card under a 镜中之战 重复战斗 (背景模式) opens these two
+    # (2K 桌面分身 2026-12-10): 「重复战斗中断」 gets only its 取消 (确认 would
+    # stop the battles), 「重复战斗结果」 the blank spot beside it.
+    "镜中之战重复战斗中断": (
+        lambda nav, frame: pvp_repeat.interrupt_cancel_box(nav.task.ocr(frame=frame)) is not None,
+        {"pvp_repeat_interrupt", "pvp_repeat_interrupt_cn"},
+    ),
+    "镜中之战重复战斗结果": (
+        lambda nav, frame: known_popups.repeat_result_spot(nav.task.ocr(frame=frame)) is not None,
+        {"pvp_repeat_result"},
     ),
     # 快速狩猎 presses ☰ once more only while no 「XX 设置」 title reads, over
     # both window heights (player 1080p v0.5.0 2026-12-03: the short
@@ -199,7 +236,7 @@ def _notice_over_home(nav, frame):
         HOME_LEFT_COLUMN_REQUIRED_HITS,
         PAGE_TITLE_RELATIVE_ROI,
         home_temporary_announcement_detected,
-        page_title_shown,
+        page_title_over_home,
     )
     from src.tasks.map_trade.navigator import HOME_DIMMED_P95_THRESHOLD
 
@@ -213,7 +250,7 @@ def _notice_over_home(nav, frame):
     ):
         return False
     title = nav.vision.ocr_text(frame, "页面标题", relative_roi=PAGE_TITLE_RELATIVE_ROI)
-    return not page_title_shown(title)
+    return not page_title_over_home(frame, title)
 
 
 def _story_row(frame):

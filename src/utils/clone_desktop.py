@@ -366,9 +366,38 @@ def in_clone() -> bool:
     """
     own = _session_of(os.getpid())
     console = _console_session()
-    if own is None or console is None or own == console:
+    if own is not None and console is not None and own == console:
+        return False
+    if launched_in_clone():
+        # The viewer said so (YES-BD2 #110): the search below missed the
+        # clone on a player's PC, and the tool there asked for Administrator.
+        return True
+    if own is None or console is None:
         return False
     return _viewer_in_other_session(own)
+
+
+# The viewer starts the tool in the clone with this flag, so the tool knows
+# where it is without searching (YES-BD2 #110, 2026-12-05: on a player's PC
+# the search missed it, the tool asked for Administrator inside the clone and
+# nothing ran).  main.py takes it off sys.argv and keeps it in CLONE_ENV, so a
+# restart of the tool in the clone (language change) still knows.
+CLONE_FLAG = "--in-clone"
+CLONE_ENV = "OK_BD2_IN_CLONE"
+
+
+def launched_in_clone(environ=None) -> bool:
+    environ = os.environ if environ is None else environ
+    return environ.get(CLONE_ENV) == "1"
+
+
+def take_clone_flag(argv: list[str], environ=None) -> bool:
+    """main.py, first thing: True when the viewer started this tool in the clone."""
+    environ = os.environ if environ is None else environ
+    if CLONE_FLAG in argv:
+        argv[:] = [arg for arg in argv if arg != CLONE_FLAG]
+        environ[CLONE_ENV] = "1"
+    return launched_in_clone(environ)
 
 
 def child_session_id() -> int | None:
@@ -416,6 +445,17 @@ def clone_open() -> bool:
     return _in_clone_session(_tool_names() | GAME_NAMES)
 
 
+def _remove_tray_icons(pid) -> int:
+    if not pid:
+        return 0
+    try:
+        from src.compat.tray_ghost import remove_tray_icons
+
+        return remove_tray_icons(pid)
+    except Exception:
+        return 0
+
+
 def end_clone(timeout: float = LOGOFF_WAIT_SECONDS) -> bool:
     """From outside: close the viewer and sign out the 桌面分身, as its X does.
 
@@ -431,6 +471,8 @@ def end_clone(timeout: float = LOGOFF_WAIT_SECONDS) -> bool:
     except ImportError:
         return False
     for pid in pids_named({"clonedesktop.exe"}):
+        # 强制结束前先拿掉它右下角的「桌面分身」图示，不留殘影（2K 2026-12-09）。
+        _remove_tray_icons(pid)
         try:
             process = psutil.Process(pid)
             process.terminate()
@@ -546,11 +588,13 @@ def is_admin() -> bool:
 
 
 def _tool_command() -> tuple[str, str]:
-    """How this tool was started, to start it the same way inside the clone."""
+    """How this tool was started, to start it the same way inside the clone,
+    with :data:`CLONE_FLAG` so the tool there knows it is in the clone."""
+    arguments = [arg for arg in sys.argv[1:] if arg != CLONE_FLAG] + [CLONE_FLAG]
     if getattr(sys, "frozen", False):
-        return sys.executable, subprocess.list2cmdline(sys.argv[1:])
+        return sys.executable, subprocess.list2cmdline(arguments)
     script = os.path.abspath(sys.argv[0])
-    return sys.executable, subprocess.list2cmdline([script, *sys.argv[1:]])
+    return sys.executable, subprocess.list2cmdline([script, *arguments])
 
 
 VIEWER_SOURCE = REPO / "tools" / "clone_desktop" / "CloneDesktop.cs"
@@ -631,7 +675,12 @@ def open_viewer(launch_tool: bool = True) -> bool:
     elevated opens the viewer through one Windows confirmation and the viewer
     starts the tool elevated.  False when the user said no to it.
     """
-    for stale in (LAUNCH_RESULT, END_REQUEST):
+    leftovers = [LAUNCH_RESULT, END_REQUEST]
+    if not viewer_running():
+        # No clone, so no tool reads it: a pause/stop pressed for a run whose
+        # clone then closed would otherwise stop the next clone's run.
+        leftovers.append(CONTROL_FILE)
+    for stale in leftovers:
         try:
             stale.unlink()
         except OSError:
@@ -768,7 +817,11 @@ def request_job(
         job["by_player"] = False
     if scheduled is not None:
         job["scheduled"] = scheduled
-    JOB_FILE.write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
+    # The tool in the clone may be reading the job at that moment: the safe
+    # writer tries the swap again a few times instead of failing the press.
+    from src.compat.safe_json import write_text_atomic
+
+    write_text_atomic(JOB_FILE, json.dumps(job, ensure_ascii=False))
 
 
 def write_atomic(path: Path, payload: bytes) -> None:
@@ -779,13 +832,22 @@ def write_atomic(path: Path, payload: bytes) -> None:
     os.replace(temp, path)
 
 
-def read_status(max_age: float) -> dict | None:
-    """The clone's last published run state, None when missing or older than ``max_age``."""
+def read_status(max_age: float, since: float | None = None) -> dict | None:
+    """The clone's last published run state, None when missing or older than
+    ``max_age``.  ``since`` (a ``time.time()``): only a state written after it,
+    so a state the tool of an earlier clone left behind does not count as the
+    new tool being up (Codex on #723, 2026-12-06)."""
     try:
         status = json.loads(STATUS_FILE.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    if not isinstance(status, dict) or time.time() - float(status.get("at", 0)) > max_age:
+    if not isinstance(status, dict):
+        return None
+    try:
+        at = float(status.get("at", 0))
+    except (TypeError, ValueError):
+        return None
+    if time.time() - at > max_age or (since is not None and at < since):
         return None
     return status
 
@@ -1345,19 +1407,58 @@ REMOTE_TOOL_FOLDERS = (
 
 def remote_tool(exe: str) -> bool:
     """The program is a remote-control program's (its name or its folder)."""
+    return bool(remote_tool_maker(exe))
+
+
+def remote_tool_maker(exe: str) -> str:
+    """Which remote-control program ``exe`` belongs to ("" when none): the
+    vendor folder or name prefix it matched, else its own file name.  All
+    programs of one remote tool (UU远程's GameViewer, GameViewerServer,
+    GameViewerHealthd...) share it."""
     path = os.path.normcase(exe or "").lower().replace("/", "\\")
     parts = [part for part in path.split("\\") if part]
     if not parts:
-        return False
-    if parts[-1] in REMOTE_TOOL_NAMES or parts[-1].startswith(REMOTE_TOOL_PREFIXES):
-        return True
-    return any(word in part for part in parts[:-1] for word in REMOTE_TOOL_FOLDERS)
+        return ""
+    name = parts[-1]
+    for prefix in REMOTE_TOOL_PREFIXES:
+        if name.startswith(prefix):
+            return prefix
+    for word in REMOTE_TOOL_FOLDERS:
+        if any(word in part for part in parts[:-1]):
+            return word
+    return name if name in REMOTE_TOOL_NAMES else ""
 
 
-def close_remote_tools() -> list[str]:
+# YES-BD2 #116 (2026-12-08, UU远程 4.48, v0.5.31): UU's service starts its
+# GameViewerServer.exe again in the clone each time it is closed there (the
+# player saw it 「反复在分身会话中启动，随后被YES-BD2的远控程序清理逻辑结束」,
+# also after restarting UU's service), and while the clone is open it never
+# starts one on the real desktop: the PC shows 离线 to every other device.
+# Closing such a program only takes the remote tool offline.  A remote tool
+# whose programs come back in the clone REMOTE_RESPAWN_TIMES times within
+# REMOTE_RESPAWN_SECONDS is its service's choice: it is left alone for as
+# long as this tool runs in the clone (the remote view then shows the
+# clone, but the PC stays online), and the player is told once.
+REMOTE_RESPAWN_TIMES = 2
+REMOTE_RESPAWN_SECONDS = 180.0
+_remote_closed_at: dict[str, list[float]] = {}
+remote_tools_left_open: set[str] = set()
+
+
+def _remote_respawned(maker: str, now: float) -> bool:
+    """``maker`` was closed REMOTE_RESPAWN_TIMES times lately and is back."""
+    recent = [at for at in _remote_closed_at.get(maker, []) if now - at <= REMOTE_RESPAWN_SECONDS]
+    _remote_closed_at[maker] = recent
+    return len(recent) >= REMOTE_RESPAWN_TIMES
+
+
+def close_remote_tools(left_now: list[str] | None = None) -> list[str]:
     """In the clone, close the remote-control programs running in this clone
     session; names of the ones closed.  Programs in any other session (the
-    real desktop) and the tool, the game and Windows' own are never closed."""
+    real desktop) and the tool, the game and Windows' own are never closed.
+    A remote tool its service keeps starting again in the clone is left
+    open from then on (see REMOTE_RESPAWN_TIMES); its name goes into
+    ``left_now`` the first time."""
     if not in_clone():
         return []
     try:
@@ -1369,6 +1470,7 @@ def close_remote_tools() -> list[str]:
     if own is None:
         return []
     closed = []
+    closed_makers: set[str] = set()
     for process in psutil.process_iter(["pid", "name", "exe"]):
         try:
             exe = process.info.get("exe")
@@ -1376,10 +1478,22 @@ def close_remote_tools() -> list[str]:
             if not exe or name in KEEP_NAMES:
                 continue
             normal = os.path.normcase(exe)
-            if normal.startswith(windows_dir) or not remote_tool(normal):
+            maker = "" if normal.startswith(windows_dir) else remote_tool_maker(normal)
+            if not maker or maker in remote_tools_left_open:
                 continue
             if _session_of(process.info["pid"]) != own:
                 continue
+            now = time.time()
+            if maker in closed_makers:
+                pass  # one more program of a tool closed on this same look
+            elif _remote_respawned(maker, now):
+                remote_tools_left_open.add(maker)
+                if left_now is not None:
+                    left_now.append(name or os.path.basename(normal))
+                continue
+            else:
+                closed_makers.add(maker)
+                _remote_closed_at.setdefault(maker, []).append(now)
             process.terminate()
             closed.append(name or os.path.basename(normal))
         except Exception:

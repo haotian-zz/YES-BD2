@@ -26,6 +26,10 @@ KEEP_AWAKE_CHECK_MS = 5000
 
 
 LATER_PAGES_DELAY_MS = 100
+# Pages are filled one at a time this long apart once the window is up
+# (Shell._warm_next_page), so their first opening is as quick as the next ones.
+WARM_PAGES_START_MS = 1200
+WARM_PAGES_GAP_MS = 120
 
 
 class LaterPages(dict):
@@ -156,6 +160,7 @@ class Shell(QObject):
         actions.on_started(self._after_start)
         window.switchTo(self.pages["home"])
         self._on_page_changed(stack.currentIndex())
+        self._show_crashed_run()
         from src.ui.shell import clone_flow
 
         clone_flow.run_pending_job_soon()
@@ -196,6 +201,43 @@ class Shell(QObject):
         self._start_keep_awake()
         # Once the window has painted.
         QTimer.singleShot(LATER_PAGES_DELAY_MS, guarded_build(self.pages))
+        self._warm_waiting: list[str] | None = None
+        QTimer.singleShot(WARM_PAGES_START_MS, self._warm_next_page)
+
+    def _show_crashed_run(self) -> None:
+        """The last 一键日常 the tool did not live to finish (player
+        2026-12-14 「跑到11项左右…自行退出，也没报错」): its 结算 says where
+        it broke off, and the 问题回报 keeps the crash log (run_alive)."""
+        from PySide6.QtWidgets import QApplication
+
+        from src.tasks import run_alive
+        from src.ui.shell.safe import guarded
+
+        app = QApplication.instance()
+        if app is not None:
+            # Closing the tool mid-run is no 「意外关闭」.
+            app.aboutToQuit.connect(guarded("run mark on quit", run_alive.note_quit))
+        report = guarded("crashed run", run_alive.recover)()
+        home = self.pages.get("home")
+        if report and home is not None and hasattr(home, "show_report"):
+            home.show_report(report)
+
+    def _warm_next_page(self) -> None:
+        """Fill the next page nobody opened yet, one per turn, while the
+        window is idle (Page.warm)."""
+        from src.ui.shell.safe import guarded
+
+        if self._warm_waiting is None:
+            self._warm_waiting = [key for key in self.pages if key != "home"]
+        while self._warm_waiting:
+            key = self._warm_waiting.pop(0)
+            page = self.pages.get(key)
+            warm = getattr(page, "warm", None)
+            if callable(warm) and not page.isVisible():
+                guarded(f"warm page {key}", warm)()
+                break
+        if self._warm_waiting:
+            QTimer.singleShot(WARM_PAGES_GAP_MS, self._warm_next_page)
 
     def _add_later_page(self, page: QWidget) -> None:
         page.setProperty("isStackedTransparent", True)
@@ -218,7 +260,9 @@ class Shell(QObject):
         task = data.current_task()
         here = (task is not None and task in data.onetime_tasks()) or data.waiting_for_login()
         paused = bool(getattr(task, "paused", False)) if task is not None else False
-        level = keep_awake.level_for(here, paused, clone_flow.busy_in_clone())
+        level = keep_awake.level_for(
+            here, paused, clone_flow.busy_in_clone(), keep_awake.on_clone_desktop()
+        )
         keep_awake.apply(level)
 
     # ------------------------------------------------------------ hotkeys
