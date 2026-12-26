@@ -312,11 +312,12 @@ class CollectorTest(unittest.TestCase):
             progress.mark_target("Q_cp1", CARD_BY_ID["Q_cp1"].targets[0].key)
             self.assertEqual([], progress.load().story_unfinished)
 
-    def test_no_bar_without_a_story_is_reported_and_retried_as_before(self):
+    def test_no_bar_without_a_story_is_reported_and_not_retried(self):
+        # 角色卡/活动卡 have a wheel of their own: a retry fails the same way (bd2 session 2026-10-31).
         result, events, _warnings, _task = self.run_cards(story=False)
-        self.assertGreater(events.count("Q_cp1"), 1)
+        self.assertEqual(1, events.count("Q_cp1"))
         self.assertNotIn(STORY_ONLY_STARTED, result.message)
-        self.assertIn("未确认采集技能栏", result.message)
+        self.assertIn("技能轮盘上没有能用的采集技能", result.message)
 
     def test_stuck_on_the_way_home_goes_on_with_the_next_card(self):
         def stuck():
