@@ -2362,6 +2362,8 @@ class StoryCardNavigationMixin:
         )
         return None
 
+    story_talk_skipped = False  # 「跳过」 pressed on this card: its 「跳过对话」 dialog may be up
+
     def _skip_story_talk(self, frame: np.ndarray) -> bool:
         """A card whose story was never played opens on its talk (bd2 session
         2026-11-01, 角色卡3: 「代号S莎拉」 speech bubbles, F1/F2/F3 top
@@ -2779,6 +2781,7 @@ class StoryCardNavigationMixin:
     ) -> NavigationResult:
         self._menu_confirmed = None
         self.opening_story_skipped = False
+        self.story_talk_skipped = False
         self._opening_story_presses = 0
         card = located.card
         confirmed = self._confirm_story_badge_before_click(
