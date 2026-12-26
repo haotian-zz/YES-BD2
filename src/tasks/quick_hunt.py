@@ -9,6 +9,7 @@ import cv2
 import numpy as np
 
 from src.utils.mouse_guard import clock as monotonic  # 等鼠标、等游戏出画面的时间不算
+from src.utils import player_fix
 from src.tasks.map_trade.models import TemplateSpec
 from src.tasks.task_vision_mixin import (
     REFERENCE_HEIGHT,
@@ -950,9 +951,10 @@ class QuickHuntFeatureMixin:
             if len(elements) > 1:
                 self.log_info(f"快速狩猎：{element}之洞穴还没通关过，不能快速狩猎，换下一个属性。")
         if result == "locked":
-            self.log_info(
-                f"快速狩猎：{'、'.join(elements)}之洞穴都还没通关过（按钮是「难度挑战」），"
-                "火把没打。请先在游戏里手动通关一次，或换一个圣石属性。"
+            player_fix.say(
+                self,
+                f"快速狩猎：{'、'.join(elements)}之洞穴都还没通关过（按钮是「难度挑战」），火把没打",
+                "请先在游戏里手动通关一次，或换一个圣石属性",
             )
             return False
         if result == "failed":
