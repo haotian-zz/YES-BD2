@@ -1186,11 +1186,12 @@ class Collector(SkillExecutionMixin):
         self._cards_lacking_skills = lacking_cards
         if skipped is not None or len(lacking_cards) < SKILL_BAR_EMPTY_STOP_CARDS:
             return skipped
-        message = (
+        message = player_fix.text(
             f"{len(lacking_cards)}张卡带上三个技能组都没有采集技能（探查、吸收、召集、压制），"
-            "技能栏里没装采集技能。请先在游戏里把采集技能装进技能组，停止本次跑图"
+            "技能栏里没装采集技能，停止本次跑图",
+            "请先在游戏里把采集技能装进技能组",
         )
-        self.task.log_warning(f"地图采集：{message}。", notify=True)
+        self.task.log_warning(f"地图采集：{message}", notify=True)
         return CollectionResult(False, completed_submaps=completed_this_run, message=message)
 
     def _leave_battle(self, card, role) -> str:

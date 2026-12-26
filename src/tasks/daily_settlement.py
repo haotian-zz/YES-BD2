@@ -24,12 +24,12 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from time import monotonic
 from typing import Callable
 
 import numpy as np
 
 from src.tasks import business_entry
+from src.utils.mouse_guard import clock as monotonic  # 等鼠标、等游戏出画面的时间不算
 from src.utils.ocr_utils import keyword_match_count
 from src.utils.press_next import Next, press_next
 

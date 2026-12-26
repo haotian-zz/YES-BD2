@@ -971,13 +971,13 @@ def _recover_to_home(task, attempts: int) -> bool:
             # agreed (or filled in the birth date), and a waiting 一键日常
             # then carries on from here.
             why = AGE_WHY if outcome == "age" else TERMS_WHY
-            done = "填好后" if outcome == "age" else "同意后"
+            manual = "填好后请手动登录。" if outcome == "age" else "同意后请手动登录。"
             task._recovery_saw_title = True
             rearmed = _rearm_auto_login(task)
             task._recovery_why = why
             task.log_warning(
                 f"恢复主页：{why}。"
-                + (f"{done}自动登录会接着登录。" if rearmed else f"{done}请手动登录。"),
+                + (manual.replace("请手动登录", "自动登录会接着登录") if rearmed else manual),
                 notify=True,
             )
             _keep_failure_picture(task, navigator)
