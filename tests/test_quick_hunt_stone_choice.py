@@ -83,6 +83,7 @@ class ElementTest(unittest.TestCase):
         task.info_set = lambda *_args, **_kwargs: None
         logs = []
         task.log_info = lambda message, *_args, **_kwargs: logs.append(message)
+        task.log_warning = lambda message, *_args, **_kwargs: logs.append(message)
         task._quick_hunt_enter_crystal_cave = lambda: True
         task._quick_hunt_resource_empty = lambda _resource: False
         task._quick_hunt_stone_counts = lambda: dict(COUNTS)
