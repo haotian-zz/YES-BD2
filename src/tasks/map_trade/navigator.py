@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import contextlib
 import re
-from time import monotonic
 
 import numpy as np
 
+from src.utils.mouse_guard import clock as monotonic  # 等鼠标、等游戏出画面的时间不算
 from src.tasks.map_trade.card_status import CardStatusDetector
 from src.tasks.map_trade.models import COLLECTABLE_CARDS, MapPageMode, ScreenState
 from src.tasks.map_trade.navigator_constants import (
@@ -46,6 +46,7 @@ from src.tasks.map_trade.navigator_constants import (
     Q_SP6_SHOP_PRIORITY_TIMEOUT,
     QUICK_SWITCH_CARTRIDGE_REGION,
     QUICK_SWITCH_PAGE_KEYWORDS,
+    QUICK_SWITCH_PAGE_MIN_NAMES,
     QUICK_SWITCH_SCROLL_FOCUS_POINT,
     QUICK_SWITCH_SCROLL_INTERVAL,
     QUICK_SWITCH_SCROLL_POINT,
@@ -663,7 +664,7 @@ class Navigator(StoryCardNavigationMixin, SandboxNavigationMixin, TradeNavigatio
         店长游戏卡; the shop's list has no such word, so 每周奖励 beside one
         of the other two tabs is the bar as well.
         """
-        if "游戏卡珍藏" in text:
+        if "游戏卡珍藏" in text or "游戏卡带收藏" in text:  # 繁中 title without its 集
             return True
         beside = "店长游戏卡" in text or "最近" in text
         return beside and ("剧情游戏卡" in text or "每周奖励" in text)
@@ -995,6 +996,9 @@ class Navigator(StoryCardNavigationMixin, SandboxNavigationMixin, TradeNavigatio
             )
         normalized = normalize_text(self.vision.simplify(text))
         matched = sum(keyword_read(value, normalized) for value in required)
+        needed = len(required)
+        if tuple(keywords) == QUICK_SWITCH_PAGE_KEYWORDS:
+            needed = QUICK_SWITCH_PAGE_MIN_NAMES
         self._status(f"{name} OCR命中", f"{matched}/{len(required)}")
         near_miss.note(
             getattr(self.task, "log_info", None),
@@ -1002,10 +1006,10 @@ class Navigator(StoryCardNavigationMixin, SandboxNavigationMixin, TradeNavigatio
             required,
             normalized,
             matched,
-            len(required),
+            needed,
             found=keyword_read,
         )
-        return matched == len(required), text
+        return matched >= needed, text
 
     @staticmethod
     def _ocr_box_center(box) -> tuple[int, int] | None:

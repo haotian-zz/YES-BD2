@@ -16,13 +16,13 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from time import monotonic
 from types import SimpleNamespace
 
 import cv2
 import numpy as np
 
-from src.utils import click_jitter
+from src.utils.mouse_guard import clock as monotonic  # 等鼠标、等游戏出画面的时间不算
+from src.utils import click_jitter, server_wait
 from src.tasks.task_vision_mixin import (
     LOADING_TEMPLATE,
     REFERENCE_HEIGHT,
@@ -36,7 +36,7 @@ from src.utils.known_popups import (  # noqa: F401 - re-exported for the tasks
     REWARD_DIALOG_TITLES,
 )
 from src.utils.ocr_utils import keyword_match_count, normalize_ocr_text
-from src.utils.press_confirm import SLOW_PC_GRACE_SECONDS
+from src.utils.press_confirm import SERVER_WAIT, SLOW_PC_GRACE_SECONDS
 from src.utils.stop_exc import reraise_if_stopping
 from src.utils.wait_limits import (
     LOADING_MAX_SECONDS,
@@ -257,6 +257,7 @@ class ClaimPageMixin(TaskVisionMixin):
         return [
             SimpleNamespace(
                 name=getattr(box, "name", ""),
+                game_raw=getattr(box, "game_raw", ""),
                 x=float(box.x) * sx,
                 y=float(box.y) * sy,
                 width=float(box.width) * sx,
@@ -613,7 +614,13 @@ class ClaimPageMixin(TaskVisionMixin):
         if not outcome:
             self.info_set(f"{label}结果", "按钮一直亮着，未领到")
             self.log_info(f"{label}：按了领取，按钮一直亮着，没有领到。")
-            self._note_why(f"按了「{'/'.join(button.keywords)}」，按钮一直亮着，没领到")
+            if getattr(outcome, "reason", "") == SERVER_WAIT:
+                self._note_why(
+                    f"按了「{'/'.join(button.keywords)}」，"
+                    + server_wait.GIVE_UP_NOTE.format(seconds=server_wait.WAIT_MAX_SECONDS)
+                )
+            else:
+                self._note_why(f"按了「{'/'.join(button.keywords)}」，按钮一直亮着，没领到")
             self._save_flow_diagnostic(f"{self.claim_log_name}_{label}_claim_unconfirmed")
             return False
         return self._settle_after_claim(label, title_keywords, baseline)
@@ -766,10 +773,22 @@ class ClaimPageMixin(TaskVisionMixin):
         self._save_flow_diagnostic(f"{self.claim_log_name}_{label}_settle_failed")
         return False
 
+    def _escape_while_ring_stuck(self, label: str) -> bool:
+        """The game still waits for its server after a wait that ran out: it
+        takes no click, only Esc (YES-BD2 #138 #171; three back presses into
+        the ring cost 57 s a round, 2K 2026-12-23).  True when Esc was sent."""
+        from src.tasks.BaseBD2Task import _ring_stuck_lately
+
+        if not _ring_stuck_lately(self) or not self._server_ring_up():
+            return False
+        self.log_info(f"{label}：游戏还在转圈等服务器，点返回没用，按 Esc 离开这一页。")
+        return bool(self.tap_escape(after_sleep=1.0))
+
     def _leave_to_home(self, label: str, title_keywords: tuple[str, ...]) -> bool:
         for attempt in range(1, 4):
             self.info_set("当前阶段", f"{label}：返回主页")
-            self._click_reference(*BACK_BUTTON_POINT, after_sleep=1.0)  # 不用确认：循环三次，没回主页再按
+            if not self._escape_while_ring_stuck(label):
+                self._click_reference(*BACK_BUTTON_POINT, after_sleep=1.0)  # 不用确认：循环三次，没回主页再按
             if self._wait_for_home_confirmation(f"{label}返回主页", timeout=5.0):
                 return True
             if not self._title_visible(self.capture_frame(), title_keywords, label):
@@ -800,6 +819,12 @@ class ClaimPageMixin(TaskVisionMixin):
         summary said only 「普通战斗失败」, Leo 2026-10-10 「你應該確保你的log是有用的了吧」).
         """
         why = str(getattr(self, "_why", "") or "").strip().rstrip("。.")
+        from src.tasks.BaseBD2Task import _ring_stuck_lately
+
+        if _ring_stuck_lately(self) and server_wait.GIVE_UP_WORDS not in why:
+            # The step's own words (「切不到…」) hide the real cause (YES-BD2 #175).
+            waited = server_wait.GIVE_UP_NOTE.format(seconds=server_wait.WAIT_MAX_SECONDS)
+            why = self._why = f"{waited}；{why}" if why else waited
         text = f"{stage}失败：{why}" if why else f"{stage}失败"
         self.info_set("当前阶段", text)
         self.info_set("状态", f"{self.name}：{text}。")

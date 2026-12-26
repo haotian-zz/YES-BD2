@@ -33,6 +33,7 @@ from ok import Config
 from ok.util.file import get_relative_path
 from qfluentwidgets import FluentIcon
 
+from src.utils import player_fix
 from src.tasks.claim_page import ClaimButton
 from src.tasks.fiend_hunt import vision as fight_vision
 from src.tasks.fiend_hunt.fight import ScreenReadError, minutes_and_seconds, replay_fight
@@ -43,7 +44,7 @@ from src.tasks.RewardClaimTasks import _ClaimTaskBase
 from src.tasks.talos import stages
 from src.utils import accounts
 from src.utils.image_utils import template_match_response
-from src.utils.ocr_utils import keyword_match_count
+from src.utils.ocr_utils import keyword_match_count, word_centre_x
 from src.utils.press_confirm import wait_for
 from src.utils.wait_limits import STUCK_SECONDS
 
@@ -76,6 +77,7 @@ MARKS_SETTLE = 1.2  # the ✕ fades in after the list shows
 # The stage's popup (2K PC 2026-10-28): 「关卡N 普通」 top left, 战斗 bottom
 # right, ✕ top right.
 POPUP_TITLE_ROI = (500, 290, 260, 60)
+POPUP_TITLE = re.compile(r"(?:关卡|stage)\s*(\d+)", re.IGNORECASE)  # English client 2K 2026-12-24: 「Stage 1」
 POPUP_BATTLE_ROI = (1100, 735, 300, 75)
 POPUP_BATTLE_POINT = (1243, 770)
 POPUP_CLOSE_POINT = (1407, 280)
@@ -417,7 +419,7 @@ class TalosTask(_ClaimTaskBase):
     def _popup_visible(self, frame=None, stage: int | None = None) -> bool:
         frame = self.capture_frame() if frame is None else frame
         text = self._text_in(frame, POPUP_TITLE_ROI, "关卡标题")
-        found = re.search(r"关卡\s*(\d+)", text.replace("關", "关"))
+        found = POPUP_TITLE.search(text.replace("關", "关"))
         if found is None:
             return False
         return stage is None or int(found.group(1)) == stage
@@ -473,10 +475,10 @@ class TalosTask(_ClaimTaskBase):
                 return True
             self._stop_auto_battle(stage)
             self._leave_fight("游戏自己在自动战斗")
-        self._note_why(
+        self._note_why(player_fix.mark(
             f"第 {stage} 关一进去游戏就在自动战斗，关掉后再进还是一样"
             "（战斗画面右上角 ⟳ 的自动战斗请先关掉）"
-        )
+        ))
         return False
 
     def _enter_stage(self, stage: int) -> bool:
@@ -809,12 +811,7 @@ def word_centre(box, words: tuple[str, ...]) -> float | None:
     """x of one of ``words`` inside an OCR box, which may hold the labels of
     neighbouring icons too (主页 2K clone: 「战术教材通行证快速狩猎」 as one
     box): the share of the text before the word, of the box's width."""
-    text = str(getattr(box, "name", "") or "")
-    for word in words:
-        start = text.find(word)
-        if start >= 0:
-            return box.x + box.width * (start + len(word) / 2) / len(text)
-    return None
+    return word_centre_x(box, words)
 
 
 def _layout(count: int | None) -> tuple[tuple[int, ...], tuple[int, ...], int]:

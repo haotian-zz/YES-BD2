@@ -31,11 +31,11 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from time import monotonic
 
 import cv2
 import numpy as np
 
+from src.utils.mouse_guard import clock as monotonic  # 等鼠标、等游戏出画面的时间不算
 from src.tasks.claim_page import (
     CLAIM_GREY,
     claim_button_dimmed,
@@ -44,7 +44,7 @@ from src.tasks.claim_page import (
     ClaimPageMixin,
 )
 from src.utils.list_end import ListEnd
-from src.utils.ocr_utils import normalize_ocr_text
+from src.utils.ocr_utils import normalize_ocr_text, title_word_read
 from src.utils.stop_exc import reraise_if_stopping
 
 LABEL = "每日结算"
@@ -101,9 +101,9 @@ REFERENCE_SIZE = (1920, 1080)
 ONE_CLICK_POINT = (1613, 1025)
 ONE_CLICK_BOX = (1450, 1010, 330, 30)
 ONE_CLICK_LIT_MIN = 150  # lit ≈ 205, grey ≈ 82
-ONE_CLICK_WORDS = ("一键进行",)
 PROGRESS_WORDS = ("正在进行每日结算", "进行中")
-REWARD_WORDS = ("reward", "点击画面即可返回", "点击画面将回到")
+REWARD_TITLE = ("reward",)
+REWARD_WORDS = ("点击画面即可返回", "点击画面将回到")
 REWARD_COUNT = re.compile(r"获得(\d+)种")
 REWARD_ROI = (560, 140, 800, 860)
 REWARD_WAIT_SECONDS = 60.0
@@ -250,7 +250,9 @@ class SettleRow:
 # old popup's 餐馆营业额现状, 魚籠捕獲現狀 becomes 渔笼收获情况.
 RESTAURANT_SALES = SettleRow("餐馆营业额", ("餐馆营业额", "餐厅营业额", "营业额现状"))
 REGULARS = SettleRow("格鲁菲餐厅常客", ("格鲁菲餐厅",), ("熟客", "常客"))
-FISH_TRAP = SettleRow("渔笼", ("渔笼收获", "鱼笼捕获", "渔笼", "鱼笼"))
+# 4K 繁中 12-19: the whole-list read gave 魚龍捕獲現狀 (籠 read as 龍) about
+# half the time, which no 繁中 phrase turns back, and the row was missed.
+FISH_TRAP = SettleRow("渔笼", ("渔笼收获", "鱼笼捕获", "渔笼", "鱼笼", "鱼龙捕获", "渔龙收获"))
 MISSION_REWARDS = SettleRow("任务奖励", ("任务奖励",), ("每日任务·每周任务", "每周任务"))
 # 简中 解放版 12-03 calls the row 玩法奖励 (live read at (257,767)).
 CONTENT_REWARDS = SettleRow("游戏内容奖励", ("游戏内容奖励", "内容奖励", "玩法奖励", "玩法獎勵"))
@@ -586,9 +588,12 @@ class DailySettleMixin(ClaimPageMixin):
     def _settle_reward_seen(self) -> tuple[bool, bool, str]:
         boxes = self._reference_boxes(self.capture_frame(), REWARD_ROI, "一键进行结果")
         text = normalize_ocr_text(self._boxes_text(boxes))
-        reward = (any(word in text for word in REWARD_WORDS) or bool(REWARD_COUNT.search(text))) and not any(
-            word in text for word in PROGRESS_WORDS
+        shown = (
+            title_word_read(boxes, REWARD_TITLE)
+            or any(word in text for word in REWARD_WORDS)
+            or bool(REWARD_COUNT.search(text))
         )
+        reward = shown and not any(word in text for word in PROGRESS_WORDS)
         paid = any(word in text for word in PAID_WORDS)
         return reward, paid, text
 

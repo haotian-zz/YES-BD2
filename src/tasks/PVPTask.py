@@ -1,12 +1,13 @@
 import re
 from pathlib import Path
-from time import monotonic
 
 import cv2
 import numpy as np
 from ok.task.exceptions import FinishedException, TaskDisabledException
 from qfluentwidgets import FluentIcon
 
+from src.utils.mouse_guard import clock as monotonic  # 等鼠标、等游戏出画面的时间不算
+from src.utils import player_fix
 from src.tasks.BaseBD2Task import (
     FIEND_HUNT_REWARD_DISMISS_TEXT,
     FIEND_HUNT_REWARD_TITLE,
@@ -16,8 +17,9 @@ from src.tasks.BaseBD2Task import (
 )
 from src.tasks.map_trade.models import MatchResult, TemplateSpec
 from src.tasks import run_report
-from src.utils import known_popups, task_vision
+from src.utils import game_language, known_popups, task_vision
 from src.utils.calibration import FHD_1080, HD_720, QHD_1440
+from src.utils.chinese import to_simplified
 from src.utils.cartridge_collection import (
     BATTLE_ROW_PATTERNS,
     COLLECTION_KEY,
@@ -47,6 +49,8 @@ from src.utils.cartridge_quick_switch import (
     RECENT_CATEGORY_LABEL,
     STORY_CATEGORY_LABEL,
     lit_tab_ratio,
+    complete_tab_names,
+    page_names_read,
 )
 from src.utils.colour_rules import switch_knob_side, switch_yellow_ratio
 from src.utils.free_switch import ensure_free_switch_on
@@ -69,6 +73,8 @@ from src.utils.pvp_repeat import (
     RUNNING,
     RepeatState,
     background_row_read,
+    has_repeat_word,
+    icon_press_point,
     merge_states,
     parse_repeat_state,
     started_toast_read,
@@ -162,6 +168,8 @@ PVP_CARTRIDGE_SLOT_POINT = (152 / REFERENCE_WIDTH, 930 / REFERENCE_HEIGHT)
 PVP_AUTO_BATTLE_SCREEN_ROI = (1470, 910, 170, 150)
 # Pre-battle header (1920x1080): season state (结束) and rank under the medal.
 PVP_SEASON_HEADER_ROI = (220, 10, 420, 90)
+# 「Repeat Battle」 is wider than 自动战斗 (x 1451..1588; 「Rotate」 ends 1433).
+PVP_AUTO_BATTLE_SCREEN_ROI_EN = (1438, 910, 202, 150)
 # Reference ROI for the multiplier value in the main auto-battle popup. The value
 # sits directly left of the settings gear (reference x ≈ 868 at 1280x720); the ROI
 # must exclude the gear, otherwise the OCR det box merges it into the value and the
@@ -195,6 +203,8 @@ PVP_MULTIPLIER_CONFIRM_SCREEN_POINT = (1383, 1007)  # 2560×1440 参考
 PVP_SETTING_CONFIRM_REFERENCE_ROI = (700, 700, 600, 100)  # 1920×1080 参考
 PVP_SETTING_CONFIRM_PATTERNS = [r"^确[认定]$"]
 PVP_AUTO_BATTLE_MENU_OCR_REFERENCE_ROI = (327, 165, 417, 156)  # 1280×720 参考
+# 「Use Free Blood Cocktail Only」 runs up to its switch.
+PVP_AUTO_BATTLE_MENU_OCR_REFERENCE_ROI_EN = (327, 165, 520, 156)  # 1280×720 参考
 PVP_BATTLE_ONGOING_OCR_REFERENCE_ROI = (50, 576, 203, 69)  # 1280×720 参考
 PVP_MULTIPLIER_SETTING_OCR_REFERENCE_ROI = (451, 101, 379, 184)  # 1280×720 参考
 PVP_MULTIPLIER_SETTING_VALUE_OCR_REFERENCE_ROI = (596, 372, 105, 50)  # 1280×720 参考
@@ -205,7 +215,6 @@ PVP_RESULT_BASE_MINUTES = 20.0
 # bottom right reads 「重复战斗中 0/3」 / 「重复战斗完成 3/3」.
 PVP_REPEAT_ICON_REFERENCE_ROI = (110, 135, 450, 190)
 PVP_REPEAT_CARD_REFERENCE_ROI = (1630, 935, 200, 60)
-PVP_REPEAT_ICON_PATTERNS = [r"重复战斗", r"反复战斗", r"自动战斗"]
 # The 一键日常 report row says how far the background battles got (Leo
 # 2026-12-05 「報表出來時還沒打完 報表要寫進度」「鏡中之戰 17/20 類似這樣」).
 PVP_REPORT_ROW = "自动PVP"
@@ -213,6 +222,9 @@ PVP_REPORT_PREFIX = "后台战斗"
 # Looking for 主页 with the icon after 开始战斗 (the PVP exit loading only
 # stretches it, as for every load).
 PVP_BACKGROUND_HOME_SECONDS = STUCK_SECONDS
+# Looks at a notice over 主页 (a tap a second) while the 重复战斗 icon is
+# waited for after the start.
+PVP_START_NOTICE_CLEARS = 8
 # Looks for the icon at 主页 (a frame still drawing can miss it), this far apart.
 PVP_REPEAT_LOOKS = 2
 PVP_REPEAT_LOOK_EVERY = 1.0
@@ -237,10 +249,23 @@ PVP_SERVER_ERROR_STILL_SECONDS = 2.0
 # 「結束」.  Either one, seen only when the press opened nothing, means the
 # season is settling: 镜中之战 is skipped, not failed.  Reference 1920×1080.
 PVP_SEASON_SETTLING_TOAST_ROI = (480, 100, 960, 300)
-PVP_SEASON_SETTLING_TOAST_WORDS = ("赛季结算",)
-PVP_SEASON_ENDED_ROI = (225, 20, 200, 45)
+# Leo 2026-12-21 「畫面會寫結算中」: 「结算中」 counts as well as 「赛季结算」.
+PVP_SEASON_SETTLING_TOAST_WORDS = ("赛季结算", "结算中")
+# The whole season line at the top left of the pre-battle screen.  A running
+# season reads 「第168赛季 › 还剩1天」 (简中) / 「賽季169 › 剩下6日」 (繁中);
+# while settling the time is gone (#164: 「第168赛季 ›」 alone) or 「结束」.
+# (225,20,200,45) cut the line: real OCR read only 「第168」 on #164's frame.
+PVP_SEASON_ENDED_ROI = (200, 10, 360, 50)
+# First look after 战斗开始 (s).  It was 2 s, and a toast shorter than that
+# was never seen (#164: four presses, no cue in any later frame).
+PVP_BATTLE_START_FIRST_LOOK = 0.3
 PVP_SEASON_ENDED_WORDS = ("结束",)
 PVP_SEASON_SETTLING_NOTE = "镜中之战赛季结算中，无法进行镜中之战"
+# A press of 战斗开始 that starts nothing while the dialog, its cost and the
+# free count stay the same spent nothing: 镜中之战 is skipped, not failed
+# (YES-BD2 #164, v0.5.63 4K, Monday 02:18 UTC+8: four presses, no cue; Leo
+# 2026-12-21 「無法進行的時候跳過就好 不要算失敗」).
+PVP_NOT_STARTED_NOTE = "镜中之战按了「战斗开始」没开打，鸡尾酒没花，先跳过（赛季结算时会这样）"
 PVP_SERVER_ERROR_LOOK_EVERY = 2.0
 PVP_RESULT_WAIT_CAP_FACTOR = 2.0
 # After a timed-out wait, this many result labels read mean the result popup
@@ -294,7 +319,9 @@ STAGE_MOVE_OPTIONS = [STAGE_MOVE_CLICK, STAGE_MOVE_WASD]
 # Only this way round: a game set to click-to-move still takes WASD (Leo
 # 2026-11-06 「反過來不用 因為遊戲設定成點擊地板的話 其實是吃的到WASD的」).
 MOVE_MODE_NOTES = {
-    STAGE_MOVE_WASD: "点了画面没动，改用 WASD 才走到。移动方式可能设错了，请到「设置 → 移动方式」改成 WASD",
+    STAGE_MOVE_WASD: player_fix.mark(
+        "点了画面没动，改用 WASD 才走到。移动方式可能设错了，请到「设置 → 移动方式」改成 WASD"
+    ),
 }
 
 
@@ -358,6 +385,7 @@ PVP_COUNT_ROI = (700, 665, 530, 55)
 # How long a 场数 press may take to change the number before it is pressed again.
 PVP_COUNT_CONFIRM_SECONDS = 1.0
 PVP_START_BUTTON_ROI = (880, 780, 340, 65)
+START_COST_SCALES = (1.0, 2.0, 3.0)  # the start button, read until a cost shows
 PVP_FREE_COCKTAIL_ROI = (1560, 30, 330, 60)
 PVP_DIALOG_CANCEL_POINT = (803, 823)
 # A real promotion flow shows the confirm text while the page is still fading
@@ -429,6 +457,12 @@ def _moved_both_ways(before, after, steps) -> bool:
         if got * want <= 0 or abs(got) < DIAGONAL_MIN_SHARE * abs(want):
             return False
     return True
+
+
+
+def season_time_gone(text: str) -> bool:
+    """The season line is read but its 「还剩…」/「剩下…」 time is not."""
+    return "赛季" in text and "剩" not in text
 
 
 class PVPTask(BaseBD2Task):
@@ -613,6 +647,8 @@ class PVPTask(BaseBD2Task):
                 return self._return_home_from_pvp_hub()
             if start_state == "season_settling":
                 return self._leave_season_settling()
+            if start_state == "not_started":
+                return self._leave_season_settling(PVP_NOT_STARTED_NOTE)
             if start_state in ("ap_depleted", "ap_shortage"):
                 # Close the popup before any further stage click or return.
                 if not self._close_ap_shortage_popup():
@@ -930,7 +966,7 @@ class PVPTask(BaseBD2Task):
                 "卡带选择页 OCR 命中",
                 f"{match_count}/{len(QUICK_SWITCH_PAGE_PATTERNS)}",
             )
-            if match_count == len(QUICK_SWITCH_PAGE_PATTERNS):
+            if match_count == len(QUICK_SWITCH_PAGE_PATTERNS) or page_names_read(normalized):
                 return True
             self.sleep(interval)
 
@@ -1160,12 +1196,25 @@ class PVPTask(BaseBD2Task):
         mode = str(self.config.get("舞台移动方式", STAGE_MOVE_CLICK))
         return mode if mode in STAGE_MOVE_OPTIONS else STAGE_MOVE_CLICK
 
+    @staticmethod
+    def _auto_battle_label_roi() -> tuple[int, int, int, int]:
+        """Where the pre-battle screen writes 自动战斗, in the client's language."""
+        if game_language.client_is_english():
+            return PVP_AUTO_BATTLE_SCREEN_ROI_EN
+        return PVP_AUTO_BATTLE_SCREEN_ROI
+
+    def _auto_battle_menu_roi(self) -> tuple[int, int, int, int]:
+        """The top of the 自动战斗 dialog, with 仅使用免费鲜血鸡尾酒 in it."""
+        if game_language.client_is_english():
+            return self._mf_roi(*PVP_AUTO_BATTLE_MENU_OCR_REFERENCE_ROI_EN)
+        return self._mf_roi(*PVP_AUTO_BATTLE_MENU_OCR_REFERENCE_ROI)
+
     def _pre_battle_visible(self) -> bool:
         found, _text = self._wait_for_ocr_patterns(
             [r"自动战斗", r"自动"],
             timeout=0.6,
             name="PVP 战前画面",
-            roi=PVP_AUTO_BATTLE_SCREEN_ROI,
+            roi=self._auto_battle_label_roi(),
         )
         return found
 
@@ -1497,7 +1546,7 @@ class PVPTask(BaseBD2Task):
                 [r"自动战斗", r"自动"],
                 timeout=menu_timeout,
                 name="PVP 自动战斗",
-                roi=PVP_AUTO_BATTLE_SCREEN_ROI,
+                roi=self._auto_battle_label_roi(),
             )
             self.info_set("PVP 自动战斗 OCR", text or "-")
             if found_auto:
@@ -1595,7 +1644,7 @@ class PVPTask(BaseBD2Task):
 
     def _open_auto_battle_menu(self) -> bool:
         """Press 自动战斗 on the pre-battle screen until its menu shows."""
-        menu_roi = self._mf_roi(*PVP_AUTO_BATTLE_MENU_OCR_REFERENCE_ROI)
+        menu_roi = self._auto_battle_menu_roi()
         # 2026-09 客户端改版把按钮热区收到图标/背板上（RPT-20260905-201103），
         # OCR 标签中心点击不再打开弹窗；先点校准图标位，未验证到弹窗再兜底
         # 标签中心。BUG-20260906-01：网络波动会整枪吞掉点击，两级各一枪仍
@@ -1613,7 +1662,7 @@ class PVPTask(BaseBD2Task):
                 lambda: self._click_ocr_pattern_center(  # 不用确认：循环里轮流两种落点重点
                     [r"自动战斗", r"自动"],
                     name="PVP 自动战斗",
-                    roi=PVP_AUTO_BATTLE_SCREEN_ROI,
+                    roi=self._auto_battle_label_roi(),
                     after_sleep=1.0,
                 ),
             ),
@@ -1665,7 +1714,7 @@ class PVPTask(BaseBD2Task):
         Nothing is clicked blind: an unread button is left for recovery,
         which also only presses 取消/关闭.
         """
-        menu_roi = self._mf_roi(*PVP_AUTO_BATTLE_MENU_OCR_REFERENCE_ROI)
+        menu_roi = self._auto_battle_menu_roi()
         for _layer in range(2):
             open_, _text = self._wait_for_ocr_patterns(
                 [r"鲜血鸡尾酒"], timeout=1.0, name="PVP 自动战斗菜单", roi=menu_roi
@@ -1734,7 +1783,9 @@ class PVPTask(BaseBD2Task):
         outcome = self.press_and_confirm(
             "镜中之战「战斗开始」",
             lambda: self._click_screen_reference(
-                *PVP_BATTLE_START_SCREEN_POINT, after_sleep=2.0
+                # Looked at right away: the settlement toast floats only
+                # for a moment, and a 2 s sleep here never saw it (#164).
+                *PVP_BATTLE_START_SCREEN_POINT, after_sleep=PVP_BATTLE_START_FIRST_LOOK
             ),
             started,
             still_before=lambda: self._start_dialog_unchanged(multiplier),
@@ -1751,6 +1802,9 @@ class PVPTask(BaseBD2Task):
                 "开战前画面已关闭，按结算等待继续。"
             )
             return "started"
+        if self._start_dialog_unchanged(multiplier):
+            # Same dialog, same cost, same free count: nothing was spent.
+            return "not_started"
         self.log_warning(
             "镜中之战：按了「战斗开始」后仍停在开战前画面（或认不准），没有开打，不再按，停止。",
             notify=True,
@@ -1772,6 +1826,10 @@ class PVPTask(BaseBD2Task):
         if self._matches_any(battle_text, [PVP_BATTLE_ONGOING_PATTERN]):
             self.info_set("PVP 战斗中 OCR", battle_text)
             return "started"
+        # The short-lived settlement toast (one small box) before the slower
+        # whole-screen read lets it fade.
+        if self._season_settling_toast(frame):
+            return "season_settling"
 
         ap_text = self._ocr_text(frame, name="PVP AP不足")
         if getattr(self, "_background_on", False) and started_toast_read(ap_text):  # 有备案：没读到提示就看主页的自动战斗图标
@@ -1782,7 +1840,8 @@ class PVPTask(BaseBD2Task):
             if multiplier > 1:
                 return "ap_shortage"
             return "ap_depleted"
-        if self._season_settling_toast(frame):
+        if self._settling_words_in(ap_text, "PVP 赛季结算提示（整个画面）"):
+            # 「结算中」 written anywhere else on the screen.
             return "season_settling"
         if getattr(self, "_background_on", False):
             repeat = self._repeat_state_on(frame)
@@ -1797,7 +1856,7 @@ class PVPTask(BaseBD2Task):
         free_before = getattr(self, "_verified_free", None)
         if free_before is None:
             return False
-        menu_roi = self._mf_roi(*PVP_AUTO_BATTLE_MENU_OCR_REFERENCE_ROI)
+        menu_roi = self._auto_battle_menu_roi()
         for look in range(2):
             if look:
                 self.sleep(0.5)
@@ -1818,7 +1877,7 @@ class PVPTask(BaseBD2Task):
 
     def _start_dialog_gone(self) -> bool:
         """Neither the dialog's 鲜血鸡尾酒 nor 战斗开始 is read on two looks."""
-        menu_roi = self._mf_roi(*PVP_AUTO_BATTLE_MENU_OCR_REFERENCE_ROI)
+        menu_roi = self._auto_battle_menu_roi()
         for look in range(2):
             if look:
                 self.sleep(0.5)
@@ -2308,7 +2367,7 @@ class PVPTask(BaseBD2Task):
                 self.log_info(f"镜中之战：未能把战斗次数设为 {count}。")
                 return False
             if reached < count:
-                self.log_info(f"镜中之战：免费鸡尾酒只够 {reached} 场（设定 {count} 场）。")
+                self.log_info(f"镜中之战：免费鸡尾酒只够 {reached} 场（设置 {count} 场）。")
             count = reached
         return self._verify_free_cost(multiplier, count)
 
@@ -2388,7 +2447,7 @@ class PVPTask(BaseBD2Task):
             if cost != multiplier:
                 problems.append(f"每场消耗 {cost} 不等于倍数 {multiplier}")
             if count > 0 and battles != count:
-                problems.append(f"场数 {battles} 不是设定的 {count}")
+                problems.append(f"场数 {battles} 不是设置的 {count}")
             if total > free:
                 problems.append(f"合计 {total} 超过免费鸡尾酒 {free}")
                 if len(problems) == 1 and free < multiplier:
@@ -2410,9 +2469,11 @@ class PVPTask(BaseBD2Task):
         """The per-battle cost on 战斗开始 (None: unread)."""
         # A lone thin "1" after the cocktail icon is lost at 2K (live
         # 2026-09-29, 1x fallback): read the button enlarged as well.
+        # YES-BD2 #148 (v0.5.55, 1080p 1倍): 「战斗开始 🍹 1」 read as only
+        # 「战斗开始」 at 1x and 2x; 3x reads the 1 (player's frame).
         texts = []
         self._start_cost_texts = texts
-        for scale in (1.0, 2.0):
+        for scale in START_COST_SCALES:
             text = self._ocr_text(
                 frame, name="PVP 战斗开始", roi=PVP_START_BUTTON_ROI, ocr_scale=scale
             )
@@ -2626,6 +2687,7 @@ class PVPTask(BaseBD2Task):
         """After 开始战斗 with 背景模式: 主页 with the 重复战斗 icon (True) or
         the battle screen in front (False).  Loading only stretches the wait."""
         self.info_set("当前阶段", "确认背景开打（回到主页）")
+        self._start_notice_clears = 0
         wait = ProgressWait(
             monotonic(),
             stuck=PVP_BACKGROUND_HOME_SECONDS,
@@ -2649,12 +2711,36 @@ class PVPTask(BaseBD2Task):
                 if self._matches_any(battle, [PVP_BATTLE_ONGOING_PATTERN]):
                     self.log_info("镜中之战：开了背景模式，游戏却在前台开打，照旧等结算。")
                     return False
+                if self._clear_notice_over_home(frame):
+                    self.sleep(0.5)
+                    continue
             if wait.over(None, monotonic(), loading=loading):
                 self.log_info(
                     "镜中之战：开了背景模式，按开始后没看到主页的「重复战斗」，照旧等结算。"
                 )
                 return False
             self.sleep(0.5)
+
+    def _clear_notice_over_home(self, frame) -> bool:
+        """The game shows a picture notice on its way back to 主页 (2K
+        2026-12-25, 「MERRY CHRISTMAS」): 主页 is dimmed under it, the 重复战斗
+        icon can't be read and the fight was reported as failed.  Tapped
+        away the way the login does; True while one is up."""
+        clears = getattr(self, "_start_notice_clears", 0)
+        if clears >= PVP_START_NOTICE_CLEARS:
+            return False
+        _confirmed, left_hits, brightness, gacha_text = self._home_confirmation_signals(frame)
+        if not self.clear_temporary_home_announcement_if_needed(
+            left_hits=left_hits,
+            required_left_hits=HOME_LEFT_COLUMN_REQUIRED_HITS,
+            brightness=brightness,
+            brightness_threshold=self._home_p95_threshold(),
+            gacha_ocr_text=gacha_text,
+            context="镜中之战背景开打后回到主页",
+        ):
+            return False
+        self._start_notice_clears = clears + 1
+        return True
 
     def _background_started(self, multiplier: int) -> bool:
         """Leo 2026-12-05 「按下背景模式然後戰鬥後就可以放著不管進行下個動作了」:
@@ -2749,12 +2835,7 @@ class PVPTask(BaseBD2Task):
         self.log_info(f"镜中之战：主页显示{repeat.words()}，点开看结果再关掉。")
         opened = self.press_and_confirm(
             "镜中之战「重复战斗完成」图标",
-            lambda: self._click_ocr_pattern_center(
-                PVP_REPEAT_ICON_PATTERNS,
-                name="PVP 重复战斗图标",
-                roi=PVP_REPEAT_ICON_REFERENCE_ROI,
-                after_sleep=1.0,
-            ),
+            lambda: self._click_repeat_icon(after_sleep=1.0),
             self._repeat_result_up,
             still_before=lambda: self._repeat_now() is not None and not self._repeat_result_up(),
             timeout=PVP_REPEAT_RESULT_SECONDS,
@@ -2762,6 +2843,7 @@ class PVPTask(BaseBD2Task):
         )
         if not opened:
             self.log_info("镜中之战：点了「重复战斗」图标没看到结果，留给玩家自己点开。")
+            self._back_home_after_repeat_press()
             return False
         closed = self.press_and_confirm(
             "镜中之战「后台战斗结果」✕",
@@ -2780,6 +2862,51 @@ class PVPTask(BaseBD2Task):
         else:
             self.log_warning("镜中之战：后台战斗结果按 ✕ 没关掉。")
         return bool(closed)
+
+    def _click_repeat_icon(self, after_sleep: float = 1.0) -> bool:
+        """Press the 重复战斗 icon at its word's own place in the OCR box,
+        not the box's centre: 「公会联合战重复战斗」 came as one box on the 2K
+        daily 2026-12-18 and its centre (405,196) opened the 亲密度 page."""
+        frame = self.capture_frame()
+        if frame is None:
+            return False
+        roi = PVP_REPEAT_ICON_REFERENCE_ROI
+        boxes = self._ocr_boxes(frame, name="PVP 重复战斗图标", roi=roi)
+        left, top, _ = self._roi_frame(frame, roi)
+        frame_height, frame_width = frame.shape[:2]
+        for box in boxes:
+            text = to_simplified(str(getattr(box, "name", "")))
+            if not has_repeat_word(text):
+                continue
+            local_point = icon_press_point(box, text)
+            if local_point is None:
+                continue
+            point = (left + local_point[0], top + local_point[1])
+            self.info_set("PVP 重复战斗图标点击", f"({point[0]:.0f},{point[1]:.0f}) 字：{text}")
+            self._click_client(  # 不用确认：调用处 press_and_confirm 等结果弹窗
+                int(round(point[0])),
+                int(round(point[1])),
+                frame_width,
+                frame_height,
+                after_sleep=after_sleep,
+            )
+            return True
+        return False
+
+    def _back_home_after_repeat_press(self) -> None:
+        """The press may have opened another page (2K 2026-12-18: 亲密度);
+        the next item starts from 主页, so go back now."""
+        try:
+            if self._repeat_now() is not None:
+                return  # 有备案：图标还读得到 = 还在主页
+            from src.tasks.recovery import recover_to_home
+
+            self.log_info("镜中之战：按完「重复战斗」图标画面已经不是主页，先回主页。")
+            recover_to_home(self)
+        except (TaskDisabledException, FinishedException):
+            raise
+        except Exception as exc:
+            self.log_info(f"镜中之战：按完「重复战斗」图标回主页时出错：{exc!r}")
 
     def finish_background_battle(self, why: str = "") -> bool:
         """一键日常 calls this before 领取任务奖励 and at its end: one look at
@@ -2821,9 +2948,13 @@ class PVPTask(BaseBD2Task):
         text = self._ocr_text(
             frame, name="PVP 赛季结算提示", roi=PVP_SEASON_SETTLING_TOAST_ROI
         )
-        if not self._matches_any(text, list(PVP_SEASON_SETTLING_TOAST_WORDS)):  # 有备案：没读到就看左上角「结束」，都没有照常认作没开打
+        return self._settling_words_in(text, "PVP 赛季结算提示 OCR")
+
+    def _settling_words_in(self, text: str, info_key: str) -> bool:
+        """「赛季结算」/「结算中」 in ``text`` marks the season as settling."""
+        if not self._matches_any(text, list(PVP_SEASON_SETTLING_TOAST_WORDS)):  # 有备案：没读到就看整个画面和左上角赛季行，都没有就看框没变（没花）才跳过
             return False
-        self.info_set("PVP 赛季结算提示 OCR", text)
+        self.info_set(info_key, text)
         self._season_settling_seen = True
         return True
 
@@ -2836,15 +2967,19 @@ class PVPTask(BaseBD2Task):
         if self._season_settling_toast(frame):
             return True
         text = self._ocr_text(frame, name="PVP 赛季状态", roi=PVP_SEASON_ENDED_ROI)
-        if not self._matches_any(text, list(PVP_SEASON_ENDED_WORDS)):
+        if not (
+            self._matches_any(text, list(PVP_SEASON_ENDED_WORDS))
+            or self._matches_any(text, list(PVP_SEASON_SETTLING_TOAST_WORDS))
+            or season_time_gone(text)
+        ):
             return False
         self.info_set("PVP 赛季状态 OCR", text)
         return True
 
-    def _leave_season_settling(self) -> bool:
-        """Season settling: nothing was spent.  Close any dialog, step back to
-        the hub and go home; 一键日常 lists 镜中之战 as 跳过."""
-        note = PVP_SEASON_SETTLING_NOTE
+    def _leave_season_settling(self, note: str = PVP_SEASON_SETTLING_NOTE) -> bool:
+        """Season settling, or a 战斗开始 that started nothing: nothing was
+        spent.  Close any dialog, step back to the hub and go home; 一键日常
+        lists 镜中之战 as 跳过."""
         self.info_set("状态", f"{note}。")
         self.log_info(f"镜中之战：{note}，跳过，回主页。")
         run_report.add_current_note(note)
@@ -3674,15 +3809,18 @@ class PVPTask(BaseBD2Task):
         roi: tuple[int, int, int, int] | None = None,
         ocr_scale: float = 1.0,
     ) -> str:
-        return " ".join(
-            label
-            for label, _confidence in self._ocr_entries(
-                frame,
-                name,
-                roi,
-                ocr_scale=ocr_scale,
+        def read(area) -> str:
+            return " ".join(
+                label
+                for label, _confidence in self._ocr_entries(
+                    frame,
+                    name,
+                    area,
+                    ocr_scale=ocr_scale,
+                )
             )
-        )
+
+        return complete_tab_names(read(roi), roi, read)
 
     def _ocr_entries(
         self,

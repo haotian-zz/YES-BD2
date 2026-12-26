@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import re
-from time import monotonic
 
 from ok.task.exceptions import FinishedException, TaskDisabledException
 
+from src.utils.mouse_guard import clock as monotonic  # 等鼠标、等游戏出画面的时间不算
+from src.utils import player_fix
 from src.tasks.BaseBD2Task import (
     CARTRIDGE_RECENT_ENTRY_POINT,
     QUICK_SWITCH_HOME_LOOK_SECONDS,
@@ -90,7 +91,6 @@ from src.tasks.map_trade.navigator_constants import (
 from src.tasks.map_trade.trade_place import PLACE_CHAPTER1, trade_place
 from src.tasks.map_trade.trader_constants import (
     BUY_TO_SELL_SOLD_OUT_STABLE_HITS,
-    BUY_TO_SELL_SOLD_OUT_TEMPLATE,
     COOKING_BACK_POINT,
     SALE_AVAILABLE_PATTERN,
     SALE_CLOSE_POINT,
@@ -98,6 +98,7 @@ from src.tasks.map_trade.trader_constants import (
     SALE_DIALOG_TIMEOUT,
     SALE_OCR_INTERVAL,
     SALE_OWNED_PATTERN,
+    sold_out_template,
 )
 from src.tasks.map_trade.home_house import find_house
 from src.tasks.map_trade.vision import normalize_text
@@ -127,7 +128,7 @@ MERCHANT_MENU_CLOSE_LOOK_SECONDS = 2.0
 # The skill is full and must be starred up by the player (user choice,
 # 2026-09-28: skip buying and say so, never buy at full price).
 BARGAIN_UPGRADE_HINT = "强化砍价"
-BARGAIN_UPGRADE_MESSAGE = "砍价技能可以升星了，请先在游戏里手动升星；本次跳过购买。"
+BARGAIN_UPGRADE_MESSAGE = player_fix.mark("砍价技能可以升星了，请先在游戏里手动升星；本次跳过购买。")
 # 循环砍价 refuses a 砍价 popup that names a paid currency (never spend paid
 # resources); today's popup only shows the field currency icon and its cost.
 BARGAIN_PAID_WORDS = ("钻石", "付费", "鸡尾酒")
@@ -136,7 +137,7 @@ BARGAIN_PAID_MESSAGE = "砍价弹窗提到付费货币，为了不花钱没有�
 # 「你要做的就是跟玩家說要有席比雅」): with no 席比雅 the merchant's menu has
 # only 对话/商店.  买 is skipped with this line (as for the star-up, user
 # 2026-09-28: never buy at full price), 料理/卖 go on.
-NO_BARGAIN_TALENT_MESSAGE = (
+NO_BARGAIN_TALENT_MESSAGE = player_fix.mark(
     "商人菜单里没有「砍价」（左下角没有砍价天赋卡）：要有角色「席比雅」才能砍价买东西，"
     "请先在游戏里拿到席比雅。"
 )
@@ -1400,10 +1401,10 @@ class TradeNavigationMixin:
                 sold_out_hits = 0
             else:
                 consecutive_hits = 0
-                sold_out = self.vision.match(frame, BUY_TO_SELL_SOLD_OUT_TEMPLATE)
+                sold_out = self.vision.match(frame, sold_out_template())
                 sold_out_passed = not popup_present and self.vision.passes(
                     sold_out,
-                    BUY_TO_SELL_SOLD_OUT_TEMPLATE,
+                    sold_out_template(),
                 )
                 sold_out_hits = sold_out_hits + 1 if sold_out_passed else 0
                 self._status(

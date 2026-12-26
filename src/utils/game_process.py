@@ -10,6 +10,7 @@ from __future__ import annotations
 import ctypes
 import os
 
+from src.utils import player_fix
 from src.compat import real_pc_guard
 from src.game_path import get_game_exe_names
 from src.utils.process_snapshot import pids_named
@@ -28,9 +29,10 @@ def _game_processes() -> list | None:
     except AttributeError:
         return None
     own = ctypes.c_ulong(0)
-    session_of(os.getpid(), ctypes.byref(own))
+    own_read = session_of(os.getpid(), ctypes.byref(own))
     found = []
     unread = []
+    elsewhere = []
     # Toolhelp32 names (process_snapshot): psutil reads each name slowly for
     # a non-administrator session user (bd2 session 2026-10-22).
     for pid in pids_named(get_game_exe_names()):
@@ -39,12 +41,13 @@ def _game_processes() -> list | None:
         except psutil.NoSuchProcess:
             continue
         session = ctypes.c_ulong(0)
-        if session_of(pid, ctypes.byref(session)):
-            if session.value == own.value:
-                found.append(process)
-        else:
+        if not own_read or not session_of(pid, ctypes.byref(session)):
             unread.append(process)
-    if not unread:
+        elif session.value == own.value:
+            found.append(process)
+        else:
+            elsewhere.append(process)
+    if not unread and not elsewhere:
         return found
     # Windows would not say the session of a game process (YES-BD2 #123,
     # 2026-12-14 推測: the game run as administrator, the tool not: WGC and
@@ -53,12 +56,16 @@ def _game_processes() -> list | None:
     # started.  A second way: a visible window of that process on this
     # desktop (EnumWindows lists only this session's) is this session's game.
     # Still unknown: "cannot tell", never "closed".
+    # The same player on v0.5.49 (2026-12-15): still 「游戏没开」 with the
+    # window connected, so the two session numbers were read and differed (or
+    # the tool's own was not read, which counted as 0).  A window on this
+    # desktop is the better proof: it wins over the numbers.
     shown = _pids_with_windows()
-    if shown is None:
-        return found or None
-    found.extend(process for process in unread if process.pid in shown)
-    # No window here (yet): maybe this session's game still opening.
-    return found or None
+    if shown is not None:
+        found.extend(process for process in unread + elsewhere if process.pid in shown)
+    # An unread one without a window here (yet): maybe this session's game
+    # still opening.  One read as another session's is not ours: closed.
+    return found or (None if unread else [])
 
 
 def _pids_with_windows() -> set[int] | None:
@@ -86,7 +93,7 @@ TOKEN_QUERY = 0x0008
 TOKEN_ELEVATION = 20  # TOKEN_INFORMATION_CLASS.TokenElevation
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 
-GAME_ABOVE_TOOL_MESSAGE = (
+GAME_ABOVE_TOOL_MESSAGE = player_fix.mark(
     "游戏是用管理员身份打开的，YES-BD2 这次没有管理员权限，点不到游戏、也调不了游戏窗口。"
     "请关掉 YES-BD2 再打开（Windows 问要不要允许时按「是」），或者先关掉游戏，让 YES-BD2 来打开"
 )
@@ -101,6 +108,12 @@ def _tool_is_admin() -> bool:
 
 def _process_elevated(pid: int) -> bool | None:
     """The process runs as Administrator; None when Windows will not say."""
+    elevated = token_number(pid, TOKEN_ELEVATION)
+    return None if elevated is None else bool(elevated)
+
+
+def token_number(pid: int, kind: int) -> int | None:
+    """One number of the process's token; None when Windows will not say."""
     try:
         kernel32 = ctypes.windll.kernel32
         advapi32 = ctypes.windll.advapi32
@@ -115,13 +128,13 @@ def _process_elevated(pid: int) -> bool | None:
         if not advapi32.OpenProcessToken(ctypes.c_void_p(handle), TOKEN_QUERY, ctypes.byref(token)):
             return None
         try:
-            elevated = ctypes.c_ulong(0)
+            value = ctypes.c_ulong(0)
             size = ctypes.c_ulong(0)
             if not advapi32.GetTokenInformation(
-                token, TOKEN_ELEVATION, ctypes.byref(elevated), ctypes.sizeof(elevated), ctypes.byref(size)
+                token, kind, ctypes.byref(value), ctypes.sizeof(value), ctypes.byref(size)
             ):
                 return None
-            return bool(elevated.value)
+            return int(value.value)
         finally:
             kernel32.CloseHandle(token)
     finally:

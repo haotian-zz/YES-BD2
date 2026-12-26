@@ -35,6 +35,35 @@ class RangeTextTest(unittest.TestCase):
             self.assertEqual(chapter_filter(text), set(story) | {f"R{n}" for n in character})
 
 
+class OptionNameWidthTest(unittest.TestCase):
+    """With 微軟正黑 「最後再看一次每日結算」 broke into two lines although half the
+    row was free, and 首頁 no longer fitted one window (2026-12-23)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def _rows(self, name):
+        yield widgets.OptionRow(name)
+        yield widgets.SwitchRow(name, lambda: True, lambda _on: None)
+
+    def _lines(self, row, width):
+        row.resize(width, row.heightForWidth(width))
+        row.ensurePolished()
+        row.layout().activate()
+        label = row.label
+        return round(label.heightForWidth(label.width()) / label.fontMetrics().height())
+
+    def test_a_name_stays_on_one_line_while_there_is_room(self):
+        for name in ("最後再看一次每日結算", "三個難度打完推下一張卡帶", "名" * 24):
+            for row in self._rows(name):
+                self.assertEqual(self._lines(row, 700), 1, (type(row).__name__, name))
+
+    def test_a_name_still_breaks_when_there_is_no_room(self):
+        for row in self._rows("三個難度打完推下一張卡帶" * 2):
+            self.assertGreater(self._lines(row, 260), 1, type(row).__name__)
+
+
 class ConfigFormHintTest(unittest.TestCase):
     """Leo 2026-10-04: an ⓘ whose hover shows nothing is confusing."""
 
@@ -50,12 +79,12 @@ class ConfigFormHintTest(unittest.TestCase):
             config_description={"有说明": "看这里", "空说明": "  "},
         )
         form = config_form.ConfigForm(task)
-        self.assertEqual(len(form.findChildren(widgets.IconLabel)), 1)
-        label, _control, _sync = form._rows["有说明"]
-        self.assertEqual(label.toolTip(), "看这里")
-        self.assertIsNotNone(getattr(label, "_hint_filter", None))
+        row, _control, _sync = form._rows["有说明"]
+        self.assertFalse(row.tip.isHidden())
+        self.assertEqual(row.tip.toolTip(), "看这里")
+        self.assertIsNotNone(getattr(row.tip, "_hint_filter", None))
         for key in ("没说明", "空说明"):
-            self.assertEqual(form._rows[key][0].toolTip(), "")
+            self.assertTrue(form._rows[key][0].tip.isHidden())
 
     def test_listed_tasks_keep_only_the_chosen_hints(self):
         # 爛装's UR setting is gone (Leo 2026-10-11 「只拆 R/SR」): PVP keeps one.
@@ -66,8 +95,8 @@ class ConfigFormHintTest(unittest.TestCase):
             config_description = {"自动战斗": "说明一", "舞台移动方式": "说明二"}
 
         form = config_form.ConfigForm(PVPTask())
-        self.assertEqual(form._rows["自动战斗"][0].toolTip(), "")
-        self.assertEqual(form._rows["舞台移动方式"][0].toolTip(), "说明二")
+        self.assertEqual(form._rows["自动战斗"][0].tip.toolTip(), "")
+        self.assertEqual(form._rows["舞台移动方式"][0].tip.toolTip(), "说明二")
         self.assertIn("自动战斗", PVPTask.config)
 
     def test_long_hints_are_broken_into_lines(self):
@@ -397,6 +426,50 @@ class CloneRunStatusTest(unittest.TestCase):
         self.assertTrue(status["running"])
         self.assertEqual("正在打开游戏", status["stage"])
 
+    def test_what_the_task_counts_reaches_the_page_outside(self):
+        """Live 2K 2026-12-22: 自动钓鱼 in the 桌面分身 stayed at 0 fish outside."""
+        import json
+
+        from src.ui.shell import clone_flow
+
+        fishing = SimpleNamespace(
+            name="自动钓鱼", enabled=True, paused=False, start_time=5,
+            info={"状态": "等鱼上钩", "Log": "甩竿", "钓鱼": 2, "钓到": "2（跑掉 0）", "收竿": "18:30"},
+        )
+        with (
+            mock.patch("src.tasks.run_report.active", return_value=None),
+            mock.patch.object(data, "current_task", lambda: fishing),
+            mock.patch.object(data, "trigger_tasks", lambda: []),
+            mock.patch.object(data, "onetime_tasks", lambda: [fishing]),
+            mock.patch.object(clone_flow, "_waiting_job", None),
+            mock.patch.object(clone_flow, "own_version", lambda: "test"),
+        ):
+            status = json.loads(json.dumps(clone_flow.run_status(), ensure_ascii=False))
+        info = clone_flow.RemoteTask(status).info
+        self.assertEqual((2, "2（跑掉 0）", "18:30"), (info["钓鱼"], info["钓到"], info["收竿"]))
+        self.assertEqual(("等鱼上钩", "甩竿"), (info["状态"], info["Log"]))
+
+    def test_the_login_check_does_not_take_the_name_of_a_waiting_run(self):
+        from src.ui.shell import clone_flow
+
+        login = SimpleNamespace(name="自动登录游戏", enabled=True, paused=False, start_time=9, info={})
+        batch = SimpleNamespace(
+            name="一键完成日常", enabled=False, _start_after_login=True, paused=False, start_time=5
+        )
+        for tasks, name in (([batch], "一键完成日常"), ([], "自动登录游戏")):
+            with (
+                mock.patch("src.tasks.run_report.active", return_value=None),
+                mock.patch.object(data, "current_task", lambda: login),
+                mock.patch.object(data, "trigger_tasks", lambda: [login]),
+                mock.patch.object(data, "onetime_tasks", lambda tasks=tasks: tasks),
+                mock.patch.dict(clone_flow._started_job, {}, clear=True),
+                mock.patch.object(clone_flow, "_waiting_job", None),
+                mock.patch.object(clone_flow, "own_version", lambda: "test"),
+            ):
+                status = clone_flow.run_status()
+            self.assertTrue(status["running"])
+            self.assertEqual(name, status["task"])
+
     def test_nothing_going_is_not_running(self):
         from src.ui.shell import clone_flow
 
@@ -416,7 +489,7 @@ class CloneJobLoginTest(unittest.TestCase):
     closed waited ten minutes for a login nothing could start, then ran on
     the title screen."""
 
-    def _run(self, game_running: bool, login_pending: bool = True):
+    def _run(self, game_running: bool, login_pending: bool = True, paused: bool = False):
         from src.ui.shell import clone_flow
         from src.utils import clone_desktop
 
@@ -430,6 +503,7 @@ class CloneJobLoginTest(unittest.TestCase):
             mock.patch.object(clone_flow, "_reload_settings"),
             mock.patch.object(clone_flow, "log_in_this_run"),
             mock.patch.object(clone_flow, "_login_pending", return_value=login_pending),
+            mock.patch.object(clone_flow, "_executor_paused", return_value=paused),
             mock.patch.object(actions, "game_running", return_value=game_running),
             mock.patch.object(clone_flow, "_open_game_only") as opened,
             mock.patch.object(actions, "start") as started,
@@ -444,6 +518,15 @@ class CloneJobLoginTest(unittest.TestCase):
 
     def test_an_open_game_just_waits_for_the_login(self):
         self.assertEqual((0, 0, True), self._run(game_running=True))
+
+    def test_an_open_game_with_nothing_running_starts_the_login(self):
+        # Live 4K 桌面分身 2026-12-11 (自动钓鱼): the game was up, the
+        # executor paused, so the auto-login never ran and the task waited
+        # ten minutes.
+        self.assertEqual((1, 0, True), self._run(game_running=True, paused=True))
+
+    def test_an_open_game_with_nothing_running_and_no_login_starts_at_once(self):
+        self.assertEqual((0, 1, False), self._run(game_running=True, login_pending=False, paused=True))
 
     def test_closed_game_without_a_login_still_waits_here(self):
         # Live 4K 2026-10-10: started through ok while the game opened, the
@@ -641,8 +724,7 @@ class CloneStartTest(unittest.TestCase):
         self.ended = []
         self.controller = mock.Mock()
         app = SimpleNamespace(start_controller=self.controller)
-        box = mock.Mock()
-        box.return_value.exec.side_effect = lambda: self.answer
+        box = mock.Mock(side_effect=lambda *args, **kwargs: self.answer)
         self.box = box
         patches = [
             mock.patch.object(clone_desktop, "in_clone", return_value=False),
@@ -663,7 +745,7 @@ class CloneStartTest(unittest.TestCase):
             ),
             mock.patch.object(clone_flow, "_launch", None),
             mock.patch.object(clone_flow, "message"),
-            mock.patch("qfluentwidgets.MessageBox", box),
+            mock.patch("src.ui.shell.ask_box.ask", box),
             mock.patch.object(data, "busy", return_value=False),
             mock.patch.object(data, "og", return_value=SimpleNamespace(app=app)),
             mock.patch.object(actions, "game_running", return_value=True),
@@ -696,6 +778,12 @@ class CloneStartTest(unittest.TestCase):
 
         with mock.patch.object(clone_desktop, "job_waiting", return_value=True):
             self.assertTrue(self.clone_flow.busy_in_clone())
+        # Taken, but the clone has not said yet that it runs.
+        with mock.patch.object(clone_desktop, "job_waiting", return_value=False):
+            self.assertTrue(self.clone_flow.busy_in_clone())
+            self.clone_flow._job_seen["at"] -= self.clone_flow.JOB_GAP_SECONDS
+            self.assertFalse(self.clone_flow.busy_in_clone())
+        self.clone_flow._job_seen["at"] = None
 
     def test_an_idle_clone_is_closed_after_asking(self):
         self.assertTrue(self._start())
@@ -937,8 +1025,7 @@ class ThemeTest(unittest.TestCase):
             self.assertIs(theme.tokens(), theme.DARK)
             self.assertEqual(theme.DARK["primary"], "#7467C4")
         # one set of shapes for both
-        self.assertEqual(theme.radius(), 20)
-        self.assertAlmostEqual(theme.corner(5), 13.0)
+        self.assertEqual(theme.radius(), 14)
 
     def test_theme_switch_has_no_old_light_option(self):
         from src.ui.shell import sidebar
@@ -1060,7 +1147,7 @@ class GameSizeCardTest(unittest.TestCase):
     def _card(self, width, height):
         import ok
 
-        from src.ui.shell import home
+        from src.ui.shell import game_size_card
         from src.utils import game_size
 
         window = SimpleNamespace(exists=True, width=width, height=height)
@@ -1073,27 +1160,27 @@ class GameSizeCardTest(unittest.TestCase):
         saved = mock.patch.object(game_size, "saved_size", return_value=None)
         saved.start()
         self.addCleanup(saved.stop)
-        card = home.GameSizeCard()
+        card = game_size_card.GameSizeCard()
         self.addCleanup(card.deleteLater)
-        return card, window, home
+        return card, window, game_size_card
 
     def test_old_adjust_result_gives_way_to_the_live_size(self):
         # Leo 2026-10-03: an old 「1920 × 1080」 result stayed next to a 4K window.
-        card, window, home = self._card(1920, 1080)
+        card, window, module = self._card(1920, 1080)
         card.set_status("当前游戏窗口：1920 × 1080")
         window.width, window.height = 3840, 2160
         card.refresh()
-        self.assertIn("1920", card.status.text())
-        card._message_at -= home.MESSAGE_SECONDS + 1
+        self.assertIn("1920", card.words)
+        card._message_at -= module.MESSAGE_SECONDS + 1
         card.refresh()
-        self.assertIn("3840", card.status.text())
-        self.assertNotIn("1920", card.status.text())
+        self.assertIn("3840", card.words)
+        self.assertNotIn("1920", card.words)
 
     def test_list_follows_the_window_until_someone_picks(self):
-        card, window, _home = self._card(3840, 2160)
+        card, window, _module = self._card(3840, 2160)
         card.refresh()
         self.assertEqual(card.selected_resolution, (3840, 2160))
-        card.combo.setCurrentIndex(card._sizes.index((2560, 1440)))
+        card.choice.button("2K").click()
         card.refresh()
         self.assertEqual(card.selected_resolution, (2560, 1440))
 
@@ -1196,16 +1283,21 @@ class SidebarHomeLeavesSummaryTest(unittest.TestCase):
 
 
 class SummaryNoticeTest(unittest.TestCase):
-    """A finished run's notice shows under the 结算 title (no shutdown in the clone)."""
+    """A finished run's notice shows beside the list (no shutdown in the clone)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
 
     def test_done_run_shows_its_notice(self):
         from src.tasks import run_report
-        from src.ui.shell.home import HomePage
+        from src.ui.shell.run_panes import ResultPane
 
         for notice in ("这次没有关机", ""):
             with self.subTest(notice=notice):
-                page = mock.MagicMock()
-                page._summary = {
+                pane = ResultPane(lambda _label: None)
+                self.addCleanup(pane.deleteLater)
+                report = {
                     "label": "一键完成日常",
                     "ended": run_report.ENDED_DONE,
                     # Real times: Windows cannot place 1970 in the local zone.
@@ -1214,8 +1306,33 @@ class SummaryNoticeTest(unittest.TestCase):
                     "rows": [],
                     "notice": notice,
                 }
-                HomePage._refresh_summary(page)
-                self.assertEqual(notice, page.set_sub.call_args.args[0])
+                pane.show_report(report)
+                self.assertEqual(notice, pane.fault_name.text())
+                self.assertEqual(not notice, pane.fault.isHidden())
+
+
+class ProblemRowHintTest(unittest.TestCase):
+    """回报问题's hover text follows the tool's language (2K, 繁體, 2026-12-22)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_how_a_run_ended_is_translated(self):
+        from src.tasks import problem_report
+        from src.ui.shell import problem_page
+        from src.ui.traditional import to_traditional
+
+        record = {
+            "label": "自动搓粉",
+            "ended": problem_report.FAILED,
+            "finished": 1_791_000_100.0,
+            "problem": {"task": "自动搓粉"},
+        }
+        with mock.patch.object(widgets, "ui_text", to_traditional):
+            row = problem_page.RunRow(record)
+            self.addCleanup(row.deleteLater)
+            self.assertEqual("有項目失敗 · 停在「自動搓粉」", row.toolTip().replace("\n", ""))
 
 
 if __name__ == "__main__":

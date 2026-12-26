@@ -22,7 +22,6 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from time import monotonic
 from types import SimpleNamespace
 
 import cv2
@@ -31,8 +30,10 @@ from ok import Config
 from ok.util.file import get_relative_path
 from qfluentwidgets import FluentIcon
 
+from src.utils.mouse_guard import clock as monotonic  # 等鼠标、等游戏出画面的时间不算
 from src.tasks import run_report
 from src.tasks.claim_page import BACK_BUTTON_POINT
+from src.tasks.event_battle_preset import PRESET_DEFAULTS, PRESET_ON_KEY, EventPresetMixin
 from src.tasks.recovery import recover_to_home
 from src.tasks.RewardClaimTasks import _ClaimTaskBase
 from src.tasks.task_vision_mixin import REFERENCE_HEIGHT, REFERENCE_WIDTH
@@ -41,7 +42,7 @@ from src.utils.colour_rules import switch_yellow_ratio
 from src.utils.free_switch import ensure_free_switch_on
 from src.utils.frozen_screen import FrozenScreen
 from src.utils.image_utils import template_match_response
-from src.utils.ocr_utils import keyword_match_count, normalize_ocr_text
+from src.utils.ocr_utils import keyword_match_count, normalize_ocr_text, title_word_read
 from src.utils.press_confirm import SLOW_PC_GRACE_SECONDS, wait_for
 from src.utils.wait_limits import LOADING_MAX_SECONDS, ProgressWait, StillTimer, is_loading_dark
 from src.utils.stop_exc import reraise_if_stopping
@@ -87,7 +88,8 @@ QUICK_RESULT_TIMEOUT = 10.0
 # wide; either DEFEAT or 重新挑战 tells it.  返回 leaves it; 重新挑战 (another
 # battle) is never pressed.
 DEFEAT_ROI = (160, 60, 1600, 1000)
-DEFEAT_KEYWORDS = ("DEFEAT", "重新挑战", "失败", "战败", "败北")
+DEFEAT_TITLE = ("DEFEAT",)  # a box of its own: an English mission line may say 「Defeat …」
+DEFEAT_KEYWORDS = ("重新挑战", "失败", "战败", "败北")
 DEFEAT_RETRY_TEXT = "重新挑战"
 DEFEAT_WORDS = tuple(word for word in DEFEAT_KEYWORDS if word != DEFEAT_RETRY_TEXT)
 DEFEAT_LEAVE_TEXTS = ("返回", "确认", "确定", "关闭")
@@ -343,7 +345,7 @@ def parse_stage_number(text: str, mode: str) -> int | None:
     return int(match.group(1)) if match else None
 
 
-class EventBattleTask(_ClaimTaskBase):
+class EventBattleTask(EventPresetMixin, _ClaimTaskBase):
     claim_log_name = "event_battle"
 
     def __init__(self, *args, **kwargs):
@@ -360,6 +362,7 @@ class EventBattleTask(_ClaimTaskBase):
                 "每次最多战斗场数": 5,
                 NORMAL_ONLY_KEY: False,
                 CHALLENGE_CAP_KEY: str(LAST_STAGE),
+                **PRESET_DEFAULTS,
                 "横幅轮播等待秒数": MAX_WAIT_SECONDS,
                 "单场战斗超时秒数": 240.0,
                 EVENT_NOTICE_KEY: False,
@@ -371,6 +374,10 @@ class EventBattleTask(_ClaimTaskBase):
                 "每次最多战斗场数": "一次运行最多进行的战斗场数（0 表示用完可用AP）。",
                 NORMAL_ONLY_KEY: "完全不打挑战战斗；普通战斗通关后，剩下的AP用快速战斗刷普通战斗15。",
                 CHALLENGE_CAP_KEY: "挑战战斗只推到这一关（快速战斗只有第5、10、15关）；到了之后剩下的AP用快速战斗刷这一关。",
+                PRESET_ON_KEY: (
+                    "还有关卡没通关时，开打前先到关卡页的「角色」，按「预设」换成你选的队伍"
+                    "（装备跟着换），再照常连战。快速战斗不用队伍，不会换。"
+                ),
                 "横幅轮播等待秒数": "横幅轮播到别的活动时，最多等待多久让它转回来。",
                 "单场战斗超时秒数": "自动战斗每一场允许的最长时间，超时视为失败。",
             }
@@ -527,6 +534,7 @@ class EventBattleTask(_ClaimTaskBase):
     def run_claim(self) -> bool:
         self._battles_done = 0
         self._why = ""
+        self._reset_preset()
         self._resume_guard()
         try:
             # _StuckOnEventPage goes on up: the run goes home and tries again
@@ -575,7 +583,7 @@ class EventBattleTask(_ClaimTaskBase):
                 continue
             if result == "capped":
                 farm = (mode, self._stage_cap(mode))
-                done_text = f"{mode}已推到设定的第{farm[1]}关"
+                done_text = f"{mode}已推到设置的第{farm[1]}关"
                 break
             if result != "cleared":
                 return self._finish(f"{mode}已推进")
@@ -585,7 +593,7 @@ class EventBattleTask(_ClaimTaskBase):
             note = "；".join(stuck) + "。活动AP留着没用（不会拿去快速战斗还没推到的关卡）"
             self.log_warning(f"活动每日战斗：{note}", notify=True)
             run_report.add_current_note(note)
-            return self._finish("没推到设定的关卡，没有快速战斗")
+            return self._finish("没推到设置的关卡，没有快速战斗")
         if farm and self._battle_budget() > 0:
             mode, stage = farm
             label = f"{mode}{stage}快速战斗"
@@ -1311,7 +1319,7 @@ class EventBattleTask(_ClaimTaskBase):
             if cap < LAST_STAGE and state["stage"] is not None and (
                 state["stage"] > cap or (state["stage"] == cap and not state["auto"])
             ):
-                self.log_info(f"活动每日战斗：{mode}已推到设定的第{cap}关，不再往后打。")
+                self.log_info(f"活动每日战斗：{mode}已推到设置的第{cap}关，不再往后打。")
                 return "capped"
             if not state["auto"] and state["stage"] != LAST_STAGE:
                 # A cleared stage before the last whose next one could not be
@@ -1339,12 +1347,12 @@ class EventBattleTask(_ClaimTaskBase):
                 again = self._stable_stage_state(mode)
                 if again["stage"] is None:
                     return self._failed(
-                        f"设定只打到第{cap}关，但读不到{mode}现在是第几关，"
-                        "为了不超过设定没开打"
+                        f"设置只打到第{cap}关，但读不到{mode}现在是第几关，"
+                        "为了不超过设置没开打"
                     )
                 state = dict(state, stage=again["stage"])
                 if state["stage"] > cap or (state["stage"] == cap and not again["auto"]):
-                    self.log_info(f"活动每日战斗：{mode}已推到设定的第{cap}关，不再往后打。")
+                    self.log_info(f"活动每日战斗：{mode}已推到设置的第{cap}关，不再往后打。")
                     return "capped"
             if cap < LAST_STAGE and state["stage"] is not None:
                 # The chain moves on a stage per win: stop it at the cap.
@@ -1352,6 +1360,8 @@ class EventBattleTask(_ClaimTaskBase):
             if wanted <= 0:
                 return "no_ap"
             self._defeated = False
+            if self._preset_due(state) and not self._put_preset_in(mode):
+                return "failed"
             fought = self._auto_battle(mode, wanted, state)
             if fought is None and state.get("unread"):
                 # Not the 自动战斗 page after all (a cleared stage shows only
@@ -1545,8 +1555,7 @@ class EventBattleTask(_ClaimTaskBase):
         after the last battle frame.  Nothing is pressed."""
         if since_battle > LOADING_MAX_SECONDS:
             return False
-        text = normalize_ocr_text(self._boxes_text(boxes)).upper().replace(" ", "")
-        if VICTORY_TEXT in text:
+        if title_word_read(boxes, (VICTORY_TEXT,)):
             return True
         if not battle_seen:
             return False
@@ -1892,7 +1901,8 @@ class EventBattleTask(_ClaimTaskBase):
         frame = self.capture_frame() if frame is None else frame
         boxes = self._defeat_boxes(frame)
         text = self._boxes_text(boxes)
-        if keyword_match_count(text, DEFEAT_WORDS) >= 1:
+        titled = title_word_read(boxes, DEFEAT_TITLE) and not title_word_read(boxes, (VICTORY_TEXT,))
+        if titled or keyword_match_count(text, DEFEAT_WORDS) >= 1:
             return True
         # 重新挑战 alone: the defeat screen's sits at the bottom centre; the
         # win screen has one too, at the bottom right beside 返回 (player

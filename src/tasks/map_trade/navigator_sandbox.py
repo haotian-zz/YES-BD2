@@ -3,12 +3,14 @@ from __future__ import annotations
 import difflib
 import re
 from dataclasses import replace
-from time import monotonic
 
 import cv2
 import numpy as np
 from ok.task.exceptions import FinishedException, TaskDisabledException
 
+from src.utils.mouse_guard import clock as monotonic  # 等鼠标、等游戏出画面的时间不算
+from src.utils import player_fix
+from src.tasks import story_skip
 from src.tasks.BaseBD2Task import CartridgeSpecialPageResult
 from src.tasks.map_trade.action_icons import (
     ACTION_SLOT_CENTERS_REFERENCE,
@@ -216,6 +218,20 @@ def _title_words(target: CollectionMapTarget) -> tuple[str, ...]:
     """Every name ``target`` goes by on screen, normalized: the 繁中 client
     names 泳池派对场 just 泳池派對 (4K 2026-11-06, 活动卡1 stuck leaving it)."""
     return tuple(word for word in (normalize_text(title) for title in target.titles) if word)
+
+
+# The longest destination-dialog button read so far is 2 characters (确认,
+# 确定, 生成); a little room for a stray mark the OCR adds.
+DESTINATION_BUTTON_MAX_CHARS = 4
+# Words only a sentence holds, never a button.
+SENTENCE_WORDS = ("吗", "要", "?", "？")
+
+
+def _button_word(label: str) -> bool:
+    """``label`` (normalized) can be a dialog button, not its question."""
+    return len(label) <= DESTINATION_BUTTON_MAX_CHARS and not any(
+        word in label for word in SENTENCE_WORDS
+    )
 
 
 def _named(words: tuple[str, ...], text: str | None) -> bool:
@@ -1161,11 +1177,20 @@ class SandboxNavigationMixin:
                     last_state == ScreenState.LOADING or self._auto_moving(frame)
                 ) and still.still_for(frame, monotonic()) < STUCK_SECONDS:
                     end_at = min(max(end_at, monotonic() + stall), walk_cap)
+                if last_state == ScreenState.LOADING:
+                    self._card_press = None  # the press on the card was taken
+                elif handle_intermediate and self._card_press_dropped(frame):
+                    continue
                 if handle_intermediate and last_state != ScreenState.LOADING:
                     handled = self._handle_story_card_intermediate(frame)
                     if isinstance(handled, NavigationResult):
                         return handled
                     if handled:
+                        if getattr(self, "_opening_story_left", False):
+                            # The opening story ended: the field loads now,
+                            # with the whole wait of its own.
+                            self._opening_story_left = False
+                            end_at = min(max(end_at, monotonic() + stall), walk_cap)
                         continue
                 elif handle_intermediate and not black and self._skip_story_talk(frame):
                     # A story talk over a dark room reads as loading (bd2
@@ -1786,7 +1811,7 @@ class SandboxNavigationMixin:
         leave = getattr(self.task, "leave_field_battle", None)
         if not callable(leave):
             return None
-        left = leave("跑图路上")
+        left = leave(f"{self._battle_task_name()}路上")
         if left == "left":
             self.fled_battles = getattr(self, "fled_battles", 0) + 1
             return "battle"
@@ -1794,6 +1819,10 @@ class SandboxNavigationMixin:
             return None
         self._status("导航状态", f"路上撞到怪进了战斗，{left}")
         return "timeout"
+
+    def _battle_task_name(self) -> str:
+        """「跑图」 or 「偷窃」 in front of a run-away line: the task that met it."""
+        return str(getattr(self.task, "task_log_name", "") or "跑图")
 
     def leave_field_battle_first(self, step: str, *, stop_after_flee: bool = False) -> NavigationResult | None:
         """Before a map step: a field battle on screen is run from first.
@@ -1827,7 +1856,7 @@ class SandboxNavigationMixin:
             return None
         if not field_battle.bottom_strip_cue(strip):
             return None
-        left = leave(f"跑图{step}")
+        left = leave(f"{self._battle_task_name()}{step}")
         if left == "left" and getattr(self.task, "field_battle_ended_by_result", False):
             # Only a result closed (the battle was won): no monster to clear,
             # the step goes on (Codex review on PR #574).
@@ -1894,7 +1923,7 @@ class SandboxNavigationMixin:
                         # A battle still being fought: run away (Leo
                         # 2026-10-22, BaseBD2Task.leave_field_battle).
                         leave = getattr(self.task, "leave_field_battle", None)
-                        if callable(leave) and leave("跑图路上") == "left":
+                        if callable(leave) and leave(f"{self._battle_task_name()}路上") == "left":
                             fled = True
                             self.fled_battles = getattr(self, "fled_battles", 0) + 1
             self.task.sleep(0.5)
@@ -2050,6 +2079,13 @@ class SandboxNavigationMixin:
             # 确定: the 繁中 client may word 确认 so (unverified; only the
             # 简中 dialog was ever seen), never anything that spends.
             if not label.startswith(("确认", "确定", "生成")):
+                continue
+            # The 繁中 自动移动 question 「確定要自動移動到選定的目的地嗎？」 starts
+            # with 确定 too and reads above the buttons: its centre was pressed
+            # instead of 确认, every walk of the run (YES-BD2 #153, player
+            # v0.5.55-v0.5.59 1080p, ~90 times a day).  A button is a word,
+            # never a sentence.
+            if not _button_word(label):
                 continue
             center = self._ocr_box_center(box)
             if center is None:
@@ -2254,6 +2290,14 @@ class SandboxNavigationMixin:
                 # Caught before the banner was ever read (live 2K: "被发现了！！"
                 # 3 s after the click): the walk itself was under way.
                 return True, True
+            if field_battle.text_shows_battle(walk_text):
+                # The walk began and ran into a monster before its banner was
+                # read (YES-BD2 #152, v0.5.56, 第7章 蜥蜴人祭壇: 「TURN.1 BATTLE」
+                # 4 s after the press; the wait went on to its end, F was
+                # pressed in the battle and the card was skipped).  The walk's
+                # wait runs from the battle and walks again.
+                self._status("导航状态", "点了传送阵后路上撞到怪进了战斗")
+                return True, False
             if self._auto_move_question_shown(walk_text):
                 # 「是否自动移动前往所选目的地？」 (YES-BD2 #24): its title
                 # 自动移动 is not the walk banner; its 确认 starts the walk.
@@ -2652,7 +2696,7 @@ class SandboxNavigationMixin:
                 HUNTING_GROUND_MUST_STAND_ON_CIRCLE.get(card.card_id)
                 if card is not None
                 else None
-            ) or (
+            ) or player_fix.mark(
                 f"人在狩猎场里，点地图没能走到传送阵，按 {INTERACT_KEY} 也没打开传送阵地图"
                 "（请先让角色站到狩猎场的传送阵上再跑）"
             )
@@ -4360,7 +4404,15 @@ class SandboxNavigationMixin:
         "" when none shows, "skipped" once it is gone, "stuck" when it
         stays.  Esc does not close a talk (2K 桌面分身 2026-12-08: Esc ×2,
         still up); F2 is pressed only while its own cap is read, never on
-        the field, where F2 is a shop's key."""
+        the field, where F2 is a shop's key.
+
+        In a story the same F2 opens the 「跳过对话」 box, which hides the
+        caps too: "gone" was read there and the way home stood in front of
+        the box until the run failed (YES-BD2 #177).  The box is confirmed,
+        also one that was already open."""
+        box = self._confirm_story_skip_box(step)
+        if box:
+            return box
         if not self._talk_dialog_shown():
             return ""
         tap_key = getattr(self.task, "tap_key", None)
@@ -4371,10 +4423,30 @@ class SandboxNavigationMixin:
             self.task.log_info(f"{step}：画面上是 NPC 对话，按 F2 跳过（第 {press + 1} 次）。")
             if not tap_key(TALK_DIALOG_SKIP_KEY, after_sleep=1.0):  # 不用确认：下一行看对话框还在不在
                 return "stuck"
+            box = self._confirm_story_skip_box(step, opened_by_f2=True)
+            if box:
+                return box
             if not self._talk_dialog_shown():
                 return "skipped"
         self.task.log_warning(f"{step}：NPC 对话按 F2 跳过 {TALK_DIALOG_SKIP_PRESSES} 次还在。")
         return "stuck"
+
+    def _confirm_story_skip_box(self, step: str, *, opened_by_f2: bool = False) -> str:
+        """The story's 「跳过对话」 box: "" when it is not on screen, "skipped"
+        once confirmed and gone, "stuck" when it stays.  A box the tool did
+        not open must also say 「跳过对话」."""
+        capture = getattr(self.vision, "capture", None)
+        if not callable(capture):
+            return ""
+        frame = capture()
+        reading = story_skip.reading_of(frame)
+        if reading is None or reading.kind != story_skip.SKIP_DIALOG:
+            return ""
+        if not opened_by_f2 and not self._skip_box_words(frame):
+            return ""
+        self._status("小地图导航", "剧情的「跳过对话」框挡住了画面，确认跳过")
+        left = story_skip.confirm_box(self.task, self.vision, reading, step)
+        return "skipped" if left == "left" else "stuck"
 
     def _npc_panel_over_hud(self, step: str) -> str:
         """An NPC's 天赋技能 panel over the field: "" when none is read,

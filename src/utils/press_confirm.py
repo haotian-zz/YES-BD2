@@ -6,10 +6,14 @@ success or stops later somewhere unrelated.  Every press that matters goes
 through ``press_and_confirm``:
 
 1. press, then wait for ``confirmed()`` (always looked at at least once);
-2. not confirmed, and the screen from before the press is still shown: wait
-   ``retry_after`` (Leo: 1.5 s) and press once more;
+2. not confirmed: keep looking for ``retry_after`` (Leo: 1.5 s) more, and
+   press once more when the screen from before the press is still shown;
 3. still not confirmed: report it as not confirmed and let the caller decide
    (retry from home, stop, mark the item unfinished).
+
+While the game waits for its server it takes no click, and the result comes
+when the server answers (YES-BD2 #171): ``waiting`` looks for that and waits
+it out before any second press.
 
 A second press is only made while ``still_before()`` says the screen has not
 moved on, so a press that did work late is never repeated.  Presses that can
@@ -59,11 +63,15 @@ def wait_for(
         sleep(poll)
 
 
+SERVER_WAIT = "server-wait"
+
+
 @dataclass(frozen=True)
 class PressOutcome:
     confirmed: bool
     presses: int
     # confirmed | confirmed-after-retry | late | moved-on | not-confirmed
+    # | server-wait (the game still waited for its server: SERVER_WAIT)
     reason: str
 
     def __bool__(self) -> bool:
@@ -83,29 +91,44 @@ def press_and_confirm(
     retries: int = 1,
     poll: float = POLL_SECONDS,
     clock: Callable[[], float] = monotonic,
+    waiting: Callable[[Callable[[], object]], str] | None = None,
 ) -> PressOutcome:
     """Press, confirm on screen, re-press once while nothing changed.
 
     ``still_before`` must say whether the screen from before the press is
     still shown; without it no second press is made.
+
+    ``waiting(confirmed)``: "none" (the game waits for nothing), "done"
+    (confirmed while waiting), "gone" (it stopped waiting) or "stuck" (still
+    waiting after its limit: a press would be ignored, so none is made).
     """
     presses = 0
     for attempt in range(max(0, retries) + 1):
         if attempt:
             if still_before is None:
                 break
-            log(f"{label}：按了没看到结果，{retry_after:g}秒后补按一次。")
-            sleep(retry_after)
-            # a slow game may show the result while we waited
-            if confirmed():
+            # A slow page may still come (2K 2026-12-23: the guild page took
+            # 5 to 7 s instead of under 3).  The log used to announce a second
+            # press here that was then never made.
+            log(f"{label}：还没看到结果，再看{retry_after:g}秒。")
+            if wait_for(confirmed, retry_after, sleep=sleep, poll=poll, clock=clock):
+                log(f"{label}：画面出来得比较慢，按{presses}次就有反应，不用补按。")
                 return PressOutcome(True, presses, "late")
             if not still_before():
                 log(f"{label}：画面已经不是按之前的样子，不再补按（未确认）。")
                 return PressOutcome(False, presses, "moved-on")
+            log(f"{label}：画面没变，补按一次。")
         press()
         presses += 1
         if wait_for(confirmed, timeout, sleep=sleep, poll=poll, clock=clock):
             reason = "confirmed" if presses == 1 else "confirmed-after-retry"
             return PressOutcome(True, presses, reason)
+        state = waiting(confirmed) if waiting is not None else "none"
+        if state == "done" or (
+            state == "gone" and wait_for(confirmed, timeout, sleep=sleep, poll=poll, clock=clock)
+        ):
+            return PressOutcome(True, presses, "late")
+        if state == "stuck":
+            return PressOutcome(False, presses, SERVER_WAIT)
     log(f"{label}：按了{presses}次都没看到结果（未确认）。")
     return PressOutcome(False, presses, "not-confirmed")

@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import re
 
-from src.utils.ocr_utils import normalize_ocr_text
+from src.utils.ocr_utils import normalize_ocr_text, title_word_read
 
 RESULT_TITLES = ("victory", "defeat")
 RESULT_REWARD = "reward"
@@ -101,7 +101,8 @@ def leave_button(boxes):
 
 def _win_back_button(names, boxes, text):
     """「返回」 of a won stage battle's result (see WIN_BACK_TEXTS), or None."""
-    if any(word in text for word in WIN_NOT_TITLES):
+    # A mission line may say 「Defeat …」.
+    if title_word_read(boxes, WIN_NOT_TITLES) and not title_word_read(boxes, WIN_TITLES[:1]):
         return None
     if not any(word in text for word in WIN_TITLES):
         return None
@@ -124,6 +125,14 @@ def in_battle(boxes) -> bool:
     if any(normalize_ocr_text(word) in text for word in AUTO_TEXTS):
         return True
     return bool(TURN_PATTERN.search(text)) and BATTLE_TEXT in text
+
+
+def text_shows_battle(text: str) -> bool:
+    """One line of read text holds the battle's 「TURN.n」 and 「BATTLE」:
+    a field battle started (YES-BD2 #152: read in the walk banner's place
+    right after a press on the area map's circle)."""
+    line = normalize_ocr_text(str(text or ""))
+    return bool(TURN_PATTERN.search(line)) and BATTLE_TEXT in line
 
 
 def pause_menu(boxes) -> bool:

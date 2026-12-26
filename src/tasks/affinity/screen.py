@@ -51,7 +51,6 @@ UNOWNED_TOAST_ROI = (460, 195, 1000, 90)
 DETAIL_HEADER_ROI = (900, 80, 740, 210)
 DETAIL_TALK_BUTTON_ROI = (1400, 950, 250, 60)
 DETAIL_TALK_BUTTON_POINT = (1517, 991)
-DETAIL_BACK_POINT = (138, 40)
 # The names are left-aligned at x 926; the gift icon at x ~1590 reads as
 # stray letters (「f」 on 白缕轻缠木乃伊, 4K clone 2026-10-21).
 DETAIL_NAME_MAX_X = 1300
@@ -255,9 +254,11 @@ def parse_detail(header_boxes: list, button_text: str) -> Detail:
     if level is not None and level < MAX_LEVEL:
         match = _DAILY.search(button_text.replace(" ", ""))
         daily = int(match.group(1)) if match else None
+    character = plain[0] if plain else ""
     return Detail(
-        character=plain[0] if plain else "",
-        costume=plain[1] if len(plain) > 1 else "",
+        character=character,
+        # Put right like the list's name, so both sides are compared alike.
+        costume=known_costume_name(plain[1], character) if len(plain) > 1 else "",
         level=level,
         record=record,
         daily=daily,

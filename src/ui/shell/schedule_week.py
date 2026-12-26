@@ -20,7 +20,6 @@ from qfluentwidgets import FlowLayout, ScrollArea
 
 from src.ui.shell import icons, motion, theme
 from src.ui.shell.floating import Floating, Panel
-from src.ui.shell.run_confirm import HeroIcon
 from src.ui.shell.schedule_ui import (
     DELETE_SIZE,
     HOURS,
@@ -38,16 +37,19 @@ from src.ui.shell.schedule_ui import (
 from src.ui.shell.widgets import (
     Button,
     CheckBox,
+    HeadTile,
     OptionSwitch,
     Separator,
     Text,
     Toggle,
+    attach_hint,
     hbox,
     mix,
     t,
     tf,
     vbox,
 )
+from src.ui.text_fit import text_px
 from src.utils import accounts, scheduled_start
 from src.utils.scheduled_start import KIND_TIME, MAX_SLOTS, Slot
 
@@ -116,7 +118,7 @@ def tag_text(slot: Slot) -> str:
     if slot.tasks is not None:
         parts.append(tf("自选 {n} 项", n=_count_cards(slot.tasks)))
     if slot.settings:
-        parts.append(t("有自己的设定"))
+        parts.append(t("有自己的设置"))
     return " · ".join(parts)
 
 
@@ -128,7 +130,7 @@ def _ink(colour: QColor) -> QColor:
 
 def _font(base: QFont, px: int, bold: bool = False) -> QFont:
     font = theme.body_font(base)
-    font.setPixelSize(px)
+    font.setPixelSize(text_px(px))
     if bold:
         theme.strong(font, digits=True)
     return font
@@ -203,7 +205,7 @@ class LegendChip(QAbstractButton):
         self.label.setAttribute(Qt.WA_TransparentForMouseEvents)
         row.addWidget(self.label)
         row.addSpacing(10)  # the colour dot
-        self.setToolTip(t("点一下暂停或恢复这个账号的时段；拖到时间上新增一个"))
+        attach_hint(self, t("点一下暂停或恢复这个账号的时段；拖到时间上新增一个"))
         self._press = None
         self.toggled.connect(
             lambda on: (self._on.go(1.0 if on else 0.0), on_toggle(self.account_id, on))
@@ -279,7 +281,7 @@ class SlotBlock(QAbstractButton):
         self.disc.show_account(account, colour)
         self.clicked.connect(lambda *_: on_click(self.slot))
         tip = f"{slot.hour:02d}:{slot.minute:02d} · {self._name}"
-        self.setToolTip(f"{tip} · {self._tag}" if self._tag else tip)
+        attach_hint(self, f"{tip} · {self._tag}" if self._tag else tip)
         self.day = 0
 
     def set_problem(self, problem: bool) -> None:
@@ -620,7 +622,7 @@ class AddButton(QAbstractButton):
         self.setCursor(Qt.PointingHandCursor)
         self.setFocusPolicy(Qt.NoFocus)
         self.setFixedSize(ADD_SIZE, ADD_SIZE)
-        self.setToolTip(t("新增时段"))
+        attach_hint(self, t("新增时段"))
         self._hover = motion.HoverFade(self, self.update)
         self.clicked.connect(lambda *_: on_click())
 
@@ -689,12 +691,12 @@ class SlotEditor(Floating):
         column = self.column
 
         head = hbox(None, (0, 0, 0, 0), 10)
-        head.addWidget(HeroIcon("clock", 40))
+        head.addWidget(HeadTile("clock", 40))
         head.addWidget(Text("新增时段" if new else "修改这个时段", "h3"), 1)
         if not new:
             self.delete = Button("", "ghost", "trash-2", on_click=self._delete)
             self.delete.setFixedSize(DELETE_SIZE, DELETE_SIZE)
-            self.delete.setToolTip(t("删除这个时段"))
+            attach_hint(self.delete, t("删除这个时段"))
             head.addWidget(self.delete, 0, Qt.AlignVCenter)
         column.addLayout(head)
 
@@ -778,7 +780,7 @@ class SlotEditor(Floating):
             n = _count_cards(self.slot.tasks)
         text = tf("{n} 项", n=n)
         if self.slot.settings:
-            text = f"{text} · {t('有自己的设定')}"
+            text = f"{text} · {t('有自己的设置')}"
         self.what.set_label(text)
 
     def _changed(self, _index: int = 0) -> None:
@@ -848,7 +850,7 @@ class ScheduleDialog(Floating):
         column = self.column
 
         head = hbox(None, (0, 0, 0, 0), 12)
-        head.addWidget(HeroIcon("clock", 44))
+        head.addWidget(HeadTile("clock", 44))
         titles = vbox(None, (0, 0, 0, 0), 2)
         titles.addWidget(Text("定时启动", "h2"))
         about = t("时间到自动打开游戏，跑今天还没做的。点空格或右上角 ＋ 新增，点色块修改")
@@ -860,7 +862,7 @@ class ScheduleDialog(Floating):
         titles.addWidget(Text(about, "sub", wrap=True))
         head.addLayout(titles, 1)
         self.master = Toggle(self.working.enabled)
-        self.master.setToolTip(t("关掉就完全取消，Windows 里也不留"))
+        attach_hint(self.master, t("关掉就完全取消，Windows 里也不留"))
         self.master.toggled.connect(self._master_changed)
         head.addWidget(self.master, 0, Qt.AlignVCenter)
         column.addLayout(head)
@@ -893,13 +895,13 @@ class ScheduleDialog(Floating):
         self.wake = CheckBox("电脑睡着时叫醒它", self.working.wake)
         # Leo 2026-10-22 「要備註關機時不能使用」: on the box itself, so the
         # calendar keeps the room.
-        self.wake.setToolTip(t("睡眠中会被叫醒；完全关机的电脑叫不醒"))
+        attach_hint(self.wake, t("睡眠中会被叫醒；完全关机的电脑叫不醒"))
         self.close_game = CheckBox("做完关闭游戏", self.working.close_game)
         self.shutdown = CheckBox("做完关机", self.working.shutdown)
         # A player asked (2026-11-29): 跑失败也关 shuts the PC down too, so
         # both boxes follow the one 什么时候关 switch.
-        self.shutdown.setToolTip(t("定时启动跑的那次做完才会做，什么时候关照一键日常的设定"))
-        self.close_game.setToolTip(t("定时启动跑的那次做完才会做，什么时候关照一键日常的设定"))
+        attach_hint(self.shutdown, t("定时启动跑的那次做完才会做，什么时候关照一键日常的设置"))
+        attach_hint(self.close_game, t("定时启动跑的那次做完才会做，什么时候关照一键日常的设置"))
         # 什么时候关 right here too (Leo 2026-11-06 「排程自動日常的時候能不能
         # 也設定失敗的時候也關」): the same setting as 一键日常's window and
         # 任务设定, shown while 做完关闭游戏 or 做完关机 is ticked.
@@ -920,7 +922,7 @@ class ScheduleDialog(Floating):
         from src.ui.shell import clone_flow
 
         self.in_clone = CheckBox("在桌面分身跑", self.working.in_clone)
-        self.in_clone.setToolTip(t("定时启动时在桌面分身跑；不勾就在桌面跑"))
+        attach_hint(self.in_clone, t("定时启动时在桌面分身跑；不勾就在桌面跑"))
         self.in_clone.setVisible(clone_flow.available())
         options = hbox(None, (0, 2, 0, 0), OPTION_GAP)
         options.addWidget(self.in_clone)

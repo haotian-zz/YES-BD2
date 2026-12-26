@@ -43,6 +43,8 @@ from src.tasks.map_trade.navigator_constants import (
     QUICK_SWITCH_OPEN_FAILED_MESSAGE,
 )
 from src.tasks.map_trade.navigator_sandbox import CIRCLES_NOT_OPEN, STORY_NOT_CLEARED
+from src.utils import player_fix
+from src.utils.frozen_screen import FrozenScreen, ItemTooLong, watch_over_again
 from src.tasks.map_trade.progress import ProgressStore
 from src.tasks.map_trade.skill_group_keeper import SkillGroupKeeper, stopping
 from src.tasks.map_trade.skill_layout import SkillLayoutWrong
@@ -96,8 +98,6 @@ def chapter_filter(text) -> set[int | str] | None:
 SKILL_BAR_EMPTY_STOP_CARDS = 2
 
 
-# A card skipped on its story talk waits for the player, not for a retry.
-STORY_NOT_PLAYED_NOTE = "剧情还没推进"
 OWN_WHEEL_NOTE = (
     "这张卡自己的技能轮盘上没有能用的采集技能（角色卡/活动卡的剧情推进后才会开放，"
     "或要在这张卡的技能轮盘里装上）"
@@ -209,18 +209,47 @@ class Collector(SkillExecutionMixin):
                 message="本周已支持剧情卡带均已采集并完成视觉复核",
             )
 
-        completed_this_run = 0
-        cards_this_run = 0
         self._unfinished_cards: list[str] = []
+        self._badges_unfinished: set[str] = set()
+        self._badge_only: list[str] = []
+        self._card_now = None
+        self._maps_done_now = self._cards_done_now = 0
+        cards = self._cards_with_one_retry()
+        while True:
+            try:
+                return self._collect_cards(cards)
+            except ItemTooLong:
+                raise  # the whole item is over its time
+            except FrozenScreen as exc:
+                if self._card_now is None:
+                    raise
+                from src.tasks.BaseBD2Task import stuck_reason
+
+                stopped = self._skip_stuck_card(stuck_reason(self.task, exc))
+                if stopped is not None:
+                    return stopped
+
+    def _skip_stuck_card(self, why: str) -> CollectionResult | None:
+        """A screen that stood still costs the card it was on, not the run
+        (YES-BD2 #180: 角色卡3 loaded for 84 s, the 45 s limit ended 每周跑图
+        with no card run, and the game was fine 40 s later).  From 主页 the
+        card gets its one retry, then the next cards.  None = go on."""
+        watch_over_again(self.task)
+        return self._skip_card(self._card_now, why, self._maps_done_now)
+
+    def _collect_cards(self, cards) -> CollectionResult:
+        """``cards`` one by one; called again with the rest of them after a
+        card whose screen stood still (_skip_stuck_card)."""
+        completed_this_run = self._maps_done_now
+        cards_this_run = self._cards_done_now
         # 0 = no limit beyond the daily skill counts (at most 7 cards a day).
         card_limit = max(0, int(self.task.config.get("本次最多卡带数", 0)))
         card_retries = max(
             1, int(self.task.config.get("卡带单步重试次数", CARD_RETRY_DEFAULT))
         )
         allowed = chapter_filter(self.task.config.get("跑图章节", ""))
-        self._badges_unfinished: set[str] = set()
-        self._badge_only: list[str] = []
-        for card in self._cards_with_one_retry():
+        for card in cards:
+            self._card_now = card
             if allowed is not None and card.filter_key not in allowed:
                 continue
             if card.number in UNSUPPORTED_COLLECTION_CARD_NUMBERS:
@@ -255,7 +284,7 @@ class Collector(SkillExecutionMixin):
                 return CollectionResult(
                     True,
                     completed_submaps=completed_this_run,
-                    message=f"已完成本次设定的{card_limit}张卡带",
+                    message=f"已完成本次设置的{card_limit}张卡带",
                 )
 
             if not self._can_finish_card_today(card, completed):
@@ -270,23 +299,22 @@ class Collector(SkillExecutionMixin):
             # What _skip_card needs to tell whether a later card follows.
             self._follow_args = (cards_this_run, card_limit, allowed)
             selected = None
-            self.navigator.story_talk_skipped = False
+            story_played = False
+            self.navigator.opening_story_skipped = False
             for _attempt in range(card_retries):
                 selected = self.navigator.select_collection_card(
                     card.card_id,
                     enter_visually_complete=False,
                 )
-                if selected.success or self.navigator.story_talk_skipped:
+                story_played = getattr(self.navigator, "opening_story_skipped", False) is True
+                if selected.success or story_played:
                     break
-            if self.navigator.story_talk_skipped:
-                # Its story was never played: the collection skills stay off
-                # until it is (user 2026-11-01: 退出这张卡带, no retry).
-                stopped = self._skip_card(
-                    card,
-                    f"进去时在放剧情对话（这张卡的{STORY_NOT_PLAYED_NOTE}，采集技能用不了），"
-                    "已跳过对话；先自己把这张卡的剧情玩一段",
-                    completed_this_run,
-                )
+            if story_played:
+                # Leo 2026-12-24 「會跳過 但直接跳過跑圖:並提醒玩家」 (YES-BD2
+                # #177): the card's opening story played, so the player has
+                # not cleared it.  The story is skipped, the card is not run.
+                self.progress.note_story_unfinished(card.card_id)
+                stopped = self._skip_card(card, STORY_ONLY_STARTED, completed_this_run)
                 if stopped is not None:
                     return stopped
                 continue
@@ -602,6 +630,7 @@ class Collector(SkillExecutionMixin):
                     )
                 completed.add(target.key)
                 completed_this_run += 1
+                self._maps_done_now = completed_this_run
                 observed_depleted = observed_depleted or result.depleted
                 if observed_depleted and any(key not in completed for key in keys):
                     self.progress.mark_depleted_today()
@@ -658,8 +687,10 @@ class Collector(SkillExecutionMixin):
                     self._skipped_cards.append(card)
             if not maps_done and self._badges_cut_off(verified):
                 cards_this_run += 1
+                self._cards_done_now = cards_this_run
                 continue
             cards_this_run += 1
+            self._cards_done_now = cards_this_run
             if maps_done:
                 # Every map done = the card is done, whatever its badges read
                 # (Leo 2026-10-21, see the check before the card).
@@ -922,6 +953,12 @@ class Collector(SkillExecutionMixin):
             self._status("采集进度", f"{card.card_id} ≡菜单里没有艾琳，不再重跑")
             self.task.log_warning(f"地图采集：{card.label}{STORY_NOT_CLEARED}，不再重跑，先跑下一张。")
             return False
+        if STORY_ONLY_STARTED in self._skip_reasons.get(card.card_id, ""):
+            # Not cleared by the player: a retry meets the same (YES-BD2
+            # #177: 角色卡1 was run twice).
+            self._status("采集进度", f"{card.card_id} 剧情还没通关，不再重跑")
+            self.task.log_warning(f"地图采集：{card.label}{STORY_ONLY_STARTED}，不再重跑，先跑下一张。")
+            return False
         if card.card_id in getattr(self, "_no_retry_cards", ()):
             if CIRCLES_NOT_OPEN in self._skip_reasons.get(card.card_id, ""):
                 why = "传送页上没有可用的传送阵"
@@ -935,7 +972,6 @@ class Collector(SkillExecutionMixin):
         return (
             not reason.startswith("进不去")
             and NO_ACTIVE_TELEPORT_NOTE not in reason
-            and STORY_NOT_PLAYED_NOTE not in reason
             and OWN_WHEEL_NOTE not in reason
             # 第13章 10-28 and 11-01: all three ways home failed both times.
             and NO_WAY_TO_TOWN_NOTE not in reason
@@ -988,22 +1024,40 @@ class Collector(SkillExecutionMixin):
         if follow is None or not self._another_card_follows(card, *follow):
             self._restore_skill_group()
         self._note_failed_in_a_row(card, reason, completed_this_run)
-        returned = self.navigator.return_home()
-        if returned.success:
+        home, why = self._home_after_skip()
+        if home:
             return None
-        if self._recover_home_after_skip(card, returned.message):
+        if self._recover_home_after_skip(card, why):
             return None
         return CollectionResult(
             False,
             completed_submaps=completed_this_run,
-            message=f"{card.label}跳过后回不到主页（{returned.message}），停止跑图",
+            message=f"{card.label}跳过后回不到主页（{why}），停止跑图",
         )
+
+    def _home_after_skip(self) -> tuple[bool, str]:
+        """(home reached, why not).  A screen that stood still under the
+        map's own way home (a box it does not know) is a failed way home, not
+        the end of the run: the general way home gets its turn and the next
+        cards go on.  YES-BD2 #177: the stuck guard fired here, every card
+        after 角色卡3 was lost, and that general way closed the box in 7 s."""
+        try:
+            returned = self.navigator.return_home()
+        except ItemTooLong:
+            raise  # the whole item is over its time: no way home here
+        except FrozenScreen as exc:
+            from src.tasks.BaseBD2Task import stuck_reason
+
+            why = stuck_reason(self.task, exc)
+            watch_over_again(self.task)
+            return False, why
+        return bool(returned.success), str(returned.message)
 
     def _note_failed_in_a_row(self, card, reason: str, completed_this_run: int) -> int:
         """How many different cards have now been skipped with no map done
         since the first of them.  A card that cannot be entered (not owned,
         chapter not open) is the account, not a fault: not counted."""
-        if reason.startswith("进不去"):
+        if reason.startswith("进不去") or STORY_ONLY_STARTED in reason:
             return len(getattr(self, "_failed_in_a_row", ()))
         failed = getattr(self, "_failed_in_a_row", None)
         if failed is None or getattr(self, "_done_at_last_skip", None) != completed_this_run:
@@ -1078,6 +1132,13 @@ class Collector(SkillExecutionMixin):
         if result.depleted:
             return self._skill_failure(card.card_id, stage, result, completed_this_run)
         self._record_skill_failure(card.card_id, stage, result)
+        if (
+            SKILL_BAR_NOT_SEEN in str(result.message)
+            and card.card_id in self.progress.state.story_unfinished
+        ):
+            # Its opening story played on an earlier run (it plays only
+            # once): not a skill that failed, the bar is not there yet.
+            return self._skip_card(card, STORY_ONLY_STARTED, completed_this_run)
         problem = f"{stage}技能操作失败" + (f"：{result.message}" if result.message else "")
         if _own_wheel_card(card.card_id) and result.message == "未确认采集技能栏":
             # Character and event cards carry their own wheel, not the story
@@ -1176,6 +1237,13 @@ class Collector(SkillExecutionMixin):
         if not_cleared:
             notes.insert(0, _story_not_cleared_note(not_cleared))
             missing = [card for card in missing if card not in not_cleared]
+        # And a cartridge still in its opening story (YES-BD2 #177).
+        only_started = [
+            card for card in missing if STORY_ONLY_STARTED in str(reasons.get(card.card_id, ""))
+        ]
+        if only_started:
+            notes.insert(0, _story_only_started_note(only_started))
+            missing = [card for card in missing if card not in only_started]
         if missing:
             names = _card_names(missing)
             # Cards that stopped for the same reason share one entry, so a
@@ -1203,9 +1271,13 @@ class Collector(SkillExecutionMixin):
         info_set = getattr(self.task, "info_set", None)
         if callable(info_set):
             skipped = _card_names(cards)
+            # Each lead names its own cards: 「疑似这章主线剧情还没通关，第6章…
+            # 角色卡7…跳过」 read as if every card had that cause, when only
+            # 角色卡7 did (YES-BD2 #153, the player had cleared them all).
             lead = "".join(
-                f"{word}，"
+                f"{word}（{_card_names(cards_with)}），"
                 for word, cards_with in (
+                    (STORY_ONLY_STARTED, only_started),
                     (STORY_NOT_CLEARED, not_cleared),
                     (CIRCLES_NOT_OPEN, not_open),
                 )
@@ -1318,6 +1390,12 @@ class Collector(SkillExecutionMixin):
         self._status("当前阶段", f"地图采集：{step}")
 
 
+# The reason of a card that played its opening story on the way in (YES-BD2
+# #177): the player had never opened it.
+STORY_ONLY_STARTED = "卡带剧情还没通关"
+# collector_skills' message for a skill bar it could not confirm.
+SKILL_BAR_NOT_SEEN = "未确认采集技能栏"
+
 _NOT_OPEN_MAP = re.compile(re.escape(CIRCLES_NOT_OPEN) + r"：(.+?)的传送页上")
 
 
@@ -1328,7 +1406,7 @@ def _circles_not_open_note(cards, reasons: dict) -> str:
     for card in cards:
         found = _NOT_OPEN_MAP.search(str(reasons.get(card.card_id, "")))
         places.append(f"{card.label}（{found.group(1)}）" if found else card.label)
-    return (
+    return player_fix.mark(
         f"{CIRCLES_NOT_OPEN}：{'、'.join(places)}的传送页上没有可用的传送阵，"
         "请先在游戏里走到那张图开启传送阵；这些卡带这次跳过，没有完成"
     )
@@ -1336,10 +1414,18 @@ def _circles_not_open_note(cards, reasons: dict) -> str:
 
 def _story_not_cleared_note(cards) -> str:
     """「疑似这章主线剧情还没通关：第12章的≡菜单里没有艾琳…」."""
-    return (
+    return player_fix.mark(
         f"{STORY_NOT_CLEARED}：{_card_names(cards)}的≡菜单里没有艾琳（主线通关后才会出现），"
         "人不在传送阵旁时工具没路回主城，请先在游戏里通关这章主线；"
         "这些卡带这次跳过，没有完成"
+    )
+
+
+def _story_only_started_note(cards) -> str:
+    """「卡带剧情还没通关：角色卡1、角色卡2还在开头的剧情，这次没有跑图…」."""
+    return player_fix.mark(
+        f"{STORY_ONLY_STARTED}：{_card_names(cards)}还在开头的剧情，这次没有跑图；"
+        "请先在游戏里通关剧情，并手动开启所有传送阵，再来跑图"
     )
 
 

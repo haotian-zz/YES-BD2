@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+from src.utils import player_fix
 from src.tasks.map_trade.action_icons import (
     ABSORB_ICON,
     ACTION_SLOT_CENTER_RELATIVE_ROIS,
@@ -52,6 +53,11 @@ HOME_SLOT = {skill: slot for _number, slot, skill, _icon in FIXED_SLOTS}
 # no skill bar, and nothing can be said yet).
 CONCLUSIVE_SLOTS = 2
 SEEN = frozenset({ActionIconState.AVAILABLE, ActionIconState.USED})
+# The icon itself passed, only lit or grey is not clear (UNKNOWN).  Enough to
+# say which skill sits in a slot: #186 live test (第5章 bright sand, 2026-12-26)
+# had a used 吸收 at brightness 0.80, between grey (0.78) and lit (0.85), and
+# three groups were searched without it.  Whether to press is asked later.
+IDENTIFIED = SEEN | {ActionIconState.UNKNOWN}
 
 
 class SkillLayoutWrong(RuntimeError):
@@ -86,10 +92,12 @@ def read_layout(detector, frame) -> dict[int, str | None]:
     """Slot number -> the one collection skill seen there (None: not clear)."""
     layout: dict[int, str | None] = {}
     for number, _slot in ALL_SLOTS:
-        seen = [
-            skill
+        states = {
+            skill: detector.detect(frame, _SPECS[(number, skill)]).state
             for _n, _s, skill, _i in FIXED_SLOTS
-            if detector.detect(frame, _SPECS[(number, skill)]).state in SEEN
+        }
+        seen = [skill for skill, state in states.items() if state in SEEN] or [
+            skill for skill, state in states.items() if state in IDENTIFIED
         ]
         layout[number] = seen[0] if len(seen) == 1 else None
     return layout
@@ -166,7 +174,7 @@ def message(wrong: list[tuple[int, str, str]]) -> str:
     collection skill (any order is fine, Leo 2026-12-05)."""
     missing = "、".join(dict.fromkeys(should for _number, _seen, should in wrong))
     slots = "、".join(f"第{number}格是{seen}" for number, seen, _should in wrong)
-    return (
+    return player_fix.mark(
         f"这组技能栏没找到{missing}（{slots}，其他格也没认出{missing}；"
         f"被角色或特效挡住也会认不出）。{SETUP_TEXT}。"
         "请在游戏里放好技能再开始，这次先不跑。"
@@ -191,7 +199,7 @@ def missing_message(skill: str, *, groups_searched: bool = False) -> str:
     count (Leo 2026-11-09 「沒數字 代表根本不是 吸收召集壓制這三個」「玩家設定錯
     …停下來 然後說…應該設定成怎麼樣 然後重試」)."""
     number = slot_number(skill)
-    return (
+    return player_fix.mark(
         f"技能栏第{number}格不是{skill}（认不出图标，下面也没有次数），其他格也没找到{skill}。"
         f"{_searched(skill, groups_searched)}{SETUP_TEXT}。"
         "请在游戏里放好技能后重新开始跑图，这次先不跑。"
@@ -204,7 +212,7 @@ def other_skill_message(
     """A skill that is not a collection one sits where ``skill`` belongs and
     ``skill`` is found in no other slot."""
     number = number or slot_number(skill)
-    return (
+    return player_fix.mark(
         f"技能栏第{number}格是{other}，不是{skill}，其他格也没找到{skill}。"
         f"{_searched(skill, groups_searched)}{SETUP_TEXT}。"
         "请在游戏里放好技能后重新开始跑图，这次先不跑。"

@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from src.tasks.map_trade.models import MatchResult, TemplateSpec
+from src.utils import game_language
 from src.utils.calibration import FHD_1080, reference_rect_to_relative_roi
 from src.utils.wait_limits import STUCK_SECONDS
 
@@ -90,6 +91,8 @@ BUY_CONFIRM_DIALOG_REGION = (
     753 / FHD_1080.height,
 )
 BUY_CONFIRM_POINT = (1045 / FHD_1080.width, 697 / FHD_1080.height)
+# The English question takes two lines, its buttons are lower (2K 2026-12-24).
+BUY_CONFIRM_POINT_EN = (1045 / FHD_1080.width, 728 / FHD_1080.height)
 # 「一键购买全部收藏」 on the 购买 page (1920x1080 frame, 2026-10).  Pressed
 # when its words cannot be read (Leo 2026-10-19 「買如果沒有成功就點固定位置
 # 確保買到」).  「一键购买」 (everything, not only favourites) sits 240 px right.
@@ -136,6 +139,19 @@ BUY_TO_SELL_SOLD_OUT_TEMPLATE = TemplateSpec(
         510 / FHD_1080.height,
     ),
 )
+# English client: 「Sold out」 (2K 2026-12-22), the median of five stamps.
+BUY_TO_SELL_SOLD_OUT_TEMPLATE_EN = replace(
+    BUY_TO_SELL_SOLD_OUT_TEMPLATE, name="买后售罄英文", file_name="soled-out-en.png"
+)
+
+
+def sold_out_template() -> TemplateSpec:
+    """The stamp in the client's own language (never both)."""
+    if game_language.client_is_english():
+        return BUY_TO_SELL_SOLD_OUT_TEMPLATE_EN
+    return BUY_TO_SELL_SOLD_OUT_TEMPLATE
+
+
 BUY_TO_SELL_SOLD_OUT_STABLE_HITS = 2
 BUY_TO_SELL_TIMEOUT = STUCK_SECONDS
 BUY_TO_SELL_INTERVAL = 0.25
@@ -215,7 +231,8 @@ SALE_ITEM_LIST_REGION = (
     1.0,
     975 / FHD_1080.height,
 )
-# The list is taller than the screen (食物, then 料理食材): items further down
+# The list is taller than the screen (since the game's 2026-12-17 update one
+# 料理／食材 section, sorted by today's rate, then 圣石, 装备材料 ...): items further down
 # only show after scrolling (user, 2026-09-26).  It is moved by dragging: after
 # a shop tab switch the list ignored every mouse wheel, posted or real, while
 # a drag still moved it (live 2026-09-26).
@@ -229,7 +246,10 @@ SALE_LIST_DRAG_SECONDS = 0.5
 # after a pull (Leo 「每次點開卡帶 程式都會下拉一下 讓其他種類載入」); with only
 # a few cards the usual spot is empty space, the list did not move and 葡萄,
 # in the section below, was never shown (player v0.3.16 2026-11-15,
-# 剧情游戏卡3 with two 食物 cards).
+# 剧情游戏卡3 with two 食物 cards).  Since the game's 2026-12-17 update the
+# pull at the top often empties the whole list instead (2K 繁中 clone
+# 2026-12-21), so a cartridge's list is searched as it opened first and pulled
+# only when the item was not found that way (_start_sale_search).
 SALE_LIST_PULL_X = 620 / FHD_1080.width
 SALE_LIST_PULL_FROM_Y = 225 / FHD_1080.height
 SALE_LIST_PULL_TO_Y = 765 / FHD_1080.height
@@ -282,6 +302,16 @@ SALE_DIALOG_TITLE_REGION = (
     795 / FHD_1080.width,
     390 / FHD_1080.height,
 )
+# English client: the count line 「1 (coin) 55 62 ↑114%」, y 601..633.
+SALE_COUNT_LINE_REGION = (
+    490 / FHD_1080.width,
+    598 / FHD_1080.height,
+    965 / FHD_1080.width,
+    637 / FHD_1080.height,
+)
+SALE_COIN_HSV_LOW = (12, 110, 110)
+SALE_COIN_HSV_HIGH = (32, 255, 255)
+SALE_COIN_MIN_SIZE = 14
 SALE_DIALOG_TIMEOUT = 5.0
 SALE_DIALOG_TITLE_STABLE_HITS = 2
 SALE_DIALOG_OPEN_MAX_CLICKS = 3
@@ -303,6 +333,15 @@ SALE_GOLD_REGION = (
     30 / FHD_1080.height,
     1745 / FHD_1080.width,
     85 / FHD_1080.height,
+)
+# On the 购买 page there is no % button right of it, so the count stands
+# further right (2K English 2026-12-24: 「312,770,665」 at x 1656..1785, where
+# the area above cut its last three digits).
+BUY_GOLD_REGION = (
+    1540 / FHD_1080.width,
+    30 / FHD_1080.height,
+    1800 / FHD_1080.width,
+    78 / FHD_1080.height,
 )
 SALE_GOLD_PATTERN = re.compile(r"[0-9]{1,3}(?:[,，.][0-9]{3})*")
 # Card stock number, in name-box heights from the name's top left (the

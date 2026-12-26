@@ -174,10 +174,6 @@ def lost_word(frame: np.ndarray, ocr: Ocr) -> str | None:
     return None
 
 
-def lost_visible(frame: np.ndarray, ocr: Ocr) -> bool:
-    return lost_word(frame, ocr) is not None
-
-
 # A battle never holds still: the units, the boss and the effects keep
 # moving.  The whole screen, shrunk, is compared with how it looked when it
 # last changed; a still screen means the game stopped (a disconnect dialog,
@@ -836,7 +832,7 @@ def grid_on_screen(frame: np.ndarray) -> Grid | None:
     found = _find_grid(frame, GRID_SEARCH_BOX, GRID_SCALES)
     if found is not None and found.scale < GRID_NEAR_TOP:
         return found
-    wide = _find_grid(frame, GRID_WIDE_BOX, GRID_WIDE_SCALES, every_column=True)
+    wide = _find_grid(frame, GRID_WIDE_BOX, GRID_WIDE_SCALES)
     return wide if wide is not None else found
 
 
@@ -844,27 +840,37 @@ def grid_on_screen(frame: np.ndarray) -> Grid | None:
 # last column on the bare floor between the two sides) scored about as well:
 # 2K PC frame scaled to 2560, 0.316 there against 0.306 in place.  That last
 # column then holds no bracket at all (0.00 of its arms lit; the dimmest real
-# column 0.05).  The wide search takes the best match whose every column has some.
-GRID_COLUMN_MIN = 0.02
+# column 0.05).  The same goes for rows: 1080p PC 2026-12-18, 塔洛斯 stage 7,
+# with units standing on the top row, a match one row lower (its last row on
+# the bare floor under the grid) scored 0.442 against 0.436 in place (the
+# units' bright pixels count against the match in place, the bare floor
+# nothing), its last row 0.00 lit; the grid then seemed dragged 99 px down and
+# no unit was found where it was looked for.  So a match counts only when its
+# every column and every row has some bracket lit: on the saved top-down
+# frames (1080p, 2K, 4K) the dimmest real column read 0.045, the dimmest real
+# row 0.11 (塔洛斯 zoomed to 114%).
+GRID_LINE_MIN = 0.02
 GRID_TRIES = 4
 
 
-def _column_arms(bright: np.ndarray, brackets: np.ndarray, x: int, y: int, scale: float) -> float:
-    """The least lit share of one column's bracket arms, with the match at ``x``, ``y``."""
+def _line_arms(bright: np.ndarray, brackets: np.ndarray, x: int, y: int, scale: float) -> float:
+    """The least lit share of one column's or one row's bracket arms, with the match at ``x``, ``y``."""
     height, width = brackets.shape
     window = bright[y : y + height, x : x + width]
-    origin_x = layout.CELL_X[0][0]
+    origin_x, origin_y = layout.CELL_X[0][0], layout.CELL_Y[0][0]
     least = 1.0
     for left, right in layout.CELL_X:
         a, b = round((left - origin_x) * scale), round((right - origin_x) * scale) + 3
         arms = brackets[:, a:b]
         least = min(least, float((window[:, a:b] * arms).sum() / max(arms.sum(), 1.0)))
+    for top, bottom in layout.CELL_Y:
+        a, b = round((top - origin_y) * scale), round((bottom - origin_y) * scale) + 3
+        arms = brackets[a:b, :]
+        least = min(least, float((window[a:b, :] * arms).sum() / max(arms.sum(), 1.0)))
     return least
 
 
-def _find_grid(
-    frame: np.ndarray, box: layout.Box, scales: tuple[float, ...], every_column: bool = False
-) -> Grid | None:
+def _find_grid(frame: np.ndarray, box: layout.Box, scales: tuple[float, ...]) -> Grid | None:
     part = _bgr(_ref(frame, box))
     gray = cv2.cvtColor(part, cv2.COLOR_BGR2GRAY).astype(np.float32)
     bright = ((gray - cv2.blur(gray, (9, 9)) > 22) & (gray > 165)).astype(np.float32)
@@ -874,14 +880,14 @@ def _find_grid(
         if brackets.shape[0] > bright.shape[0] or brackets.shape[1] > bright.shape[1]:
             continue
         scores = correlation_response(bright, brackets)
-        for _ in range(GRID_TRIES if every_column else 1):
+        for _ in range(GRID_TRIES):
             _, score, _, (x, y) = cv2.minMaxLoc(scores)
             if score <= best[0]:
                 break
-            if not every_column or _column_arms(bright, brackets, x, y, scale) >= GRID_COLUMN_MIN:
+            if _line_arms(bright, brackets, x, y, scale) >= GRID_LINE_MIN:
                 best = (score, (scale, x, y))
                 break
-            # no bracket in a column: not the grid; look past this place
+            # no bracket in a column or a row: not the grid; look past this place
             reach = round(GRID_ARM * scale)
             scores[max(0, y - reach) : y + reach + 1, max(0, x - reach) : x + reach + 1] = 0
     if best[1] is None:
@@ -898,39 +904,6 @@ def _find_grid(
 def cells_by_busy(frame: np.ndarray, grid: Grid | None = None) -> list[Cell]:
     cells = [(row, col) for row in range(ROWS) for col in range(COLS)]
     return sorted(cells, key=lambda cell: -cell_busy_score(frame, cell, grid))
-
-
-# --- who stands on a cell, from the look of the unit (fighting from screenshots) -----------
-# A unit is drawn standing on its cell and about one cell tall, so the patch
-# is the cell plus one cell height above it.  Measured on the 2K saves
-# self_2k_a and self_2k_b (the same fight recorded twice, 2026-10-01): a
-# unit's patch from one recording found its own cell in the other's
-# screenshot of the same turn 60/60 times, by 0.084 or more over any other
-# cell (normalised cross-correlation, the patch let slide 6 px).  Across
-# turns, where costumes (and so the drawings) change, it was far less sure,
-# so units are only compared once their cards match the screenshot.
-SPRITE_UP = 1.0  # cell heights above the cell
-SPRITE_SLIDE = 6.0  # reference px the patch may slide each way
-
-
-def sprite_patch(frame: np.ndarray, cell: Cell, slide: float = 0.0) -> np.ndarray:
-    """The unit standing on ``cell``, at reference size (with ``slide`` px around it)."""
-    left, top, right, bottom = layout.cell_box(cell)
-    top -= SPRITE_UP * (bottom - top)
-    return _bgr(_ref(frame, (left - slide, top - slide, right + slide, bottom + slide)))
-
-
-def sprite_likeness(frame: np.ndarray, cell: Cell, other: np.ndarray, other_cell: Cell) -> float:
-    """How much the unit on ``cell`` looks like what ``other`` shows on ``other_cell`` (-1..1)."""
-    patch = sprite_patch(frame, cell)
-    area = sprite_patch(other, other_cell, SPRITE_SLIDE)
-    return float(template_match_response(area, patch, zero_mean=True).max())
-
-
-# Room above a cell compared when trying a unit on it: a little, for a taller
-# summon; more takes in the glow of the unit standing above (4K PC TURN 15:
-# the robot's lead 11.1 with a whole cell above, 13.0 with 0.3).
-TRY_ROOM_UP = 0.3
 
 
 # A summon's countdown badge: a gold glow with a white digit and a white ▼
@@ -980,71 +953,31 @@ def badge_cells(frame: np.ndarray) -> list[tuple[float, Cell]]:
     return found
 
 
-# The common summon (Leo 2026-10-01: nearly always the robot 魔法增幅器ET001):
-# its own look, cut from labelled saves (data/robot/, the cell and half a cell
-# above, 1080p).  Leave-one-session-out over 41 robot turns at 4K, 2K and
-# 1080p: its cell came first every time, by 0.025 to 0.5 (median 0.24), so
-# it only ever confirms the badge or stands in for one that can't be read.
-ROBOT_NAME = "魔法增幅器ET001"
-ROBOT_UP = 0.5
-ROBOT_LEAD_ALONE = 0.10  # without a badge: its cell must lead this much
+# The robot pictures by name, not by listing the folder: an update adds and
+# changes files on a player's PC but never removes one it stopped shipping, so
+# a picture dropped here would still be loaded there (YES-BD2 #157/#158: last
+# season's 塔洛斯 stage folders).  tests/test_shipped_listing_1219.py keeps
+# this list equal to the folder.
+ROBOT_FILES = (
+    "self_0930_t13.png",
+    "self_0930_t23.png",
+    "self_1001b_t13.png",
+    "self_1001b_t23.png",
+    "self_2k_a_t13.png",
+    "self_2k_b_t23.png",
+)
 
 
 @lru_cache(maxsize=None)
 def _robot_bank() -> tuple[np.ndarray, ...]:
     images = []
-    for path in sorted((DATA / "robot").glob("*.png")):
+    for path in (DATA / "robot" / name for name in ROBOT_FILES):
+        if not path.is_file():
+            continue
         image = cv2.imdecode(np.fromfile(path, dtype=np.uint8), cv2.IMREAD_COLOR)
         if image is not None:
             images.append(image)
     return tuple(images)
-
-
-def robot_cells(frame: np.ndarray, cells: Sequence[Cell]) -> list[tuple[float, Cell]]:
-    """(likeness, cell) of the robot to each of ``cells`` of ``frame``, best first."""
-    bank = _robot_bank()
-    if not bank:
-        return []
-    out = []
-    for cell in cells:
-        left, top, right, bottom = layout.cell_box(cell)
-        box = (
-            left - SPRITE_SLIDE,
-            top - ROBOT_UP * (bottom - top) - SPRITE_SLIDE,
-            right + SPRITE_SLIDE,
-            bottom + SPRITE_SLIDE,
-        )
-        area = _bgr(_ref(frame, box))
-        score = max(
-            (
-                float(template_match_response(area, sample, zero_mean=True).max())
-                for sample in bank
-                if sample.shape[0] <= area.shape[0] and sample.shape[1] <= area.shape[1]
-            ),
-            default=-1.0,
-        )
-        out.append((score, cell))
-    return sorted(out, reverse=True)
-
-
-def cell_differences(frame: np.ndarray, other: np.ndarray, cells: Sequence[Cell]) -> list[float]:
-    """How much ``frame`` and ``other`` differ on each of ``cells`` and a little
-    room above it (mean Lab difference after a light blur; 0 = the same).
-
-    For trying a unit on each free cell (shots.ScreenshotTurns._try_cells):
-    the game draws it with its overlaps and glow, so only where it stands
-    differs; over the whole grid the skill animation drowns it out.
-    """
-    out = []
-    for cell in cells:
-        left, top, right, bottom = layout.cell_box(cell)
-        box = (left, top - TRY_ROOM_UP * (bottom - top), right, bottom)
-        here, there = (
-            cv2.cvtColor(cv2.GaussianBlur(_bgr(_ref(image, box)), (5, 5), 0), cv2.COLOR_BGR2LAB)
-            for image in (frame, other)
-        )
-        out.append(float(cv2.absdiff(here, there).mean()))
-    return out
 
 
 # --- text ---------------------------------------------------------------------------------
@@ -1216,7 +1149,6 @@ def _icon_colour(icon: np.ndarray) -> np.ndarray:
 _COSTUME_SCALE = 3  # work px per reference px
 _COSTUME_SIZES = (0.95, 1.0, 1.05)
 COSTUME_SAME_MIN = 0.88
-COSTUME_MARGIN = 0.1
 
 
 def _costume_part(frame: np.ndarray, box: layout.Box) -> np.ndarray:
@@ -1259,12 +1191,6 @@ def card_like(
         return row
     score, art_row = costume_card(frame, cards, saved, saved_slot)
     return art_row if art_row is not None and score >= COSTUME_SAME_MIN else None
-
-
-def costume_likeness(frame: np.ndarray, cards: int, saved: np.ndarray, saved_slot: int) -> float:
-    """How well the saved entry's portrait matches one of the skill cards of the
-    card column open in ``frame`` (best match, -1..1)."""
-    return costume_card(frame, cards, saved, saved_slot)[0]
 
 
 # Auto-skill icon, read at the small dot inside its ⟳ arrows: solid light blue

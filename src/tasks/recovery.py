@@ -11,21 +11,25 @@ confirmed the batch stops as before.
 from __future__ import annotations
 
 import re
-from time import monotonic
 
 import numpy as np
 from ok.task.exceptions import FinishedException, TaskDisabledException
 from qfluentwidgets import FluentIcon
 
+from src.utils.mouse_guard import clock as monotonic  # 等鼠标、等游戏出画面的时间不算
 from src.utils import click_jitter
-from src.tasks.BaseBD2Task import HOME_KEY, KEY_TAP_SECONDS, BaseBD2Task
-from src.tasks.main_story import screen as story_screen
+from src.tasks.BaseBD2Task import HOME_KEY, BaseBD2Task, _ring_stuck_lately
+from src.tasks import story_skip
 from src.tasks.map_trade.models import ScreenState
 from src.tasks.map_trade.navigator import Navigator
 from src.tasks.map_trade.home_house import HOUSE_POINT, find_house
 from src.tasks.map_trade.vision import Vision
 from src.tasks.task_vision_mixin import REFERENCE_HEIGHT, REFERENCE_WIDTH
+from src.tasks.fishing import scene as fishing_scene
+from src.utils.vision_models import TemplateSpec
 from src.utils import field_battle, home_confirmation, known_popups, terms_dialog, title_screen
+from src.utils.game_text import to_tool_text
+from src.utils.press_confirm import wait_for
 from src.utils.home_confirmation import HOME_LEFT_COLUMN_REQUIRED_HITS
 from src.utils.ocr_utils import fuzzy_substring_match, normalize_ocr_text
 from src.utils.square_hud import (
@@ -71,6 +75,12 @@ TRANSITION_P99_MAX = 70.0
 # the screen is the black loading screen, which may take longer (Leo
 # 2026-10-15 「我說的10秒是卡死 或者辨識不到」「一定會超過10秒甚至15秒」).
 TRANSITION_WAIT_SECONDS = LOADING_MAX_SECONDS
+# A picture still black after a whole wait is no page change any more.  YES-BD2
+# #183 (12-23, 2560x1440 full screen): black for 26 min and twice for 9 min,
+# each step of the way home waiting its 45 s, until the run gave up; starting
+# again (a new capture) had a picture.  The first such wait makes the capture
+# anew, this many end the way home with the reason said.
+BLACK_WAITS_MAX = 3
 # Top-left page title beside the back arrow ("活动", "通行证", "装备"...).
 PAGE_TITLE_RELATIVE_ROI = home_confirmation.PAGE_TITLE_RELATIVE_ROI
 NAVIGATOR_STATES = frozenset(
@@ -90,11 +100,9 @@ CONFIRM_ONLY_TITLES = known_popups.CONFIRM_ONLY_TITLES
 # 2026-12-09: 亲密度 failed mid-story, ten rounds in two minutes, the screen
 # never changed).  Only F2 or the top-right skip, then 确认 (Enter), leave it.
 # The screen is told by main_story/screen.py's pictures (F1/F2/F3 row, the
-# box's ESC / ENTER OR SPACE caps), no words, so both clients alike.
+# box's ESC / ENTER OR SPACE caps), no words, so both clients alike
+# (story_skip.py, shared with the map tasks).
 STORY_SKIP_ROUNDS = 3
-STORY_DIALOG_WAIT_SECONDS = 3.0
-STORY_END_WAIT_SECONDS = 8.0
-ENTER_KEY_CODE = 0x0D
 # After the back arrow and H, Esc one press at a time (Leo 2026-10-12 「建議
 # 還是逐步回主頁」); the game's quit dialog means the top was reached.
 ESCAPE_STEPS_MAX = 3
@@ -103,6 +111,22 @@ ESCAPE_STEPS_MAX = 3
 # home (live 2K 2026-10-13: from the event stage page H did nothing on the
 # event hub and cost ~10 s of the 40 s way home).
 BACK_MOVES_BEFORE_HOME_KEY = 2
+# While the page still shows its top-left back arrow, that many instead: from
+# a recipe's 强化设置 the way is dialog -> recipe -> bag -> 主页, and after two
+# good presses the bag's 「比较」 was pressed for the house, 15 s lost each
+# time (2K live 2026-12-22).
+BACK_MOVES_WITH_ARROW = 4
+# That arrow, on its pill.  No page with a house at the top right has it
+# (669 real pictures, 简中 and 繁中, 2026-12-22).
+BACK_ARROW_TEMPLATE = TemplateSpec(
+    "左上角返回",
+    "TopLeftBackPill.png",
+    0.85,
+    min_pixel_score=0.75,
+    min_zncc_score=0.85,
+    relative_roi=(0.0, 0.0, 0.2, 0.18),
+    brightness_tolerant=True,
+)
 # 餐厅, 广场 and the fields have no top-left back arrow (the page title or
 # the channel button sits there); their way home is the house at the top
 # right.  Recovery never pressed it, so H was the only way out, and H needs
@@ -177,7 +201,7 @@ def _handle_dialog(task, vision: Vision) -> str:
     center = task._ocr_box_center(press.box)
     if center is None:
         return "none"
-    quit_dialog = known_popups.is_quit_dialog(boxes)
+    quit_dialog = press.label != known_popups.LOBBY_LABEL and known_popups.is_quit_dialog(boxes)
     error = known_popups.server_error(boxes)
     if quit_dialog:
         task.log_info("恢复主页：游戏问要不要关闭游戏，点击「取消」，不再按 Esc。")
@@ -186,6 +210,8 @@ def _handle_dialog(task, vision: Vision) -> str:
             f"恢复主页：{known_popups.server_error_note(error)}，点击「确认」关闭。",
             notify=True,
         )
+    elif press.label == known_popups.LOBBY_LABEL:
+        task.log_info("恢复主页：游戏问「是否前往大厅」，点击「确认」离开这一页（取消只会留在原页）。")
     else:
         task.log_info(f"恢复主页：点击「{press.label}」关闭弹窗。")
     with click_jitter.area(task, click_jitter.relative_box(press.box, width, height)):
@@ -323,6 +349,42 @@ def _wait_transition(task, navigator) -> bool:
     return False
 
 
+def _capture_anew(task) -> None:
+    """Drop the capture and start a new one (what the capture does by itself
+    after 10 s without any frame, but black frames keep coming)."""
+    from src.compat.windows_graphics import start_again
+
+    manager = getattr(getattr(task, "executor", None), "device_manager", None)
+    capture = getattr(manager, "capture_method", None)
+    close = getattr(capture, "close", None)
+    if not callable(close):
+        return
+    task.log_info("恢复主页：游戏画面一直是黑的，重新接一次画面再看。")
+    try:
+        close()
+        start_again(capture)
+    except (TaskDisabledException, FinishedException):
+        raise
+    except Exception as exc:
+        task.log_info(f"恢复主页：重新接画面时出错：{exc!r}")
+
+
+def _stays_black(task, black_waits: int) -> bool:
+    """A black wait ran out (the ``black_waits``-th): True to stop here."""
+    if black_waits == 1:
+        _capture_anew(task)
+        return False
+    if black_waits < BLACK_WAITS_MAX:
+        return False
+    task._recovery_why = _with_windows_facts(
+        task,
+        f"游戏画面一直是黑的（等了 {black_waits * TRANSITION_WAIT_SECONDS:.0f} 秒，重新接画面也一样），看不到画面没办法操作。"
+        "请看一下游戏窗口是不是也黑的：是的话把游戏关掉重开，再按开始",
+    )
+    task.log_warning(f"恢复主页：{task._recovery_why}。", notify=True)
+    return True
+
+
 def in_game_page(task) -> bool:
     """The game is past login: home, a field/shop/map, or a titled page.
 
@@ -345,7 +407,117 @@ def in_game_page(task) -> bool:
         return True
     title = vision.ocr_text(frame, "页面标题", relative_roi=PAGE_TITLE_RELATIVE_ROI)
     task.info_set("页面标题 OCR", title or "-")
-    return bool(re.search(r"[一-鿿]{2,}", str(title)))
+    if re.search(r"[一-鿿]{2,}", str(title)):
+        return True
+    return fishing_screen(vision, frame) != ""
+
+
+# 钓鱼 (live 4K 2026-12-09, round 3): 一键日常 started on the boat waited
+# for a login 180 s and more ("长时间未识别到登录页，也未确认在游戏内"): the
+# fishing scene has no page title and none of the navigator's pages.  Its
+# way home is the anchor (H) → 「返回码头」 确认 → 码头 → the 码头's house.
+FISHING_LEAVE_STEPS = 6  # boat → dialog → 码头 → 主页 is 3; once more each
+FISHING_DOCK_SECONDS = 20.0
+
+
+def _words(vision, frame, name: str, roi) -> list:
+    """OCR boxes in ``roi`` (1920x1080 reference px), as 简中 text."""
+    # Vision's relative_roi is left, top, right, bottom (live 2K round 5:
+    # passed as x, y, w, h it read x600-720 of the dialog and found nothing).
+    x, y, w, h = roi
+    relative = (x / REFERENCE_WIDTH, y / REFERENCE_HEIGHT, (x + w) / REFERENCE_WIDTH, (y + h) / REFERENCE_HEIGHT)
+    try:
+        boxes = vision.ocr_boxes(frame, name, relative_roi=relative)
+    except (TaskDisabledException, FinishedException):
+        raise
+    except Exception:
+        return []
+    for box in boxes:
+        box.name = to_tool_text(getattr(box, "name", ""))
+    return boxes
+
+
+def fishing_screen(vision, frame) -> str:
+    """"dialog" (返回码头 asked), "dock" (码头), "scene" (the boat) or ""."""
+    if frame is None:
+        return ""
+    dialog = _words(vision, frame, "恢复主页钓鱼弹窗", fishing_scene.DIALOG_ROI)
+    text = "".join(str(box.name) for box in dialog)
+    if any(word in text for word in fishing_scene.RETURN_DOCK_WORDS):
+        return "dialog"
+    if known_popups.server_error(dialog) is not None:
+        # 「魚的體力尚未耗盡。，error:150402」 over the boat (2K 12-14): H does
+        # nothing under it, its 确认 first.
+        return "notice"
+    top = "".join(str(box.name) for box in _words(vision, frame, "恢复主页钓鱼场景", fishing_scene.SCENE_WORDS_ROI))
+    if any(word in top for word in fishing_scene.SCENE_WORDS):
+        return "scene"
+    title = "".join(str(box.name) for box in _words(vision, frame, "恢复主页码头标题", fishing_scene.TITLE_ROI))
+    if any(word in title for word in fishing_scene.DOCK_TITLE):
+        return "dock"
+    return ""
+
+
+def _click_reference(task, frame, point) -> None:
+    task.operate_click(point[0] / REFERENCE_WIDTH, point[1] / REFERENCE_HEIGHT, after_sleep=1.0)  # 不用确认：调用处下一轮回主页循环再看
+
+
+def _leave_fishing(task, vision, keys: list | None = None) -> bool:
+    """One step off the fishing boat toward 主页; True when it pressed."""
+    capture = getattr(vision, "capture", None)
+    if not callable(getattr(vision, "ocr_boxes", None)) or not callable(capture):
+        return False
+    frame = capture()
+    where = fishing_screen(vision, frame)
+    if not where:
+        return False
+    if where == "dialog":
+        boxes = _words(vision, frame, "恢复主页钓鱼弹窗", fishing_scene.DIALOG_ROI)
+        button = next((b for b in boxes if any(w in str(b.name) for w in fishing_scene.CONFIRM_WORDS)), None)
+        center = task._ocr_box_center(button) if button is not None else None
+        task.log_info("恢复主页：在钓鱼的船上，「返回码头」点「确认」。")
+        if center is None:
+            return False
+        height, width = frame.shape[:2]
+        task.operate_click(center[0] / width, center[1] / height, after_sleep=1.0)  # 不用确认：下面等码头标题，回主页循环再看
+        # 回码头 has a loading screen (~5 s live).
+        wait_for(
+            lambda: fishing_screen(vision, vision.capture()) == "dock",
+            FISHING_DOCK_SECONDS,
+            sleep=task.sleep,
+            poll=0.5,
+            clock=monotonic,
+        )
+        return True
+    if where == "notice":
+        boxes = _words(vision, frame, "恢复主页钓鱼弹窗", fishing_scene.DIALOG_ROI)
+        error = known_popups.server_error(boxes)
+        center = task._ocr_box_center(error.confirm) if error is not None else None
+        if center is None:
+            return False
+        task.log_info(f"恢复主页：在钓鱼的船上，{known_popups.server_error_note(error)}，点「确认」关掉。")
+        height, width = frame.shape[:2]
+        task.operate_click(center[0] / width, center[1] / height, after_sleep=1.0)  # 不用确认：回主页循环下一轮再看
+        return True
+    if where == "dock":
+        task.log_info("恢复主页：在钓鱼码头，点右上角回主页。")
+        _click_reference(task, frame, fishing_scene.DOCK_HOME_POINT)  # 不用确认：回主页循环下一轮看主页
+        return True
+    tap_key = getattr(task, "tap_key", None)
+    tap_escape = getattr(task, "tap_escape", None)
+    keys = [] if keys is None else keys
+    if keys and keys[-1] == "H" and callable(tap_escape):
+        # H did nothing last time: a boat without its HUD (after a server
+        # notice, 2K 12-14 13:37) takes Esc to 返回码头.
+        task.log_info("恢复主页：在钓鱼的船上，按 H 没反应，改按 Esc 叫出「返回码头」。")
+        keys.append("Esc")
+        tap_escape(after_sleep=1.0)  # 不用确认：下一轮看返回码头对话框
+        return True
+    keys.append("H")
+    task.log_info("恢复主页：在钓鱼的船上，按 H（船锚）回码头。")
+    if not (callable(tap_key) and tap_key(HOME_KEY, after_sleep=1.0)):  # 不用确认：下一轮看返回码头对话框
+        _click_reference(task, frame, fishing_scene.ANCHOR_POINT)  # 不用确认：下一轮看返回码头对话框
+    return True
 
 
 def _square_shown(navigator, frame) -> bool:
@@ -421,6 +593,16 @@ def top_right_home_button(vision, frame):
     return find_house(vision, frame)
 
 
+def back_arrow_shown(vision, frame) -> bool:
+    """The page shows its own top-left back arrow."""
+    try:
+        return vision.passes(vision.match(frame, BACK_ARROW_TEMPLATE), BACK_ARROW_TEMPLATE)
+    except (TaskDisabledException, FinishedException):
+        raise
+    except Exception:
+        return False
+
+
 def _press_top_right_home(task, navigator, frame, blind: bool = False) -> bool | None:
     """Press the top-right house when one shows.  None: no house; True: home
     reached; False: pressed, home not (yet) confirmed.  ``blind``: nothing
@@ -492,74 +674,11 @@ def _leave_task_fight(task) -> str:
         return "none"
 
 
-def _story_reading(vision):
-    """The story's own screen now: its F1/F2/F3 row (SKIP) or its 「跳过对话」
-    box (SKIP_DIALOG), else None."""
-    try:
-        frame = vision.capture()
-        if frame is None or getattr(frame, "size", 0) == 0:
-            return None
-        reading = story_screen.read_pictures(story_screen.to_1080(frame))
-    except (TaskDisabledException, FinishedException):
-        raise
-    except Exception:
-        return None
-    if reading is not None and reading.kind in (story_screen.Kind.SKIP, story_screen.Kind.SKIP_DIALOG):
-        return reading
-    return None
-
-
-def _wait_story(task, vision, done, seconds: float):
-    """Look until ``done(reading)``; (True, reading) or (False, last reading)."""
-    end_at = monotonic() + seconds  # 自己等：故事的跳过框/故事结束只靠图片认，不是普通页面
-    while True:
-        reading = _story_reading(vision)
-        if done(reading):
-            return True, reading
-        if monotonic() >= end_at:
-            return False, reading
-        task.sleep(0.3)
-
-
-def _click_1080(task, point, name: str) -> None:
-    task.operate_click(point[0] / REFERENCE_WIDTH, point[1] / REFERENCE_HEIGHT, name=name, after_sleep=0.5)  # 不用确认：调用处接着等跳过框/故事结束
-
-
 def _leave_story(task, vision) -> str:
-    """Skip a story that is playing: "none" (no story), "left" or "stuck".
-    F2 (or the skip button when F2 brings no box), then the box's 确认 by
-    Enter (or its button)."""
-    reading = _story_reading(vision)
-    if reading is None:
-        return "none"
-    dialog = story_screen.Kind.SKIP_DIALOG
-    if reading.kind != dialog:
-        task.log_info("恢复主页：还在播放故事（右上角 F1/F2/F3），返回、H、Esc 在这里都没用，按 F2 跳过。")
-        tap = getattr(task, "tap_key", None)
-        if callable(tap):
-            tap("F2", after_sleep=0.3)
-        shown, found = _wait_story(task, vision, lambda r: r is not None and r.kind == dialog, STORY_DIALOG_WAIT_SECONDS)
-        if not shown and reading.point is not None:
-            task.log_info("恢复主页：F2 没叫出「跳过对话」框，点右上角的跳过按钮。")
-            _click_1080(task, reading.point, "恢复主页：故事跳过按钮")  # 不用确认：下一行等跳过框
-            shown, found = _wait_story(task, vision, lambda r: r is not None and r.kind == dialog, STORY_DIALOG_WAIT_SECONDS)
-        if not shown:
-            return "left" if found is None else "stuck"
-        reading = found
-    task.log_info("恢复主页：故事的「跳过对话」框，按 Enter 确认跳过（Esc 只会取消）。")
-    send = getattr(task, "_send_game_key", None)
-    if callable(send):
-        send(ENTER_KEY_CODE, KEY_TAP_SECONDS)
-    closed, _found = _wait_story(task, vision, lambda r: r is None or r.kind != dialog, STORY_DIALOG_WAIT_SECONDS)
-    if not closed and reading.point is not None:
-        task.log_info("恢复主页：Enter 没关掉跳过框，点它的确认。")
-        _click_1080(task, reading.point, "恢复主页：跳过对话确认")  # 不用确认：下一行等故事结束
-    # About 1 s of black, then the page the story was opened from.
-    ended, _found = _wait_story(task, vision, lambda r: r is None, STORY_END_WAIT_SECONDS)
-    if ended:
-        task.log_info("恢复主页：故事跳过了，接着回主页。")
-        return "left"
-    return "stuck"
+    """Skip a story that is playing: "none" (no story), "left" or "stuck"."""
+    return story_skip.leave_story(
+        task, vision, "恢复主页", clock=lambda: monotonic(), then="接着回主页"
+    )
 
 
 def _recover_to_home(task, attempts: int) -> bool:
@@ -581,7 +700,10 @@ def _recover_to_home(task, attempts: int) -> bool:
     house_presses = 0
     house_blind_pressed = False
     announcement_clears = 0
+    fishing_steps = 0
+    boat_keys: list[str] = []  # H / Esc pressed on the boat, in turn
     story_rounds = 0
+    black_waits = 0  # waits in a row that ran out on a black picture
     for attempt in range(1, attempts + 1):
         if _home_now(navigator):
             return True
@@ -606,6 +728,16 @@ def _recover_to_home(task, attempts: int) -> bool:
         task.info_set("恢复主页", f"第{attempt}次：{state.value}")
         if state == ScreenState.HOME:
             return True
+        # The boat reads as a field (SANDBOX: its anchor's 「H」 sits where
+        # the field's home button is, live 2K round 5); the field's way home
+        # opened 返回码头 and the next round cancelled it, for 5 minutes.
+        if (
+            (state not in NAVIGATOR_STATES or state == ScreenState.SANDBOX)
+            and fishing_steps < FISHING_LEAVE_STEPS
+            and _leave_fishing(task, getattr(navigator, "vision", None), boat_keys)
+        ):
+            fishing_steps += 1
+            continue
         may_help = state in NAVIGATOR_STATES and _navigator_may_help(task, navigator)
         if state in NAVIGATOR_STATES and not may_help and not navigator_gave_up:
             # Pressed on this very screen already, and nothing changed.
@@ -692,6 +824,24 @@ def _recover_to_home(task, attempts: int) -> bool:
                 _keep_failure_picture(task, navigator)
                 return False
             continue
+        ring_up = getattr(task, "_server_ring_up", None)
+        if (
+            _ring_stuck_lately(task)
+            and not escape_stopped
+            and escape_presses < ESCAPE_STEPS_MAX
+            and callable(getattr(task, "tap_escape", None))
+            and callable(ring_up)
+            and ring_up()
+        ):
+            # The game still waits for its server: it takes no click and no
+            # H, only Esc (YES-BD2 #138, #171: back, the house and H did
+            # nothing for 28 s, Esc went home at once).
+            escape_presses += 1
+            task.log_info("恢复主页：游戏还在转圈等服务器，点返回和按 H 都没用，按 Esc 离开这一页。")
+            before = navigator.vision.capture()
+            if task.tap_escape(after_sleep=0.5) and _wait_after_back(task, navigator, before):
+                return True
+            continue
         frame = navigator.vision.capture()
         # Capped: taps that did not bring 主页 were not on a notice, and the
         # back arrow, H and Esc below must still get their turn (player 4K
@@ -700,11 +850,19 @@ def _recover_to_home(task, attempts: int) -> bool:
             announcement_clears += 1
             _wait_home_briefly(task, navigator, BACK_HOME_POLL_SECONDS)
             continue
-        if _transition_frame(frame) and _wait_transition(task, navigator):
-            # A near-black frame is a page change still loading (leaving the
-            # event takes ~8 s at 2K): back presses there landed on home and
-            # would open the field map (live 2026-09-29).
-            continue
+        if _transition_frame(frame):
+            if _wait_transition(task, navigator):
+                # A near-black frame is a page change still loading (leaving
+                # the event takes ~8 s at 2K): back presses there landed on
+                # home and would open the field map (live 2026-09-29).
+                black_waits = 0
+                continue
+            black_waits += 1
+            if _stays_black(task, black_waits):
+                _keep_failure_picture(task, navigator)
+                return False
+        else:
+            black_waits = 0
         if square_presses < SQUARE_HOME_PRESSES_MAX and _square_shown(navigator, frame):
             # The square's top-left is its channel button (Ch.163): the back
             # press opened 选择频道, 取消 closed it, round and round (bd2
@@ -724,6 +882,14 @@ def _recover_to_home(task, attempts: int) -> bool:
         # after the last press must not get another back press.
         if attempt > 1 and _wait_home_briefly(task, navigator, 0.3):
             return True
+        # The back presses are not getting home: the house and H come next.
+        # Not yet on a page whose own back arrow shows and last worked.
+        arrow = (back_did_nothing or back_moved >= BACK_MOVES_BEFORE_HOME_KEY) and back_arrow_shown(
+            navigator.vision, frame
+        )
+        back_spent = back_did_nothing or back_moved >= (
+            BACK_MOVES_WITH_ARROW if arrow else BACK_MOVES_BEFORE_HOME_KEY
+        )
         if house_presses < TOP_RIGHT_HOME_PRESSES_MAX:
             # Before back, H and Esc: a house at the top right is this page's
             # own way home, and a mouse press needs no front.  Unread (guests
@@ -733,7 +899,10 @@ def _recover_to_home(task, attempts: int) -> bool:
             # field (channel button): its HUD may be hidden and a press there
             # walks the character.
             blind = (
-                (back_did_nothing or back_moved >= BACK_MOVES_BEFORE_HOME_KEY)  # when H would come next
+                back_spent  # when H would come next
+                # With a back arrow at the top left there is no house: that
+                # spot is another button (the gear bag's 「比较」).
+                and not arrow
                 and not channel_seen
                 and not house_blind_pressed
                 # A trade page (the shop's top right holds its 「%」 button
@@ -750,7 +919,7 @@ def _recover_to_home(task, attempts: int) -> bool:
         if (
             attempt > 1
             and not home_key_pressed
-            and (back_did_nothing or back_moved >= BACK_MOVES_BEFORE_HOME_KEY)
+            and back_spent
             and callable(getattr(task, "tap_key", None))
         ):
             # A back press did not bring 主页 and the screen reads as none

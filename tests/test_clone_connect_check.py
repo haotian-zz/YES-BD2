@@ -115,7 +115,7 @@ class LaunchFailureTest(unittest.TestCase):
     def test_sign_in_failure_points_to_the_clone_page(self):
         # It used to say the tool did not open in the clone (Leo 2026-10-14).
         text = clone_flow.launch_failure_text("failed 沒有登入分身")
-        self.assertIn("「桌面分身」页", text)
+        self.assertIn("「使用说明」的「桌面分身」", text)
         self.assertIn("登录失败", text)
         self.assertNotIn("没能自动打开工具", text)
 
@@ -128,34 +128,65 @@ class LaunchFailureTest(unittest.TestCase):
         self.assertIn('"failed noconnect " + reason', source)
 
 
-class _Box:
-    """Stand-in for qfluentwidgets.MessageBox: records the text, answers yes."""
+class ViewerLogTest(unittest.TestCase):
+    """viewer.log is attached to public issues (YES-BD2 #182): it held the
+    player's whole e-mail, and nothing to find a 516's cause with."""
 
-    shown = []
-    answer = True
+    def setUp(self):
+        self.source = (REPO / "tools" / "clone_desktop" / "CloneDesktop.cs").read_text(encoding="utf-8")
 
-    def __init__(self, title, text, parent):
-        self.text = text
-        self.yesButton = types.SimpleNamespace(setText=lambda value: setattr(self, "yes", value))
-        self.cancelButton = types.SimpleNamespace(
-            setText=lambda value: None, hide=lambda: setattr(self, "no_cancel", True)
+    def _method(self, name):
+        start = self.source.index(f"static void {name}(")
+        return self.source[start : self.source.index("\n    }", start)]
+
+    def test_no_whole_email_is_written(self):
+        pattern = re.search(r'Regex Email =\s*new [\w.]+\(@"([^"]+)"\)', self.source)
+        self.assertIsNotNone(pattern)
+
+        def hide(text):
+            return re.sub(pattern.group(1), r"\1***@\2", text)
+
+        self.assertEqual(
+            "viewer start, user MicrosoftAccount\\p***@example.com",
+            hide("viewer start, user MicrosoftAccount\\player.one+x@example.com"),
         )
-        self.no_cancel = False
-        _Box.shown.append(self)
+        self.assertEqual("viewer start, user PC\\player", hide("viewer start, user PC\\player"))
+        self.assertIn("HideAccount(message)", self._method("Log"))
+        # Nothing else writes the log, and older versions' lines are hidden.
+        self.assertEqual(1, self.source.count("File.AppendAllText(logPath"))
+        self.assertIn("HideAccountInOldLog();\n            return Run(", self.source)
 
-    def exec(self):
-        return _Box.answer
+    def test_a_connect_failure_logs_what_windows_says(self):
+        failed = self.source.index('WriteLaunchResult("failed noconnect " + reason)')
+        shown = self.source.index("MessageBox.Show(", failed)
+        self.assertIn("LogConnectFacts(", self.source[failed:shown])  # before the box waits
+        facts = self._method("LogConnectFacts")
+        for part in ("EditionID", "CurrentBuild", "ServiceDll", "fSingleSessionPerUser", "UmRdpService", "LocalSessionManager"):
+            self.assertIn(part, facts)
+        self.assertNotIn("SetValue", facts)  # only read
+        self.assertIn("EventText(text)", self._method("LogEvents"))
+
+    def test_the_user_names_hash_and_sid_are_hidden(self):
+        # Live 2K 2026-12-25: event 1029 wrote Base64(SHA256(UserName)).
+        import base64
+        import hashlib
+        import re
+
+        start = self.source.index("static string EventText(")
+        body = self.source[start : self.source.index("\n    }", start)]
+        patterns = re.findall(r'Regex\.Replace\(text, @"([^"]+)", "([^"]*\*\*\*)"\)', body)
+        self.assertEqual(2, len(patterns))
+        digest = base64.b64encode(hashlib.sha256("player".encode("utf-16-le")).digest()).decode()
+        text = f"Base64(SHA256(UserName)) is = {digest} of S-1-5-21-111-222-333-1001 at session 5"
+        for pattern, shown in patterns:
+            text = re.sub(pattern, shown, text)
+        self.assertEqual("Base64(SHA256(UserName)) is = *** of S-1-5-21-*** at session 5", text)
 
 
 class AskAndStartTest(unittest.TestCase):
-    def setUp(self):
-        _Box.shown = []
-        _Box.answer = True
-
     def _ask(self, service, *, hello=False, fixed=True):
-        widgets = types.SimpleNamespace(MessageBox=_Box)
         with (
-            mock.patch.dict(sys.modules, {"qfluentwidgets": widgets}),
+            mock.patch.object(clone_flow.ask_box, "ask", return_value=True) as ask,
             mock.patch.object(clone_flow.data, "busy", return_value=False),
             mock.patch.object(clone_desktop, "viewer_removed", return_value=False),
             mock.patch.object(clone_desktop, "ready", return_value=True),
@@ -165,18 +196,18 @@ class AskAndStartTest(unittest.TestCase):
             mock.patch.object(clone_desktop, "turn_off_hello_only", return_value=True),
             mock.patch.object(clone_flow, "open_clone", return_value=True) as open_clone,
             mock.patch.object(clone_flow, "message") as message,
-            # The stand-in box has no real buttons to restyle.
-            mock.patch.object(clone_flow, "shell_buttons"),
         ):
             started = clone_flow.ask_and_start(object(), object())
-        return started, _Box.shown[-1], enable, open_clone, message
+        _window, _title, text, yes, no = ask.call_args.args
+        box = types.SimpleNamespace(text=text, yes=yes, no=no)
+        return started, box, enable, open_clone, message
 
     def test_missing_service_explains_and_stops(self):
         started, box, enable, open_clone, _message = self._ask("missing")
         self.assertFalse(started)
         self.assertIn("远程桌面服务", box.text)
         self.assertEqual("知道了", box.yes)
-        self.assertTrue(box.no_cancel)
+        self.assertEqual("", box.no)
         enable.assert_not_called()
         open_clone.assert_not_called()
 

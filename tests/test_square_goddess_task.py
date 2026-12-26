@@ -10,7 +10,11 @@ import cv2
 import numpy as np
 
 from src.tasks.BaseBD2Task import CartridgeSpecialPageResult
-from src.utils.fantasia_square import LIFE_SLOT_POINTS, square_card_point
+from src.utils.fantasia_square import (
+    LIFE_SLOT_POINTS,
+    SQUARE_CARTRIDGE_SLOT_POINT,
+    square_card_point,
+)
 from src.utils.square_hud import SQUARE_PARTY_OCR_REFERENCE_ROI
 from src.tasks.map_trade.models import MatchResult, TemplateSpec
 from src.tasks.SquareGoddessTask import (
@@ -22,7 +26,6 @@ from src.tasks.SquareGoddessTask import (
     QUICK_SWITCH_TEMPLATE,
     REFERENCE_HEIGHT,
     REFERENCE_WIDTH,
-    SQUARE_CARTRIDGE_SLOT_POINT,
     SQUARE_HOME_POINT,
     SquareGoddessTask,
 )

@@ -129,11 +129,24 @@ def hint(current: dict[str, str] | None = None) -> str:
     return tf("快捷键已关闭，可在设置里改")
 
 
+def with_key(word: str, action: str) -> str:
+    """A button's word with the key that does the same: 「停止 F10」."""
+    from src.ui.shell.widgets import t
+
+    key = keys()[action]
+    return t(word) if key == NONE else f"{t(word)} {key}"
+
+
 _changed: list[Callable[[], None]] = []
 
 
 def on_changed(callback: Callable[[], None]) -> None:
     _changed.append(callback)
+
+
+def off_changed(callback: Callable[[], None]) -> None:
+    if callback in _changed:
+        _changed.remove(callback)
 
 
 def turn_off_ok_hotkey() -> None:

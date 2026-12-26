@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from src.utils import player_fix
 from src.tasks.map_trade.action_icons import (
     ABSORB_ICON,
     ACTION_SLOT_CENTER_RELATIVE_ROIS,
@@ -25,6 +26,7 @@ from src.utils.cartridge_quick_switch import (
     CHARACTER_TAB_HIGHLIGHT_REGION,
     QUICK_BAR_CARD_SHIFT_Y,
     QUICK_SWITCH_PAGE_LABELS,
+    QUICK_SWITCH_PAGE_MIN_NAMES,
     QUICK_SWITCH_SEARCH_REGIONS,
     STORY_TAB_CENTER_X,
     STORY_TAB_HIGHLIGHT_REGION,
@@ -750,7 +752,7 @@ HUNTING_GROUND_PANEL_PAIR = ("更改", "离开")
 # exit icons overlap on its small area map, and beside the circle a click
 # starts no walk.  Leo chose to skip the card with this note (only ch10).
 HUNTING_GROUND_MUST_STAND_ON_CIRCLE = {
-    "Q_sp10": (
+    "Q_sp10": player_fix.mark(
         "第10章：人在狩猎场（伯爵家宝库）但没站在传送阵上。这张图的传送阵和出口叠在一起，"
         "点地图走不过去。只有第10章需要这样：请先让角色站到传送阵上（看到手势），再重新跑图"
     ),
@@ -1392,6 +1394,8 @@ TALK_SKIP_CONFIRM_REGION = (0.3, 0.3, 0.7, 0.85)
 # something up; such a dialog stops the step instead (review #11).
 FIRST_CARD_DIALOG_REGION = (240, 120, 800, 541)
 FIRST_CARD_PAID_WORDS = ("购买", "钻石", "鸡尾酒", "消耗", "使用", "付费")
+# The story's 「跳过对话」 box (1280x720), whole: its title and question.
+STORY_SKIP_BOX_REGION = (333, 80, 614, 547)
 FIRST_CARD_PAID_DIALOG_MESSAGE = "进入卡带时出现可能花费资源的确认框，没有按确认"
 # 「无法移动 / 消耗品背包需有空位，才能前往战斗区域。」 with a lone 确认 that
 # only closes it (bd2 session 2026-11-18, 第8～10章 主城 -> 战斗区域): its

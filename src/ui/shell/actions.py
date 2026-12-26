@@ -93,6 +93,14 @@ def start(
         logger.warning(f"start refused: {GAME_ABOVE_TOOL_MESSAGE}")
         _warn(window, GAME_ABOVE_TOOL_MESSAGE)
         return False
+    if window is not None:
+        # Only a start somebody pressed can be told and pressed again; 定时启动
+        # goes on as before.
+        refusal = control_refusal()
+        if refusal:
+            logger.warning(f"start refused: {refusal}")
+            _warn(window, refusal)
+            return False
     if window is not None and task.name in (data.DAILY_BATCH, data.WEEKLY_BATCH):
         if not game_running() and not _ask_to_open_game(window):
             return False
@@ -211,12 +219,15 @@ def _warn(window, text: str) -> None:
     try:
         from qfluentwidgets import InfoBar, InfoBarPosition
 
+        from src.utils import player_fix
+
         InfoBar.warning(
             data.tr("没有开始"),
-            data.tr(text),
+            # The marker is for the 问题摘要; the translations have none.
+            data.tr(player_fix.strip(text)),
             parent=window,
             position=InfoBarPosition.TOP,
-            duration=6000,
+            duration=15000 if player_fix.is_fix(text) else 6000,
         )
     except Exception as exc:
         logger.error("start warning failed", exc)
@@ -267,6 +278,17 @@ def game_above_tool() -> bool:
         return False
 
 
+def control_refusal() -> str | None:
+    """Windows lets the tool do nothing to the open game window (YES-BD2 #123)."""
+    try:
+        from src.utils.game_control import start_refusal
+
+        return start_refusal()
+    except Exception as exc:  # never let this block a start
+        logger.error(f"game control check failed: {exc}")
+        return None
+
+
 def rearm_login_for_closed_game() -> None:
     """The game is closed, so the start that opens it must log in again.
 
@@ -289,16 +311,11 @@ def _ask_to_open_game(window) -> bool:
     running) and the batch waits for the login, done by auto-login for this
     run only; the saved 自动登录游戏 setting stays as the user left it.
     """
-    from qfluentwidgets import MessageBox
+    from src.ui.shell import ask_box, clone_flow
 
-    from src.ui.shell import clone_flow
-    from src.ui.shell.widgets import shell_buttons
-
-    box = MessageBox(data.tr("游戏还没开"), data.tr("要帮你打开游戏并开始跑吗？"), window)
-    box.yesButton.setText(data.tr("打开并开始"))
-    box.cancelButton.setText(data.tr("取消"))
-    shell_buttons(box)
-    if not box.exec():
+    if not ask_box.ask(
+        window, "游戏还没开", "要帮你打开游戏并开始跑吗？", "打开并开始", icon_name="play"
+    ):
         return False
     clone_flow.log_in_this_run()
     return True

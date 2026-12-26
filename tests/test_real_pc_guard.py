@@ -38,7 +38,10 @@ ROOT = Path(__file__).resolve().parents[1]
 KNOWN_SAFE = {
     # who / where / what runs
     "GetUserNameW",
+    # does this Python run inside an app package (MSIX): its registry is a copy
+    "GetCurrentPackageFullName",
     "GetCurrentThreadId",
+    "GetCurrentProcess",  # its token is only read (YES-BD2 #123, game_control)
     "GetLongPathNameW",
     "OpenProcess",
     "CloseHandle",
@@ -53,6 +56,9 @@ KNOWN_SAFE = {
     # (the start itself, CreateProcessWithTokenW, is guarded)
     "GetShellWindow",
     "DuplicateTokenEx",
+    # that user's SID, to read the Starter's version from their hive (#857)
+    "ConvertSidToStringSidW",
+    "LocalFree",  # frees the string above (this process's own memory)
     # the words in the Starter's error box, read without a message to it
     "EnumChildWindows",
     "InternalGetWindowText",

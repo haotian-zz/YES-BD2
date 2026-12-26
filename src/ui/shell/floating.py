@@ -9,8 +9,8 @@ height was taken once, and the same check then found 跑完发到微信's title 
 from __future__ import annotations
 
 import shiboken6
-from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, QTimer
-from PySide6.QtGui import QLinearGradient, QPainter, QPainterPath, QPen
+from PySide6.QtCore import QEvent, QRectF, Qt, QTimer
+from PySide6.QtGui import QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QDialog, QFrame, QLayout, QWidget
 
 from src.ui.shell import cover, motion, theme
@@ -18,8 +18,7 @@ from src.ui.shell.widgets import vbox
 
 
 class Panel(QFrame):
-    """The floating window body: rounded, a deep soft shadow, a faint violet
-    glow along the top."""
+    """The floating window body: rounded, with a deep soft shadow."""
 
     SHADOW = 18
 
@@ -49,13 +48,6 @@ class Panel(QFrame):
         path = QPainterPath()
         path.addRoundedRect(body, corner, corner)
         painter.fillPath(path, theme.color("card"))
-        painter.save()
-        painter.setClipPath(path)
-        top = QLinearGradient(body.topLeft(), body.topLeft() + QPointF(0, 150))
-        top.setColorAt(0.0, theme.color("primary", 0.10))
-        top.setColorAt(1.0, theme.color("primary", 0.0))
-        painter.fillRect(QRectF(body.left(), body.top(), body.width(), 150), top)
-        painter.restore()
         painter.setPen(QPen(theme.color("line2"), 1))
         painter.setBrush(Qt.NoBrush)
         painter.drawPath(path)
@@ -92,6 +84,7 @@ class Floating(QDialog):
         self.panel.installEventFilter(self)
         if parent is not None:
             cover.follow(self, parent.window())
+        cover.delete_when_closed(self)
 
     def eventFilter(self, watched, event):
         if watched is self.panel and event.type() == QEvent.LayoutRequest:
@@ -127,6 +120,11 @@ class Floating(QDialog):
         if not shiboken6.isValid(self):
             return
         self._place_queued = False
+        # A closed window is never measured again (YES-BD2 #140: the closed
+        # 一键完成日常 window, left under the tool, crashed it minutes later
+        # while laying itself out).  showEvent places it when it opens.
+        if not self.isVisible():
+            return
         area = self.rect()
         # Wider than usual when the words need it (English day names).
         width = max(self.PANEL_WIDTH + 2 * Panel.SHADOW, self.least_width())

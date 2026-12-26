@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
-from time import monotonic
 from typing import Any, Callable
 
 import cv2
@@ -18,13 +17,16 @@ from ok.task.exceptions import FinishedException, TaskDisabledException
 from ok.util.file import get_relative_path
 from PIL import Image
 
+from src.utils.mouse_guard import clock as monotonic  # 等鼠标、等游戏出画面的时间不算
 from src.scene.BD2Scene import BD2Scene
 from src.scene.ScreenPosition import ScreenPosition
 from src.tasks import failure_reason, hang_watch, problem_report
 from src.tasks.task_notifications import log_task_completion
+from src.compat import ocr_speed
 from src.utils import (
     field_battle,
     frame_recorder,
+    game_day_login,
     game_language,
     game_size,
     game_text,
@@ -32,6 +34,7 @@ from src.utils import (
     keep_awake,
     known_popups,
     ocr_reread,
+    server_wait,
     wait_tally,
 )
 from src.utils.frozen_screen import (
@@ -67,10 +70,10 @@ from src.utils.image_utils import (
 )
 from src.utils.ocr_utils import normalize_ocr_text
 from src.utils.press_confirm import POLL_SECONDS as LOOK_AGAIN_POLL_SECONDS
-from src.utils.press_confirm import SLOW_PC_GRACE_SECONDS, PressOutcome, wait_for
+from src.utils.press_confirm import SERVER_WAIT, SLOW_PC_GRACE_SECONDS, PressOutcome, wait_for
 from src.utils.press_confirm import press_and_confirm as _press_and_confirm
 from src.utils.template_resolution import offline_template_scale
-from src.utils.wait_limits import STUCK_SECONDS, scene, set_loading_reader, set_popup_closer
+from src.utils.wait_limits import LOADING_MAX_SECONDS, STUCK_SECONDS, scene, set_loading_reader, set_popup_closer
 from src.utils import ocr_size
 from src.utils.stop_exc import reraise_if_stopping
 
@@ -109,7 +112,7 @@ FOREGROUND_ATTEMPTS = 3
 FOREGROUND_WAY_WORDS = {
     "alt": "按住 Alt 再换",
     "switch": "用切换窗口的方法",
-    "caption": "点一下游戏视窗的标题栏",
+    "caption": "点一下游戏窗口的标题栏",
 }
 # A locked PC takes no key: wait this long for the player to unlock it.
 LOCKED_WAIT_SECONDS = 30 * 60
@@ -130,6 +133,13 @@ KEY_FRONT_ROUNDS = 2
 # 「人物在移动的时候 我的鼠标会卡住 没办法正常操控」.  Leo 2026-11-07
 # 「那最少滑鼠要可以」 (main_story/borrow.py, which never held it).
 KEY_PRESS_OPERATE = {"block": False, "restore_cursor": False, "cursor": False}
+# One look for a picture (ok-script's next_frame) counts at least and at most
+# this long towards the wait for a game that draws nothing (_next_picture).
+NO_PICTURE_LOOK_MIN = 1.0
+NO_PICTURE_LOOK_MAX = 10.0
+# Waited to the end once without a picture: going home and the next items do
+# not each wait that long again until one comes.
+_no_picture = {"gave_up": False}
 # How often a press looks whether the player's mouse stood still (Leo 2026-12-04).
 MOUSE_LOOK_SECONDS = 0.1
 # A wait this long goes to the log (shorter ones only show on the task card).
@@ -279,6 +289,12 @@ def _item_ran_too_long(task) -> bool:
     return True
 
 
+def _ring_stuck_lately(task) -> bool:
+    """The game's server-wait ring outlasted its wait a moment ago."""
+    at = getattr(task, "_ring_stuck_at", None)
+    return at is not None and monotonic() - at <= server_wait.STUCK_RECENT_SECONDS
+
+
 def _run_watched_tries(task, run, args, kwargs, stepped_in):
     from src.tasks.recovery import recover_to_home
 
@@ -287,7 +303,13 @@ def _run_watched_tries(task, run, args, kwargs, stepped_in):
     redo_failed = getattr(type(task), "failure_retry", None)
     redo_failed = safe_again if redo_failed is None else bool(redo_failed)
     first_why = ""
-    for attempt in (1, 2):
+    # A try that ended because the game's server did not answer is no fault
+    # of the step: it does not use up the one redo (YES-BD2 #171: the second
+    # pass's slow answer took it, the fifth pass then failed for good).
+    tries, attempt = 2, 0
+    task._ring_stuck_at = None
+    while attempt < tries:
+        attempt += 1
         task._frozen_watch = FrozenWatch()
         task._no_redo_why = ""
         try:
@@ -306,16 +328,19 @@ def _run_watched_tries(task, run, args, kwargs, stepped_in):
                     task._why = clock.why()
                 task.log_warning(f"{name}：{clock.why()}，不再重做，换下一项。")
                 return result
-            if result is not False or attempt == 2 or not redo_failed:
-                if result is False and attempt == 2 and first_why:
+            if result is False and redo_failed and tries == 2 and _ring_stuck_lately(task):
+                tries = 3
+            if result is not False or attempt == tries or not redo_failed:
+                if result is False and attempt > 1 and first_why:
                     _keep_first_why(task, first_why)
                 return result
             # A step that could not be confirmed, even after its own
             # remedies, ends the run: once more from 主页 before it counts as
             # failed (Leo 2026-11-05 「你不要一個地方沒辨識到就出錯 明明有很多方法」).
-            first_why = _failure_text(task)
+            why = _failure_text(task)
+            first_why = first_why or why
             task.log_warning(
-                f"{name}：第一次没成功" + (f"（{first_why}）" if first_why else "")
+                f"{name}：第{'一二'[attempt - 1]}次没成功" + (f"（{why}）" if why else "")
                 + "，回主页再做一次。"
             )
             stepped_in = False
@@ -334,7 +359,7 @@ def _run_watched_tries(task, run, args, kwargs, stepped_in):
         again = attempt == 1 and safe_again and not _item_ran_too_long(task)
         if _escape_when_stuck(task):
             why += "，已按 Esc"
-        if attempt == 2 and first_why and first_why != why:
+        if attempt > 1 and first_why and first_why != why:
             why = f"{why}（第一次：{first_why}）"
         task._why = why
         task.log_warning(f"{name}：{why}，" + ("回主页再试一次。" if again else "回主页。"))
@@ -373,7 +398,8 @@ def _run_tallied(task, run, args, kwargs, stepped_in, watched):
     if not watched:
         return _run_watched(task, run, args, kwargs, stepped_in, watched)
     wait_tally.begin()
-    reads_before = hang_watch.ocr_reads()
+    reads_before, known_before = hang_watch.ocr_reads(), ocr_speed.known_reads()
+    seconds_before = hang_watch.ocr_seconds()
     try:
         return _run_watched(task, run, args, kwargs, stepped_in, watched)
     finally:
@@ -382,8 +408,11 @@ def _run_tallied(task, run, args, kwargs, stepped_in, watched):
             # The module log, not log_info: never the run's last step.  How
             # many OCR reads it took too (Leo 2026-12-14 「讀字不要那麼頻繁」).
             reads = hang_watch.ocr_reads() - reads_before
+            known = ocr_speed.known_reads() - known_before
+            seconds = hang_watch.ocr_seconds() - seconds_before
             logger.info(
-                f"{getattr(task, 'name', '')}：{wait_tally.summary(tally)}读字 {reads} 次。"
+                f"{getattr(task, 'name', '')}：{wait_tally.summary(tally)}"
+                f"读字 {reads} 次共 {seconds:.1f} 秒（{known} 次画面没变，不用再读）。"
             )
         except Exception:
             pass  # a measurement must never change how the run ends
@@ -972,7 +1001,7 @@ class BaseBD2Task(BaseTask):
             keep = constructed and not problem_report.is_trigger(self)
             # A failure after the home checks read 繁中 text says to switch the
             # game to 简体中文 (Leo 2026-10-09: warn now, support 繁中 later).
-            started = monotonic()
+            started = time.monotonic()
             # Where this run's log lines begin and its 状态 before it, for the
             # reason a failure is given (failure_reason).
             begun = time.time()
@@ -1004,6 +1033,10 @@ class BaseBD2Task(BaseTask):
                     if keep and self._setup_stops():
                         scope.ended = problem_report.SETUP
                         return False
+                    # One item on its own does not open the game again as
+                    # 一键日常 does: only say what to do.
+                    if top and game_day_login.on_old_day():
+                        self.log_warning(f"{self.name}：{game_day_login.OLD_DAY_WHY}。", notify=True)
                 stepped_in = False
                 if constructed and getattr(type(self), "start_from_home", False):
                     try:
@@ -1240,17 +1273,106 @@ class BaseBD2Task(BaseTask):
         capture_method = getattr(self.executor.device_manager, "capture_method", None)
         return str(capture_method) if capture_method is not None else "<none>"
 
-    def capture_frame(self, screenshot_name: str | None = None):
+    def _no_frame_error(self) -> RuntimeError:
+        """No picture from the game: say so, and say when its window is gone
+        (4K 12-19: the game closed mid-fishing ended ~2 min later with only
+        「未能从 BD2 截取画面」)."""
+        try:
+            window = getattr(getattr(self.executor, "interaction", None), "hwnd_window", None)
+            gone = window is not None and getattr(window, "exists", True) is False
+            if not gone:
+                # 4K 12-19 retest: after Alt+F4 the window object still said
+                # it existed; the process list is what tells.
+                from src.utils import game_process
+
+                gone = game_process.game_running() is False
+        except Exception:
+            gone = False
+        if gone:
+            return RuntimeError("未能从 BD2 截取画面：游戏窗口不见了，游戏可能被关掉了。")
+        return RuntimeError("未能从 BD2 截取画面。")
+
+    def _picture_can_come(self) -> bool:
+        """No picture came: is it worth waiting for one?"""
+        if problem_report.is_trigger(self):
+            return False  # looks again on its next turn; must not hold a run up
+        manager = getattr(getattr(self, "executor", None), "device_manager", None)
+        window = getattr(manager, "hwnd_window", None)
+        if window is None or not getattr(window, "exists", False):
+            return False
+        from src.utils import game_process
+
+        return game_process.game_running() is not False
+
+    def _next_picture(self):
+        """The next picture; a game that draws nothing for a while is waited for.
+
+        While it loads on a slow PC the game stops drawing, and Windows hands
+        over a picture only when something is drawn: YES-BD2 #176 (12-22 and
+        12-23, 每周跑图 ×3, 镜中之战 ×1) got none for ok-script's 6 s right
+        after a press that loads a page, the whole item failed, and the
+        picture was back seconds later.  So it is waited for as long as a
+        loading screen, while the game is open; that time is not step time
+        (mouse_guard.clock), or the page wait around it would be over before
+        its first look."""
+        from src.utils import mouse_guard
+
+        started = time.monotonic()
         frame = self.next_frame()
-        if frame is None:
-            raise RuntimeError("未能从 BD2 截取画面。")
+        if frame is not None:
+            _no_picture["gave_up"] = False
+            return frame
+        looked = 0.0
+        told = False
+        look_from = started
+        try:
+            while frame is None:
+                now = time.monotonic()
+                # A look the player paused in lasts as long as the pause.
+                looked += min(max(now - look_from, NO_PICTURE_LOOK_MIN), NO_PICTURE_LOOK_MAX)
+                look_from = now
+                if looked >= LOADING_MAX_SECONDS:
+                    _no_picture["gave_up"] = True
+                if _no_picture["gave_up"] or not self._picture_can_come():
+                    raise self._no_frame_error()
+                if not told:
+                    told = True
+                    self.log_info(
+                        "游戏暂时没有新画面（可能在加载，或电脑比较卡），"
+                        f"继续等，最多 {LOADING_MAX_SECONDS:.0f} 秒。"
+                    )
+                # A window that shrank below what can be captured gives no
+                # picture at all until it is set back (YES-BD2 #143).
+                game_size.keep_fixed(self)
+                self._start_closed_capture()
+                frame = self.next_frame()
+        finally:
+            mouse_guard.add_waited(time.monotonic() - started)
+        _no_picture["gave_up"] = False
+        self.log_info(f"等了 {time.monotonic() - started:.1f} 秒，画面回来了，接着做（这段时间不算卡住）。")
+        return frame
+
+    def _start_closed_capture(self) -> None:
+        """A capture that closed itself (a window too small, no frame for
+        10 s) is not asked again by ok-script: started here."""
+        manager = getattr(getattr(self, "executor", None), "device_manager", None)
+        capture = getattr(manager, "capture_method", None)
+        if capture is None or getattr(capture, "frame_pool", True) is not None:
+            return
+        from src.compat.windows_graphics import start_again
+
+        try:
+            start_again(capture)
+        except Exception as exc:
+            self.log_info(f"重新接游戏画面时出错：{exc!r}")
+
+    def capture_frame(self, screenshot_name: str | None = None):
+        frame = self._next_picture()
         # A run's window that the game set back to another size is set to
         # 1920x1080 again, and looked at anew (player 2026-12-07: 塔洛斯 ran
         # at 1980x1113 and read no turn).
         if game_size.keep_fixed(self):
-            frame = self.next_frame()
-            if frame is None:
-                raise RuntimeError("未能从 BD2 截取画面。")
+            frame = self._next_picture()
 
         # Every wait asks the task looking at the game whether a still screen
         # shows the loading ring or a loading word before calling it stuck.
@@ -1695,10 +1817,13 @@ class BaseBD2Task(BaseTask):
         action_name=None,
     ) -> Any:
         action_name = action_name or "operate_click"
+        spot = None
         if isinstance(x, (int, float)) and isinstance(y, (int, float)):
-            self._press_point = (round(float(x), 3), round(float(y), 3))
+            spot = (float(x), float(y))
+            self._press_point = (round(spot[0], 3), round(spot[1], 3))
         if not self._check_action_interval(action_name, interval):
             return False
+        self._wait_server_ring(str(name or action_name), again=self._pressed_here_before(spot))
         try:
             click_log = self._click_log_message(
                 x,
@@ -1733,10 +1858,109 @@ class BaseBD2Task(BaseTask):
         )
         note, self._click_jitter_note = getattr(self, "_click_jitter_note", ""), ""
         self.info_set("鼠标点击", f"{click_log} {note}" if note else click_log)
+        self._last_press = (spot, monotonic()) if spot is not None else None
         if note and not getattr(self, click_jitter.EXACT_ATTR, False):
             after_sleep = click_jitter.vary_after(after_sleep)
         self.sleep(after_sleep)
         return result
+
+    def _ring_frame(self):
+        """A new picture for the ring check without touching the task's own
+        frame (ok's next_frame resets the scene), or None."""
+        method = getattr(getattr(self, "executor", None), "method", None)
+        get_frame = getattr(method, "get_frame", None)
+        if not callable(get_frame):
+            return None
+        try:
+            return get_frame()
+        except Exception:
+            reraise_if_stopping()
+            return None
+
+    def _pressed_here_before(self, spot) -> bool:
+        """The press before this one was on the same spot a moment ago: the
+        game most likely did not take it (server_wait.REPEAT_PRESS_SECONDS)."""
+        last = getattr(self, "_last_press", None)
+        if spot is None or last is None:
+            return False
+        soonest, latest = server_wait.REPEAT_PRESS_SECONDS
+        return soonest <= monotonic() - last[1] <= latest and server_wait.same_spot(spot, last[0])
+
+    def _wait_server_ring(self, label: str, again: bool = False) -> bool:
+        """Before a click: while the game's server-wait ring shows, the game
+        takes no click (YES-BD2 #138, src/utils/server_wait.py), so wait for
+        it to go, WAIT_MAX_SECONDS at most (Leo 2026-12-19 「但也不能無限等
+        下去吧」), then click anyway: the step's own checks and fallbacks
+        decide what follows, and the log says why.  Esc is not pressed here:
+        it closes the window on top but the ring stays (player log
+        15:32:49, live 4K 2026-12-19).  True when the ring was still up."""
+        frame = self._ring_frame()
+        # Over a light card only its turning shows (YES-BD2 #171): looked for
+        # after a wait that ran out and before pressing the same spot again
+        # (``again``, #175), not before every click (0.5-0.75 s).
+        faint = _ring_stuck_lately(self) or again
+        if frame is None or not (server_wait.ring_shown(frame) or (faint and self._server_ring_up(quick=True))):
+            return False
+        started = monotonic()
+        self.info_set("游戏转圈等服务器", f"{label}：等转圈消失再点")
+        while True:
+            self.sleep(server_wait.LOOK_EVERY_SECONDS)
+            waited = monotonic() - started
+            frame = self._ring_frame()
+            if frame is None or not (server_wait.ring_shown(frame) or (faint and self._server_ring_up())):
+                self.info_set("游戏转圈等服务器", f"{label}：转圈 {waited:.1f} 秒后消失")
+                if waited >= 1.0:
+                    self.log_info(f"{label}：游戏在转圈等服务器，等了 {waited:.1f} 秒才点。")
+                return False
+            if waited >= server_wait.WAIT_MAX_SECONDS:
+                note = server_wait.GIVE_UP_NOTE.format(seconds=waited)
+                self._ring_stuck_at = monotonic()
+                self.info_set("游戏转圈等服务器", f"{label}：{note}")
+                self.log_warning(f"{label}：{note}，照样点一下（转圈时游戏不理点击）。")
+                return True
+
+    def _server_ring_up(self, quick: bool = False) -> bool:
+        """The server-wait ring is up, also over a light page where only its
+        turning shows (up to 0.75 s of looking when it is not plain;
+        ``quick``: 0.5 s when nothing there turns)."""
+        patches = []
+        for look in range(server_wait.TURN_LOOKS):
+            if look:
+                self.sleep(server_wait.LOOK_EVERY_SECONDS)
+            frame = self._ring_frame()
+            if frame is None:
+                return False
+            if server_wait.ring_shown(frame):
+                return True
+            patches.append(server_wait.ring_patch(frame))
+            if quick and len(patches) == server_wait.QUICK_LOOKS and server_wait.nothing_turned(patches):
+                return False
+        return server_wait.turning(patches)
+
+    def _wait_ring_after_press(self, label: str, confirmed: Callable[[], object]) -> str:
+        """After a press that showed nothing yet: the game may be waiting for
+        its server.  Then the result comes when the ring goes and a second
+        press would be ignored (YES-BD2 #171: 通行证 全部获得 ×2, the ring up
+        for 40 s): wait, WAIT_MAX_SECONDS at most, ending on ``confirmed``.
+        "none" / "done" / "gone" / "stuck", see press_confirm."""
+        if not self._server_ring_up():
+            return "none"
+        started = monotonic()
+        self.log_info(f"{label}：按了之后游戏在转圈等服务器，等它的结果，先不补按。")
+        while True:
+            if confirmed():
+                return "done"
+            waited = monotonic() - started
+            if waited >= server_wait.WAIT_MAX_SECONDS:
+                note = server_wait.GIVE_UP_NOTE.format(seconds=waited)
+                self._ring_stuck_at = monotonic()
+                self.info_set("游戏转圈等服务器", f"{label}：{note}")
+                self.log_warning(f"{label}：{note}，转圈时游戏不理点击，不再按。")
+                return "stuck"
+            self.sleep(server_wait.LOOK_EVERY_SECONDS)
+            if not self._server_ring_up():
+                self.log_info(f"{label}：转圈 {monotonic() - started:.1f} 秒后消失。")
+                return "gone"
 
     def press_and_confirm(
         self,
@@ -1754,7 +1978,13 @@ class BaseBD2Task(BaseTask):
         Not confirmed: a known popup that swallowed the press (the 公告 list,
         a season reward overlay) is closed and the press made once more,
         only while the screen from before is still shown.
+
+        The game still waiting for its server: waited out first
+        (``_wait_ring_after_press``); reason SERVER_WAIT when it never ends.
         """
+        ring = getattr(self, "_wait_ring_after_press", None)
+        if callable(ring):
+            options.setdefault("waiting", lambda done: ring(label, done))
         outcome = _press_and_confirm(
             label,
             press,
@@ -1765,6 +1995,8 @@ class BaseBD2Task(BaseTask):
         )
         still_before = options.get("still_before")
         if outcome or still_before is None or options.get("retries", 1) <= 0:
+            return outcome
+        if outcome.reason == SERVER_WAIT:
             return outcome
         if not self.close_known_popup(label, info_only=True):
             return outcome
@@ -1938,6 +2170,7 @@ class BaseBD2Task(BaseTask):
     # Only 每周跑图 runs away from a battle (Leo 2026-10-23 「撞怪逃跑這個機制
     # 只能在跑圖的時候」「其他都不要亂用」): elsewhere a battle is the task's
     # own (活动每日战斗's auto battle got Esc, which ends the game's auto).
+    # 每周偷窃 walks the same maps and runs away too (Leo 2026-12-22, #169).
     FIELD_BATTLE_ESCAPE = False
 
     def leave_field_battle(self, label: str, boxes=None, *, allowed: bool = False) -> str:
@@ -2676,9 +2909,12 @@ class BaseBD2Task(BaseTask):
         self.sleep(1.0)
         return True
 
-    def _send_game_key(self, code: int, seconds: float) -> bool:
+    def _send_game_key(self, code: int, seconds: float, until: Callable[[], object] | None = None) -> bool:
         """Press ``code`` for ``seconds`` with the game in the foreground; the
-        key is injected, so the takeover guard ignores it."""
+        key is injected, so the takeover guard ignores it.  ``until``: looked
+        at while the key is down, a truthy answer lets it up early (自动钓鱼
+        绿区: up when the cursor is in the far square); ``seconds`` is then
+        the longest the key stays down."""
         self._wait_unlocked()
         sent = []
 
@@ -2694,7 +2930,11 @@ class BaseBD2Task(BaseTask):
                 scan = win32api.MapVirtualKey(code, 0)
                 win32api.keybd_event(code, scan, 0, 0)
                 try:
-                    time.sleep(max(0.0, float(seconds)))
+                    if until is None:
+                        time.sleep(max(0.0, float(seconds)))
+                    else:
+                        # until() takes its own screenshot each time, no extra sleep.
+                        wait_for(until, float(seconds), sleep=lambda _s: None, poll=0.0)
                     # Still in front at key-up: the game had the whole press.
                     held = self._game_in_foreground()
                 finally:

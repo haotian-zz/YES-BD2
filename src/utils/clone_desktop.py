@@ -20,6 +20,8 @@ import time
 from pathlib import Path
 
 from src.utils.process_snapshot import pids_named
+from src.compat.own_python import PYTHON_FLAGS
+from src.utils import real_registry
 from src.utils.wait_limits import LOADING_MAX_SECONDS
 
 REPO = Path(__file__).resolve().parents[2]
@@ -39,12 +41,16 @@ END_JUST_CLOSE = "end"
 END_MOVE_TO_DESKTOP = "move"
 # Written by setup.ps1 at the first setup, deleted by 还原.
 SETUP_STATE = DATA_DIR / "setup-state.json"
+# The 「仅允许 Windows Hello 登录」 value found before 「帮我关掉」 turned it
+# off; setup.ps1 -Undo (还原) puts it back and deletes the file (YES-BD2 #161,
+# Leo 2026-12-21).  Its own file: SETUP_STATE existing means 「设定过」
+# (viewer_removed), and 帮我关掉 can come before the first setup.
+HELLO_BEFORE = DATA_DIR / "hello-only-before.txt"
 # One task handed from a start button outside to the tool started in the clone.
 JOB_FILE = DATA_DIR / "pending-run.json"
 # The run in the clone, as the tool outside shows it (Leo, 2026-10-03 13:17:
 # everything is watched and operated on the real desktop).
 STATUS_FILE = DATA_DIR / "clone-status.json"
-LIVE_FILE = DATA_DIR / "clone-live.jpg"
 # "pause", "resume" or "stop" from the tool outside, done once by the tool inside.
 CONTROL_FILE = DATA_DIR / "clone-control.txt"
 MODES = ("normal", "clone")
@@ -594,7 +600,9 @@ def _tool_command() -> tuple[str, str]:
     if getattr(sys, "frozen", False):
         return sys.executable, subprocess.list2cmdline(arguments)
     script = os.path.abspath(sys.argv[0])
-    return sys.executable, subprocess.list2cmdline([script, *arguments])
+    # Task Scheduler starts it in the clone with the player's own Python
+    # settings; the flags leave them out (see own_python.py).
+    return sys.executable, subprocess.list2cmdline([*PYTHON_FLAGS, script, *arguments])
 
 
 VIEWER_SOURCE = REPO / "tools" / "clone_desktop" / "CloneDesktop.cs"
@@ -700,6 +708,15 @@ def open_viewer(launch_tool: bool = True) -> bool:
     except Exception:
         # A helper: it never keeps the clone from opening.
         open_paused[:] = []
+    not_paused = unpaused_in_real_registry()
+    if not_paused:
+        # The pause did not reach the registry Windows reads at sign-in, so
+        # Steam would start in the clone and log the desktop's Steam off
+        # (Leo 4K 2026-12-18 「你要開 但不能讓steam斷阿」): no clone then.
+        restore_paused_startup()
+        open_failure["why"] = "startup-pause"
+        open_failure["names"] = not_paused
+        return False
     args = []
     account = None if saved_sign_in() else sign_in_account()
     if account:
@@ -757,7 +774,11 @@ def turn_off_hello_only(wait: float = 20.0) -> bool:
     fingerprint and PIN are all unavailable, so two players could not find it
     (Leo 2026-10-12 chose a 「帮我关掉」 button).  Not elevated: one Windows
     confirmation for reg.exe.  True once the setting reads off.
+
+    The value found first is kept in :data:`HELLO_BEFORE` so 还原 can put
+    it back (YES-BD2 #161).
     """
+    remember_hello_before()
     if is_admin():
         try:
             import winreg
@@ -797,22 +818,45 @@ def turn_off_hello_only(wait: float = 20.0) -> bool:
     return bool(wait_for(lambda: not hello_only(), wait, sleep=time.sleep, poll=0.5))
 
 
+def remember_hello_before() -> None:
+    """Keep the Hello value from before the first 「帮我关掉」 for 还原.
+
+    Only a value that is on (not 0, not missing) is kept, and only the first
+    one: a second press after a declined Windows confirmation must not
+    overwrite it.  Failing to write it never stops the turn-off itself.
+    """
+    if HELLO_BEFORE.exists():
+        return
+    value = _read_hklm(HELLO_KEY, "DevicePasswordLessBuildVersion")
+    if not isinstance(value, int) or value == 0:
+        return
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        HELLO_BEFORE.write_text(str(value), encoding="utf-8")
+    except OSError:
+        pass
+
+
 def request_job(
     task: str,
     run_mode: str | None = None,
     by_player: bool = True,
     scheduled: dict | None = None,
     stages: list[int] | None = None,
+    items: list[str] | None = None,
 ) -> None:
     """``by_player`` False: 打开就自动跑 handed it over, not a press (a job
     file without the key is a press, as before).  ``scheduled``: 定时启动
     started it; the slot's own items and settings go with it, since the
     tool in the clone is another process.  ``stages``: the 塔洛斯 stages
-    ticked on the page (left out: the stages not cleared)."""
+    ticked on the page (left out: the stages not cleared).  ``items``: the
+    only items 一键日常 does this once."""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     job = {"task": task, "run_mode": run_mode, "at": time.time()}
     if stages is not None:
         job["stages"] = [int(stage) for stage in stages]
+    if items is not None:
+        job["items"] = [str(item) for item in items]
     if not by_player:
         job["by_player"] = False
     if scheduled is not None:
@@ -944,7 +988,7 @@ def startup_programs() -> set[str]:
     """Lower-case paths of the programs Windows starts at sign-in for this user."""
     paths: set[str] = set()
     try:
-        import winreg
+        winreg = real_registry.registry()
     except ImportError:
         return paths
     for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
@@ -1145,7 +1189,7 @@ def _startup_entries() -> list[tuple[str, str, str, str]]:
     lists them.  hive is "HKCU" or "HKLM"."""
     entries: list[tuple[str, str, str, str]] = []
     try:
-        import winreg
+        winreg = real_registry.registry()
     except ImportError:
         return entries
     runs = (
@@ -1258,7 +1302,7 @@ def pause_startup_programs() -> list[str]:
     """
     restore_paused_startup()
     try:
-        import winreg
+        winreg = real_registry.registry()
     except ImportError:
         return []
     data = {"at": time.time(), "entries": []}
@@ -1287,6 +1331,42 @@ def pause_startup_programs() -> list[str]:
     return paused
 
 
+def unpaused_in_real_registry() -> list[str]:
+    """Names in startup-paused.json whose off value is not in the registry
+    Windows reads (looked up through WMI, outside any private copy).  Empty
+    when all landed, nothing is paused, or there is no WMI to look with."""
+    data = _read_pause()
+    if not data or not data["entries"]:
+        return []
+    state = real_registry.virtualized()
+    if state is False:
+        return []  # the registry this tool wrote is the real one
+    view = real_registry.real_view()
+    if view is None:
+        # No WMI to look with.  A private copy that cannot be checked is
+        # not trusted; otherwise (a player's PC without WMI) go on as before.
+        return [e.get("name") for e in data["entries"]] if state else []
+    missing = []
+    for entry in data["entries"]:
+        try:
+            hive, approved, name = entry["hive"], entry["key"], entry["name"]
+            new = bytes.fromhex(entry["new"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        try:
+            with view.OpenKey(_approved_root(view, hive), _APPROVED + "\\" + approved) as key:
+                value = bytes(view.QueryValueEx(key, name)[0])
+        except FileNotFoundError:
+            value = None
+        except Exception:
+            if state:
+                missing.append(name)  # a private copy: unsure means not paused
+            continue
+        if value != new:
+            missing.append(name)
+    return missing
+
+
 def restore_paused_startup() -> list[str]:
     """Put each paused startup program back as it was.  One the player changed
     in the meantime (e.g. in Task Manager) is theirs and stays as they set it.
@@ -1296,7 +1376,7 @@ def restore_paused_startup() -> list[str]:
         _save_pause({})
         return []
     try:
-        import winreg
+        winreg = real_registry.registry()
     except ImportError:
         return []
     restored, left = [], []

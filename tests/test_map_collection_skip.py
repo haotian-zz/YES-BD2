@@ -156,7 +156,7 @@ class SkipBrokenCardTest(unittest.TestCase):
         def select(card_id, *, enter_visually_complete):
             selects.append(card_id)
             if card_id == "Q_cp3":
-                self.navigator.story_talk_skipped = True
+                self.navigator.opening_story_skipped = True
                 return ENTERED
             return ENTERED
 
@@ -166,8 +166,7 @@ class SkipBrokenCardTest(unittest.TestCase):
         self.assertNotIn(("collect", "Q_cp3", "main_area"), events)
         self.assertIn(("collect", "Q_ep7", "main_area"), events)
         self.assertIn(("home",), events)
-        self.assertTrue(any("角色卡3进去时在放剧情对话" in line for line in warnings))
-        self.assertIn("剧情还没推进", result.message)
+        self.assertIn("卡带剧情还没通关", result.message)
 
     def test_a_character_card_without_collection_skills_is_not_retried(self):
         # bd2 session 2026-11-01: 角色卡2 「未确认采集技能栏」 twice a run.

@@ -9,10 +9,11 @@ from ok.util.GlobalConfig import create_basic_options
 
 from src import GAME_EXE, HWND_CLASS
 from src.capture.hdr_wgc import install as install_hdr_aware_capture
+from src.compat.about_tab_layout import install_about_tab_layout
 from src.compat.bitblt_gdi import install as install_plain_gdi_bitblt
 from src.compat.elevate import allow_game_start_in_clone
-from src.compat.about_tab_layout import install_about_tab_layout
 from src.compat.launcher_update_notice import install_launcher_update_notice
+from src.compat.letterbox_capture import install as install_letterbox_capture
 from src.compat.main_window_geometry import install_main_window_geometry_debounce
 from src.compat.ocr_memory import install_ocr_memory_cap
 from src.compat.quiet_scheduled_open import install as install_quiet_scheduled_open
@@ -52,6 +53,9 @@ install_plain_gdi_bitblt()
 # Windows HDR: capture 16-bit float and convert back to the game's SDR image
 # (8-bit WGC frames come out over-exposed and every colour check drifts).
 install_hdr_aware_capture()
+# A screen or window that is not 16:9: the game's black bars are cut off every
+# frame and added back to every press (player 2026-12-24, 16:10 screen).
+install_letterbox_capture()
 # OCR memory: cap OpenVINO's per-input-size kernel cache (grew to 9.6 GB).
 install_ocr_memory_cap()
 enable_starter_launch_uri()
@@ -181,7 +185,7 @@ config = {
         Use automation only after understanding the risks for your account and game client.
         </p>
         <p>本软件使用 Noto Sans TC / Noto Sans SC 字体（Google，SIL Open Font License 1.1）。
-        许可协议随附于 assets/fonts/OFL.txt。</p>
+        许可协议随附于 assets/fonts/OFL.txt。界面字体「YES-BD2 Round」改自 Chiron GoRound TC（同一许可，见 assets/fonts/OFL-ChironGoRound.txt）。</p>
     """,
     "log_file": "logs/ok-bd2.log",
     "error_log_file": "logs/ok-bd2_error.log",
@@ -218,6 +222,8 @@ config = {
         ["src.tasks.MapCollectionTask", "MapRouteTestTask"],
         ["src.tasks.FreeGachaTask", "FreeGachaTask"],
         ["src.tasks.InfiniteGachaTask", "InfiniteGachaTask"],
+        ["src.tasks.FishingTask", "FishingTask"],
+        ["src.tasks.PowderTask", "PowderTask"],
         ["src.tasks.PVPTask", "PVPTask"],
         ["src.tasks.EventBattleTask", "EventBattleTask"],
         ["src.tasks.RedemptionTowerTask", "RedemptionTowerTask"],
@@ -230,13 +236,15 @@ config = {
         ["src.tasks.RewardClaimTasks", "MailRewardTask"],
         ["src.tasks.RewardClaimTasks", "AchievementRewardTask"],
         ["src.tasks.RewardClaimTasks", "ClearPackRewardTask"],
+        ["src.tasks.FreeDiamondTask", "FreeDiamondTask"],
+        ["src.tasks.GluTalkTask", "GluTalkTask"],
         ["src.tasks.EventRewardTask", "EventRewardTask"],
         ["src.tasks.CraftGearTask", "CraftGearTask"],
         ["src.tasks.DoomBookTask", "DoomBookTask"],
         ["src.tasks.StoryPushTask", "StoryPushTask"],
         ["src.tasks.StealTask", "StealTask"],
         ["src.tasks.AffinityTalkTask", "AffinityTalkTask"],
-        ["src.tasks.GluTalkTask", "GluTalkTask"],
+        ["src.tasks.GluTalkLevelTask", "GluTalkLevelTask"],
         ["src.tasks.recovery", "ReturnHomeTask"],
         ["src.tasks.recovery", "FieldBattleEscapeTestTask"],
         ["src.tasks.BD2InputTestTask", "BD2MouseClickInputTestTask"],

@@ -17,7 +17,7 @@ from src.tasks.DailyTask import DailyTask
 from src.tasks.DoomBookTask import DoomBookTask
 from src.tasks.EventBattleTask import EventBattleTask
 from src.tasks.EventRewardTask import EventRewardTask
-from src.tasks.GluTalkTask import GluTalkTask
+from src.tasks.GluTalkLevelTask import GluTalkLevelTask
 from src.tasks.GearTasks import DailyRefineTask
 from src.tasks.JunkGearTask import AFTER_GACHA_KEY, JunkGearTask
 from src.tasks.map_trade.phase_ledger import ONLY_INCOMPLETE_KEY
@@ -34,6 +34,8 @@ from src.tasks.RewardClaimTasks import (
     PassRewardTask,
     VoteRewardTask,
 )
+from src.tasks.FreeDiamondTask import FreeDiamondTask
+from src.tasks.GluTalkTask import GluTalkTask
 from src.tasks.run_history import day_start_ts
 from src.tasks.TalentStarUpTask import TalentStarUpTask
 from src.tasks.steal import with_map_run
@@ -42,7 +44,7 @@ from src.tasks.task_notifications import (
     log_task_completion,
     suppress_task_completion_notifications,
 )
-from src.utils import game_process, game_size, keep_awake, scheduled_start
+from src.utils import game_day_login, game_process, game_size, keep_awake, scheduled_start
 from src.utils.press_confirm import wait_for
 from src.utils.stop_exc import reraise_if_stopping
 
@@ -83,7 +85,7 @@ CLOSE_CLONE_KEEP = "不关"
 CLOSE_CLONE_JUST = "关闭游戏"
 CLOSE_CLONE_MOVE = "在桌面重开"
 CLOSE_CLONE_HOW_OPTIONS = (CLOSE_CLONE_JUST, CLOSE_CLONE_MOVE)
-CLOSE_CLONE_NOTE = "跑完了，照设定关闭桌面分身"
+CLOSE_CLONE_NOTE = "跑完了，照设置关闭桌面分身"
 # The 结算 report and the 跑完通知 go out first.
 CLOSE_CLONE_DELAY_SECONDS = 5.0
 # 跑完通知 (设置 page) shown once to players from before it (Leo 2026-10-22
@@ -94,9 +96,9 @@ SCHEDULE_NOTICE_KEY = "_定时启动新设定提示"
 # 游戏里显示执行状态 (设置) likewise (Leo 2026-10-28 「預設關閉 但是更新後要提示用戶
 # 這裡可以開啟」).
 STATUS_BAR_NOTICE_KEY = "_游戏状态条新设定提示"
-CLOSE_GAME_NOTE = "全部做完了，照设定关闭了游戏"
+CLOSE_GAME_NOTE = "全部做完了，照设置关闭了游戏"
 CLOSE_GAME_FAILED_NOTE = "全部做完了，但游戏没能关掉，请自己关闭"
-CLOSE_GAME_AFTER_FAIL_NOTE = "跑完了（有几项失败），照设定关闭了游戏"
+CLOSE_GAME_AFTER_FAIL_NOTE = "跑完了（有几项失败），照设置关闭了游戏"
 CLOSE_GAME_AFTER_FAIL_FAILED_NOTE = "跑完了，但游戏没能关掉，请自己关闭"
 # Leo 2026-10-21 「這次新增兩個功能 更新上去和以前一樣 要跳窗告訴用戶」: a
 # player from before 救赎之塔 and 亲密度谈心 is shown them once.
@@ -110,6 +112,9 @@ CRASH_RESTARTS_MAX = 2
 REOPEN_COUNTDOWN_SECONDS = 10
 # A headless start logs in itself (with a data download after an update).
 HEADLESS_LOGIN_MAX_SECONDS = 900
+REOPEN_AFTER_CRASH = "游戏关掉了，{left} 秒后重开，按停止取消。"
+# The game was left open over 08:00 (src/utils/game_day_login.py).
+REOPEN_FOR_NEW_DAY = "游戏是早上 8 点前打开的，次数还是昨天的，{left} 秒后重开游戏，按停止取消。"
 CRASH_NOTE = "游戏闪退了"
 CRASH_DONE_NOTE = "中断前已经做完"
 
@@ -247,7 +252,10 @@ DAILY_BATCH_CHILDREN = (
     DailyBatchChild("亲密度谈心", AffinityTalkTask),
     # User 2026-11-06: the 3 free 格鲁TALK encounters, people below Lv10, the
     # highest first (50 钻石 a level).
-    DailyBatchChild("格鲁TALK相遇", GluTalkTask),
+    DailyBatchChild("格鲁TALK相遇", GluTalkLevelTask),
+    # Upstream's own talk after it: 常客笔记 (100 钻石 each), gifts, whatever is left.
+    # Leo 2026-12-22 「每日再多一個格魯talk」: 3 free 相遇 a day, all characters.
+    DailyBatchChild("格鲁Talk", GluTalkTask),
     # 料理 in 跑商 is a weekly mission (12-03 notice), so before 任务奖励.
     DailyBatchChild("跑商", MapTradeTask),
     # 2026-10-24: 料理/砍价 fill their talents in 跑商, the map run the
@@ -258,6 +266,9 @@ DAILY_BATCH_CHILDREN = (
     DailyBatchChild("领取任务奖励", MissionRewardTask),
     # 收尾：通行证（通行证任务依赖每日任务完成数），再收邮件。
     DailyBatchChild("领取通行证", PassRewardTask),
+    # Leo 2026-12-20 「現在每天可以領一次免費鑽石 但是要進付費商店」: the free
+    # 钻石礼包 in 付费商店; a purchase goes to 商品邮箱, so before the mail.
+    DailyBatchChild("领取免费钻石", FreeDiamondTask),
     # 2026-10-24: the free 100 钻石 of each cleared card come by mail.
     DailyBatchChild("领取通关礼包", ClearPackRewardTask),
     DailyBatchChild("领取邮件", MailRewardTask),
@@ -594,6 +605,13 @@ class ChildBatchTask(BaseTask):
                 self.info_set("状态", "等待自动登录完成，完成后自动开始。")
                 self.log_info(f"{self.batch_label}：自动登录未完成，待登录完成后自动开始。")
                 return True
+        if self._reopen_for_new_day():
+            if not self._headless():
+                return True  # as above: the login starts this run again
+            # Nobody re-queues a headless run: log in here and go on.
+            self._start_after_login = False
+            if not self._log_in_here():
+                return False
         run_mode = self._take_run_mode(run_mode)
         if not getattr(self, "_resuming_after_crash", False):
             # A start by the player: the count of 闪退 restarts begins again.
@@ -703,7 +721,7 @@ class ChildBatchTask(BaseTask):
         notice = setup_check.accounts_stop(self)
         reason = "账号清单读不出来"
         if not notice:
-            self.info_set("状态", f"{self.batch_label}：开跑前看一眼游戏设定。")
+            self.info_set("状态", f"{self.batch_label}：开跑前看一眼游戏设置。")
             notice = setup_check.look(self)
             reason = "开跑前检查没过"
         if not notice:
@@ -1049,7 +1067,7 @@ class ChildBatchTask(BaseTask):
         if self._title_screen_hit:
             return "游戏回到了标题画面，登录后再跑"
         if not bool(self.config.get("失败后继续", True)):
-            return "前面有一项失败，设定是失败就停"
+            return "前面有一项失败，设置是失败就停"
         return "前面有一项失败且回不到主页，没有跑"
 
     def _note_recovery(self, child: DailyBatchChild, stopped: bool) -> None:
@@ -1164,10 +1182,43 @@ class ChildBatchTask(BaseTask):
         self._open_game()
         return True
 
-    def _count_down_before_reopen(self) -> None:
+    def _reopen_for_new_day(self) -> bool:
+        """The game has been open since before 08:00: open it again first, or
+        every item reads yesterday's used-up counts.  True when the login
+        after it starts this run.
+
+        Once per opening and day: a countdown the player stopped, or a game
+        that would not close, is not asked again; the run then goes on with
+        the counts the game shows.
+        """
+        if getattr(self, "_resuming_after_crash", False):
+            return False
+        opening = game_day_login.opening_on_old_day()
+        if opening is None:
+            return False
+        if getattr(self, "_new_day_asked", None) == opening:
+            self.log_info(f"{self.batch_label}：游戏是早上 8 点前打开的，这次照你的不重开，直接跑。")
+            return False
+        if self._login_task() is None:
+            return False
+        self._new_day_asked = opening
+        self._count_down_before_reopen(REOPEN_FOR_NEW_DAY)
+        if not game_process.close_game():
+            self.log_warning(
+                f"{self.batch_label}：游戏没能关掉，先照现在的画面跑；{game_day_login.OLD_DAY_WHY}。",
+                notify=True,
+            )
+            return False
+        self._arm_login_after_crash("跨过早上 8 点，重新打开游戏，自动登录。")
+        self._start_after_login = True
+        self.info_set("状态", "重新打开游戏，登录后自动开始。")
+        self.log_info(f"{self.batch_label}：重新打开游戏，今天的次数更新后自动开始。")
+        self._open_game()
+        return True
+
+    def _count_down_before_reopen(self, message: str = REOPEN_AFTER_CRASH) -> None:
         """A closed game cannot be told from a 闪退: give 停止 a visible chance
         first.  Stop raises out of the sleep before anything is armed."""
-        message = "游戏关掉了，{left} 秒后重开，按停止取消。"
         self.log_warning(message.format(left=REOPEN_COUNTDOWN_SECONDS), notify=True)
         for left in range(REOPEN_COUNTDOWN_SECONDS, 0, -1):
             self.info_set("状态", message.format(left=left))
@@ -1201,20 +1252,23 @@ class ChildBatchTask(BaseTask):
         # skip ticked items done earlier today (live 2026-10-10).
         self.request_run_mode(getattr(self, "_run_mode", None) or RUN_MODE_INCOMPLETE)
 
-    def _arm_login_after_crash(self) -> bool:
-        """Log in after the restart, even with 自动登录游戏 off: for this
-        run only, as a run on the 桌面分身 does (the setting is not saved)."""
+    def _login_task(self):
         try:
             from src.tasks.trigger.AutoLoginTask import AutoLoginTask
         except ImportError:  # pragma: no cover
-            return False
-        login = self.executor.get_task_by_class(AutoLoginTask)
+            return None
+        return self.executor.get_task_by_class(AutoLoginTask)
+
+    def _arm_login_after_crash(self, why: str = "游戏闪退后重新打开，自动登录。") -> bool:
+        """Log in after the restart, even with 自动登录游戏 off: for this
+        run only, as a run on the 桌面分身 does (the setting is not saved)."""
+        login = self._login_task()
         if login is None:
             return False
         login._enabled = True
         reset = getattr(login, "_reset_login_state", None)
         if callable(reset):
-            reset("游戏闪退后重新打开，自动登录。")
+            reset(why)
         else:
             login._finished = False
         return True
@@ -1363,7 +1417,7 @@ class ChildBatchTask(BaseTask):
         if not getattr(self, "config", None) or not self._close_game_wanted():
             return
         if not self._close_even_after_failure():
-            self.log_info(f"{self.batch_label}：有几项失败，设定是全部成功才关，不关闭游戏。")
+            self.log_info(f"{self.batch_label}：有几项失败，设置是全部成功才关，不关闭游戏。")
             return
         if self._resume_after_login_set():
             self.log_info(f"{self.batch_label}：重新登录后还要接着跑，先不关闭游戏。")
@@ -1413,7 +1467,7 @@ class ChildBatchTask(BaseTask):
                 return
         else:
             if not self._close_even_after_failure():
-                self.log_info(f"{self.batch_label}：有几项失败，设定是全部成功才关，不关闭分身。")
+                self.log_info(f"{self.batch_label}：有几项失败，设置是全部成功才关，不关闭分身。")
                 return
             if self._resume_after_login_set():
                 self.log_info(f"{self.batch_label}：重新登录后还要接着跑，先不关闭分身。")
@@ -1475,7 +1529,7 @@ class ChildBatchTask(BaseTask):
             return
         if self._close_even_after_failure():
             self._shutdown_now(
-                f"{self.batch_label}跑完了，{SHUTDOWN_COUNTDOWN_SECONDS} 秒后照设定自动关机。"
+                f"{self.batch_label}跑完了，{SHUTDOWN_COUNTDOWN_SECONDS} 秒后照设置自动关机。"
             )
             return
         if not self._all_done_today(completed, pre_completed, "自动关机"):
@@ -1491,7 +1545,7 @@ class ChildBatchTask(BaseTask):
         if not getattr(self, "config", None) or not self._shutdown_wanted():
             return
         if not self._close_even_after_failure():
-            self.log_info(f"{self.batch_label}：有几项失败，设定是全部成功才关，不关机。")
+            self.log_info(f"{self.batch_label}：有几项失败，设置是全部成功才关，不关机。")
             return
         if self._resume_after_login_set():
             self.log_info(f"{self.batch_label}：重新登录后还要接着跑，先不关机。")
@@ -1499,7 +1553,7 @@ class ChildBatchTask(BaseTask):
         if self._others_in_line("自动关机"):
             return
         self._shutdown_now(
-            f"{self.batch_label}跑完了，有几项失败，{SHUTDOWN_COUNTDOWN_SECONDS} 秒后照设定自动关机。"
+            f"{self.batch_label}跑完了，有几项失败，{SHUTDOWN_COUNTDOWN_SECONDS} 秒后照设置自动关机。"
         )
 
     def _shutdown_now(self, status: str) -> None:

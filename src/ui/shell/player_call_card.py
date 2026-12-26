@@ -22,11 +22,10 @@ from __future__ import annotations
 import time
 
 import shiboken6
+from ok.util.logger import Logger
 from PySide6.QtCore import QObject, QRect, Qt, QTimer, Signal
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QWidget
-
-from ok.util.logger import Logger
 
 from src.ui.shell import data, theme
 from src.ui.shell.floating import Panel
@@ -244,6 +243,19 @@ def start(parent) -> Calls | None:
     communicate.notification.connect(calls.on_notification)
     _calls["calls"] = calls
     return calls
+
+
+def forget_card() -> None:
+    """Another language: the next call makes its card anew (one on screen
+    stays, its call is still open)."""
+    calls = _calls["calls"]
+    if calls is None or calls.card is None:
+        return
+    if not shiboken6.isValid(calls.card):
+        calls.card = None
+    elif not calls.card.isVisible():
+        calls.card.deleteLater()
+        calls.card = None
 
 
 def call_from_clone(message: str) -> None:

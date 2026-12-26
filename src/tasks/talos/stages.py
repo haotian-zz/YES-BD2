@@ -44,19 +44,27 @@ def record_folder(stage: int, root: Path = RECORDS_DIR) -> Path:
 
 
 def stage_count(root: Path = RECORDS_DIR) -> int:
-    """How many stages this period has: the highest stage shipped, or the
-    guide page's stage count when it lists stages without a chart yet (those
-    show up in ``missing_records`` and are skipped)."""
+    """How many stages this period has: the guide page's stage count in
+    source.json (stages without a chart yet show up in ``missing_records``
+    and are skipped), else the highest stage shipped.
+
+    source.json wins over the folders: an update adds and changes files on a
+    player's PC but leaves the ones it no longer ships, so 第十赛季's
+    塔洛斯-关卡10~16 stayed beside 第十一赛季's nine and made the count 16 →
+    「换期了：游戏这期的关卡是 3x3，工具里的轴是上一期的（16 关）」, Talos
+    skipped every run (YES-BD2 #157/#158, v0.5.59 12-19)."""
     try:
         listed = int(json.loads((root / SOURCE_FILE).read_text(encoding="utf-8")).get("stages") or 0)
     except (OSError, ValueError, TypeError, AttributeError):
         listed = 0
+    if listed > 0:
+        return listed
     numbers = [
         int(path.name[len(FOLDER_PREFIX) :])
         for path in (root.iterdir() if root.is_dir() else ())
         if path.is_dir() and path.name.startswith(FOLDER_PREFIX) and path.name[len(FOLDER_PREFIX) :].isdigit()
     ]
-    return max(numbers + [listed], default=0)
+    return max(numbers, default=0)
 
 
 def grid_columns(count: int) -> int:
@@ -129,15 +137,19 @@ def records_made(root: Path = RECORDS_DIR) -> date | None:
 
 
 _DAYS = re.compile(r"(?:还剩|還剩|剩余|剩餘|剩下)\s*(\d{1,3})\s*[天日]")
+# English 「Event 20 day(s) left」, where only 「day(s)」 may come out translated
+# (「0 Event 20天. left」, 2K 2026-12-24).
+_DAYS_EN = re.compile(r"(\d{1,3})(?:天|days?|day\(s\))[^\d]{0,2}left", re.IGNORECASE)
 _HOURS = re.compile(r"(?:还剩|還剩|剩余|剩餘|剩下)\s*\d{1,2}\s*(?:小时|小時|时|時|分)")
 
 
 def period_end(text: str, today: date) -> date | None:
     """The period's last day from the list's 「活动 还剩27天」 (None: not read)."""
-    found = _DAYS.search(text.replace(" ", ""))
+    line = text.replace(" ", "")
+    found = _DAYS.search(line) or _DAYS_EN.search(line)
     if found:
         return today + timedelta(days=int(found.group(1)))
-    if _HOURS.search(text.replace(" ", "")):
+    if _HOURS.search(line):
         return today
     return None
 

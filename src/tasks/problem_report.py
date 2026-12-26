@@ -30,6 +30,7 @@ from pathlib import Path
 from ok import Logger
 from ok.util.file import get_relative_path
 
+from src.compat import ocr_memory
 from src.compat.safe_json import write_text_atomic
 from src.utils import image_io
 from src.utils.game_day import GAME_TZ
@@ -394,12 +395,14 @@ def environment(executor) -> dict:
             info["ui_language"] = LANGUAGE_LABELS.get(mode, mode)
     except Exception:
         pass
-    # The game client, so whoever reads the report knows it ran on 繁中.
+    # The game client, so whoever reads the report knows it ran on 繁中 or
+    # English.
     try:
         from src.utils import game_language
 
-        if game_language.client_is_traditional():
-            info["game_language"] = game_language.TRADITIONAL_LABEL
+        label = game_language.client_label()
+        if label:
+            info["game_language"] = label
     except Exception:
         pass
     return info
@@ -963,6 +966,20 @@ class run_scope:
         self.result = None
         # How it ended when the caller knows better than the result (SETUP).
         self.ended = None
+        self.marked = False
+
+    def _mark_alone(self) -> None:
+        """A task run on its own is marked while it runs, as a batch is: the
+        tool or the PC going away mid-run is told at the next start (YES-BD2
+        #172)."""
+        if getattr(self.task, "child_tasks", None):
+            return  # the batch's own report is the mark
+        try:
+            from src.tasks import run_alive
+
+            self.marked = run_alive.begin_single(str(getattr(self.task, "name", "") or ""))
+        except Exception as exc:  # never let the mark break a run
+            logger.error(f"run mark failed: {exc}")
 
     def __enter__(self):
         self.outer = depth() == 0 and self.keep and _ring is not None
@@ -970,6 +987,7 @@ class run_scope:
         if self.outer:
             _attach()
             begin(self.task)
+            self._mark_alone()
         elif depth() > 1:
             _forget_give_up()  # the next task of a batch starts clean
         return self
@@ -978,6 +996,11 @@ class run_scope:
         _depth.value = max(0, depth() - 1)
         if not self.outer:
             return False
+        ocr_memory.drop_after_run(self.task)
+        if self.marked:
+            from src.tasks import run_alive
+
+            run_alive.clear()
         from ok.task.exceptions import FinishedException, TaskDisabledException
 
         if kind is not None and issubclass(kind, FinishedException):
@@ -1114,17 +1137,31 @@ def _steps(current: dict, until: float) -> list[dict]:
     return found[-STEP_LINES:]
 
 
+def keep_fix(text: str) -> None:
+    """A 【需要你处理】 line that holds for the whole run (the game's size):
+    every problem of the run keeps it, however long ago it was logged; ""
+    when it no longer holds."""
+    with _lock:
+        if _current is not None:
+            _current["standing_fix"] = str(text or "")
+
+
 def _logs(current: dict, until: float, count: int = LOG_LINES) -> list[dict]:
     lines = [
         line for line in recent_lines(current.get("started"), current.get("thread"))
         if line[0] <= until + 0.5
     ]
     folded = fold(lines)[-count:]
-    return [
+    kept = [
         {"at": entry["at"], "level": entry["level"], "text": entry["text"][:NOTE_CHARS],
          "count": entry["count"]}
         for entry in folded
     ]
+    standing = str(current.get("standing_fix") or "")[:NOTE_CHARS]
+    if standing and not any(entry["text"].endswith(standing) for entry in kept):
+        at = float(current.get("started") or until)
+        kept.insert(0, {"at": at, "level": logging.WARNING, "text": standing, "count": 1})
+    return kept
 
 
 def end(task, ended: str | None, error: str = "", ok: bool = True) -> dict | None:

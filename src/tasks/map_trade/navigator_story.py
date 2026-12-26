@@ -2,14 +2,16 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from math import ceil
 from statistics import median
-from time import monotonic
 
 import cv2
 import numpy as np
 
+from src.utils.mouse_guard import clock as monotonic  # 等鼠标、等游戏出画面的时间不算
+from src.utils import card_insert, player_fix
+from src.tasks import story_skip
 from src.tasks.map_trade import story_card_art
 from src.tasks.map_trade.card_status import (
     CardActionState,
@@ -111,6 +113,8 @@ from src.tasks.map_trade.navigator_constants import (
     STORY_CATEGORY_HIGHLIGHT_MIN_RATIO,
     STORY_CATEGORY_HIGHLIGHT_REGION,
     STORY_CATEGORY_POINT,
+    STORY_SKIP_BOX_REGION,
+    TALK_DIALOG_SKIP_KEY,
     LocatedStoryCard,
     ProbedStoryCard,
     StoryBadgeCandidate,
@@ -129,6 +133,7 @@ from src.utils.cartridge_quick_switch import (
     LIFE_GAMEPLAY_CATEGORY_POINT,
     QUICK_SWITCH_STABLE_FRAMES,
     lit_tab_ratio,
+    page_names_read,
 )
 from src.utils.colour_rules import switch_knob_side, switch_yellow_ratio
 from src.utils.ocr_utils import keyword_read
@@ -143,7 +148,7 @@ BATTLE_REWARDS_TURNED_ON_MESSAGE = (
     "跑图：快速切换卡带页右下角的「查看场域奖励资讯」原本是关着的，已帮你打开。"
     "跑图要靠卡带下方的吸取/压制图示确认完成，请保持打开。"
 )
-BATTLE_REWARDS_STILL_OFF_MESSAGE = (
+BATTLE_REWARDS_STILL_OFF_MESSAGE = player_fix.mark(
     "跑图：快速切换卡带页右下角的「查看场域奖励资讯」是关着的，工具按了也没打开。"
     "关着时卡带下方没有吸取/压制图示，没法确认卡带完成。"
     "请按 P 打开快速切换卡带页，点右下角「查看场域奖励资讯」的开关，让它变成黄色。"
@@ -151,6 +156,10 @@ BATTLE_REWARDS_STILL_OFF_MESSAGE = (
 
 # 从箱庭点击快速切换按钮的统一识别窗口与点击后停顿。
 QUICK_SWITCH_CLICK_TIMEOUT = 10.0
+# A press on a card that leaves the card page up this long was dropped
+# (YES-BD2 #169: 19 taken presses showed loading or the field within 2.1 s).
+CARD_PRESS_AGAIN_SECONDS = 5.0
+CARD_PRESS_AGAIN_MAX = 2
 # A tab click the game did not take is made once more (remedy 3).
 STORY_CATEGORY_PRESSES = 2
 # A confirmed quick-switch tab is trusted this long (checked lit again).
@@ -190,6 +199,13 @@ FIELD_QUICK_SWITCH_KEY = "P"
 FIELD_QUICK_SWITCH_KEY_PRESSES = 2
 FIELD_QUICK_SWITCH_KEY_AFTER_SLEEP = 1.5
 FIELD_QUICK_SWITCH_KEY_CONFIRM_SECONDS = 5.0
+# How long the page may take before the field's own look decides (after the
+# press's 1 s): of 392 presses in 32 players' logs the page came within ~3 s
+# in 347, and 32 (8%) were not taken at all; those stood in the field 10 s
+# before P opened it at once (12-26).
+FIELD_QUICK_SWITCH_FIRST_LOOK_SECONDS = 3.0
+FIELD_QUICK_SWITCH_LATER_LOOK_SECONDS = 7.0
+FIELD_STILL_LOOK_GAP_SECONDS = 0.3
 
 
 # Wheel notches that move a card cut off at the quick bar's edge inward.
@@ -240,15 +256,23 @@ STORY_BAR_NUDGE_NOTCHES = 2
 STORY_BAR_GUIDED_NUDGES = 2
 STORY_BAR_GUIDED_STEPS = 8
 
-class StoryCardNavigationMixin:
-    # Set while a card is entered: its story talk was skipped (collector).
-    story_talk_skipped = False
+@dataclass
+class CardPress:
+    """The last press on a card while its map is awaited."""
 
-    def _wait_for_quick_switch_page(self, timeout: float = 10.0) -> bool:
+    frame: np.ndarray
+    badge: StoryBadgeDetection
+    at: float
+    again: int = 0
+
+
+class StoryCardNavigationMixin:
+    def _wait_for_quick_switch_page(self, timeout: float = 10.0, quiet: bool = False) -> bool:
         return self._wait_for_ocr_keywords(
             QUICK_SWITCH_PAGE_KEYWORDS,
             timeout,
             "卡带选择页",
+            quiet=quiet,
         )
 
     def _quick_switch_page_in(self, frame) -> bool:
@@ -372,6 +396,27 @@ class StoryCardNavigationMixin:
                 return True
         return False
 
+    def _quick_switch_page_from_field(self) -> bool:
+        """The page after the field's button was pressed.
+
+        A press the game did not take leaves the field standing: once the page
+        had its time and the key caps show on two looks, P is pressed at once
+        instead of after the whole wait.  Any other screen (the page coming up
+        slowly) gets the rest of the wait."""
+        if self._wait_for_quick_switch_page(
+            timeout=FIELD_QUICK_SWITCH_FIRST_LOOK_SECONDS, quiet=True
+        ):
+            return True
+        still_field = self._field_keycaps_shown()
+        if still_field:
+            self.task.sleep(FIELD_STILL_LOOK_GAP_SECONDS)
+            still_field = self._field_keycaps_shown()
+        if still_field and self._quick_switch_by_key_in_field():
+            return True
+        if self._wait_for_quick_switch_page(timeout=FIELD_QUICK_SWITCH_LATER_LOOK_SECONDS):
+            return True
+        return not still_field and self._quick_switch_by_key_in_field()
+
     def _quick_switch_repress_hooks(self) -> dict:
         """A dropped quick-switch press is made again at once, and 主页 gets a
         short look before the P key (see open_cartridge_quick_switcher)."""
@@ -458,17 +503,14 @@ class StoryCardNavigationMixin:
 
     def _story_category_read(self, frame, category: str) -> tuple[bool, bool, str, float]:
         """One frame of the quick-switch bar: (``category``'s tab is the lit
-        one, the bar's tab names all show, the text read, the tab's
+        one, the bar's tab names show, the text read, the tab's
         highlight)."""
         label, _point, _region = self._card_category(category)
         text = self.vision.simplify(self.vision.ocr_text(frame, f"{label}类别"))
         ratio = self._tab_lit_ratio(frame, category)
         read = normalize_text(text)
         lit = normalize_text(label) in read and ratio >= STORY_CATEGORY_HIGHLIGHT_MIN_RATIO
-        page = all(
-            keyword_read(normalize_text(self.vision.simplify(name)), read)
-            for name in QUICK_SWITCH_PAGE_KEYWORDS
-        )
+        page = page_names_read(read)
         return lit, page, text, ratio
 
     def _tab_lit_ratio(self, frame, category: str) -> float:
@@ -2350,6 +2392,7 @@ class StoryCardNavigationMixin:
         if not story_push.talk_shown(frame_1080):  # 有备案：只是看有没有剧情对话，没有就照常往下走
             return False
         self.story_talk_skipped = True
+        self.opening_story_skipped = True  # what the collector looks at
         # story_push points are 1920x1080; click_client takes frame pixels
         # (click_reference here is 1280x720: the first live press landed
         # at x 1920, off the 跳过 button).
@@ -2369,8 +2412,6 @@ class StoryCardNavigationMixin:
     def _handle_story_card_intermediate(self, frame: np.ndarray) -> bool | NavigationResult:
         """True when a known prompt was handled; a failed result stops the wait."""
 
-        if self._skip_story_talk(frame):
-            return True
         prompt = normalize_text(
             self.vision.simplify(
                 self.vision.ocr_text(
@@ -2381,20 +2422,20 @@ class StoryCardNavigationMixin:
             )
         )
         if "未插好游戏卡" in prompt:
-            clicked = self.vision.click_ocr(
-                [r"插入", r"未插好游戏卡"],
-                roi=FIRST_CARD_INSERT_REGION,
-                after_sleep=0.8,
-                name="新卡带插入",
-            )
-            if clicked:
-                self._status("导航状态", "处理未插好游戏卡")
-                return True
+            height, width = frame.shape[:2]
+            x, y = card_insert.TAP_POINT
+            point = (round(x * width / 1920), round(y * height / 1080))
+            for _ in range(card_insert.TAPS):
+                self.vision.click_client(point, frame.shape, after_sleep=card_insert.TAP_GAP)
+            self._status("导航状态", "处理未插好游戏卡")
+            return True
 
         skip = self.vision.match(frame, FIRST_CARD_SKIP_TEMPLATE)
         if self.vision.passes(skip, FIRST_CARD_SKIP_TEMPLATE):
             self.vision.click_client(skip.center, frame.shape, after_sleep=0.8)
             self._status("导航状态", "跳过首次卡带对话")
+            return True
+        if self._skip_opening_story(frame):
             return True
 
         boxes = self.vision.ocr_boxes(frame, "首次卡带确认", roi=FIRST_CARD_CONFIRM_REGION)
@@ -2493,6 +2534,50 @@ class StoryCardNavigationMixin:
         )
         self._status("导航状态", CONSUMABLE_BAG_FULL_MESSAGE)
         return NavigationResult(False, ScreenState.UNKNOWN, CONSUMABLE_BAG_FULL_MESSAGE)
+
+    def _skip_opening_story(self, frame: np.ndarray) -> bool:
+        """The cartridge's opening story, or its 「跳过对话」 box, on the way in:
+        one press on it.  False = neither shows.
+
+        YES-BD2 #177 (2026-12-23, 简中 1080p): 角色卡3's story in a pale room
+        never matched FIRST_CARD_SKIP_TEMPLATE (a white icon over the bare
+        scene) and the entry waited 45 s in front of it.  The F1/F2/F3 row by
+        its caps' letters and the talk's own F2/F3 caps do not depend on what
+        is behind them; F2 brought the box up on that very screen.
+        """
+        reading = story_skip.reading_of(frame)
+        if reading is not None and reading.kind == story_skip.SKIP_DIALOG:
+            if not self._skip_box_words(frame):
+                return False  # not the story's box: the paid-words check below decides
+            # Only the story's own box proves a story: 跑图 leaves such a
+            # card out, so a skip icon misread in one frame must not count.
+            self.opening_story_skipped = True
+            self._status("导航状态", "跳过首次卡带剧情")
+            if story_skip.confirm_box(self.task, self.vision, reading, "进卡带") == "left":
+                self._opening_story_left = True
+            return True
+        point = reading.point if reading is not None else None
+        if point is None and not self._talk_dialog_shown(frame):
+            return False
+        self._status("导航状态", "跳过首次卡带剧情")
+        presses = getattr(self, "_opening_story_presses", 0)
+        self._opening_story_presses = presses + 1
+        tap_key = getattr(self.task, "tap_key", None)
+        # F2 and the skip icon in turn: a key the game did not take is
+        # followed by a click, and the other way round.
+        if callable(tap_key) and (point is None or presses % 2 == 0):
+            self.task.log_info("进卡带：正在播放这张卡带的开场剧情，按 F2 跳过。")
+            tap_key(TALK_DIALOG_SKIP_KEY, after_sleep=0.8)  # 不用确认：进卡带的等待会再看，还在就换点跳过按钮
+        elif point is not None:
+            self.task.log_info("进卡带：正在播放这张卡带的开场剧情，点右上角的跳过按钮。")
+            story_skip.click_1080(self.task, point, "进卡带：剧情跳过按钮")  # 不用确认：进卡带的等待会再看，还在就换按 F2
+        return True
+
+    def _skip_box_words(self, frame: np.ndarray) -> bool:
+        """The box over the screen says 「跳过对话」 itself."""
+        return story_skip.says_skip_box(
+            self.vision.ocr_text(frame, "跳过对话框", roi=STORY_SKIP_BOX_REGION)
+        )
 
     def _refuse_story_card_dialog(self, frame: np.ndarray, words: list[str]) -> NavigationResult:
         """Leave a dialog that may spend something untouched and stop."""
@@ -2693,6 +2778,8 @@ class StoryCardNavigationMixin:
         located: LocatedStoryCard,
     ) -> NavigationResult:
         self._menu_confirmed = None
+        self.opening_story_skipped = False
+        self._opening_story_presses = 0
         card = located.card
         confirmed = self._confirm_story_badge_before_click(
             located.frame,
@@ -2717,15 +2804,64 @@ class StoryCardNavigationMixin:
                 f"ocr={badge.ocr_number if badge.ocr_number is not None else '-'}"
             ),
         )
-        self.vision.click_client(
+        self.vision.click_client(  # 不用确认：下面等地图，还在卡带页会补点（_card_press_dropped）
             badge.best.result.center,
             badge_frame.shape,
             after_sleep=1.0,
         )
-        arrival = self._wait_for_story_sandbox(card.number)
+        self._card_press = CardPress(badge_frame, badge, monotonic())
+        # The step before it stayed on the summary (YES-BD2 #180 and #177:
+        # 「停在：快速切换没反应，补点一次」 while the card itself was loading).
+        self._status("当前阶段", f"进入{card.label}，等载入")
+        try:
+            arrival = self._wait_for_story_sandbox(card.number)
+        finally:
+            self._card_press = None
         if arrival.success:
             return NavigationResult(True, arrival.state, card.card_id)
         return arrival
+
+    def _card_press_dropped(self, frame: np.ndarray) -> bool:
+        """True when the press on the card was dropped (the card page is still
+        up) and it was made once more.
+
+        YES-BD2 #169 (2026-12-21 23:38): one press on 剧情游戏卡1, then 46 s
+        on the same card page and 「入场确认超时」.  The same player's 19
+        presses the day before all showed the loading screen or the field
+        within 2.1 s.  跑商's own entry pressed again already
+        (``_enter_trade_card``); 跑图 and 每周偷窃 come through here.
+        """
+
+        press = getattr(self, "_card_press", None)
+        if (
+            press is None
+            or press.again >= CARD_PRESS_AGAIN_MAX
+            or monotonic() - press.at < CARD_PRESS_AGAIN_SECONDS
+        ):
+            return False
+        press.at = monotonic()  # the page read below costs ~2 s: not on every look
+        # The wait's own classify stops before the card page (_field_wait_only).
+        waiting, self._field_wait_only = getattr(self, "_field_wait_only", False), False
+        try:
+            if self.classify(frame) != ScreenState.CARD_MENU:
+                return False
+            confirmed = self._confirm_story_badge_before_click(press.frame, press.badge)
+        finally:
+            self._field_wait_only = waiting
+        if confirmed is None:
+            return False
+        press.frame, press.badge = confirmed
+        press.again += 1
+        number = press.badge.best.number
+        self._status("导航状态", f"点了剧情游戏卡{number}还在卡带页，补点一次")
+        self.task.log_info(f"点了剧情游戏卡{number}还在卡带页，补点一次。")
+        self.vision.click_client(  # 不用确认：这就是补点，外面继续等地图
+            press.badge.best.result.center,
+            press.frame.shape,
+            after_sleep=1.0,
+        )
+        press.at = monotonic()
+        return True
 
     @staticmethod
     def _story_badge_identity_is_stable(
@@ -3079,10 +3215,7 @@ class StoryCardNavigationMixin:
                     ScreenState.SANDBOX,
                     "卡带箱庭内未稳定识别到快速切换按钮",
                 )
-        elif (
-            not self._wait_for_quick_switch_page()
-            and not self._quick_switch_by_key_in_field()
-        ):
+        elif not self._quick_switch_page_from_field():
             return NavigationResult(
                 False,
                 self.classify(),

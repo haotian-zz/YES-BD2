@@ -36,8 +36,8 @@ class ChecksTest(unittest.TestCase):
         self.assertIn("不是 PIN", rows["要打的密码"].text)
 
     def test_each_known_problem_offers_its_fix(self):
-        self.assertEqual("第一次设定", _rows(ready=False)["第一次设定"].action)
-        self.assertEqual("第一次设定", _rows(removed=True)["分身程序"].action)
+        self.assertEqual("第一次设置", _rows(ready=False)["第一次设置"].action)
+        self.assertEqual("第一次设置", _rows(removed=True)["分身程序"].action)
         self.assertEqual("帮我打开", _rows(service="disabled")["远程桌面服务"].action)
         self.assertEqual(BAD, _rows(service="missing")["远程桌面服务"].tone)
         self.assertEqual("", _rows(service="missing")["远程桌面服务"].action)
@@ -73,17 +73,17 @@ class PageTest(unittest.TestCase):
                 clone_desktop, "enable_remote_desktop_service", return_value=True
             ) as enable,
         ):
-            shown = page.CloneGuidePage()
+            shown = page.CloneGuide()
             shown.refresh()
-            self.assertEqual(6, shown.rows.count())
+            self.assertEqual(11, shown.rows.count())  # six and the lines between
             shown._fix("帮我打开")
             enable.assert_called_once_with()
             self.assertIn("已经打开", shown.note.full_text())
 
-    def test_sidebar_lists_the_page(self):
+    def test_the_page_lives_in_the_guide(self):
         from src.ui.shell.sidebar import Sidebar
 
-        self.assertIn("clone", [key for key, _label, _icon in Sidebar.BOTTOM])
+        self.assertEqual("guide", Sidebar.MOVED["clone"])
 
 
 if __name__ == "__main__":

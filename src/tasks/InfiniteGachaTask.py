@@ -40,7 +40,7 @@ from qfluentwidgets import FluentIcon
 from src.tasks import infinite_gacha as gacha
 from src.tasks.BaseBD2Task import BaseBD2Task
 from src.tasks.task_vision_mixin import TaskVisionMixin
-from src.utils import player_call
+from src.utils import player_call, server_wait
 from src.utils.ocr_utils import keyword_match_count
 from src.utils.wait_limits import LOADING_MAX_SECONDS, STUCK_SECONDS, StillTimer
 from src.utils.stop_exc import reraise_if_stopping
@@ -83,7 +83,6 @@ REROLL_WORDS = ("再抽一次",)
 BUY_WORDS = ("确定结果", "购买")
 DIALOG_TITLE_WORDS = ("无限抽抽乐",)
 DIALOG_OK_WORDS = ("确认",)
-DIALOG_CANCEL_WORDS = ("取消",)
 # A dialog with these is not ours (a shop, a payment): nothing is pressed.
 SPEND_WORDS = ("充值", "储值", "钻石", "结帐", "结账", "支付")
 
@@ -94,6 +93,7 @@ STABLE_GAP = 0.12  # the second read of a result page
 PRESS_AGAIN_AFTER = 1.2  # the same screen still there: press once more
 OLD_PAGE_AFTER_OK = 3.0  # after 確認 the old page may show this long
 PRESSES_MAX = 3  # per button per round
+RING_CHECKED_FOR = 1.0  # s: no server-wait ring seen, so the next press may go
 SKIP_GAP = 0.2
 # Fast looks: once OCR has found 再抽一次 and the dialog's title/確認, their
 # pixels are kept and later looks compare pixels only (a few ms, no OCR).
@@ -137,7 +137,7 @@ def _costume_list(value) -> list[str]:
     seen: list[str] = []
     for item in value:
         item = str(item or "").strip()
-        if item and item not in seen and item not in gacha.NOT_IN_POOL:
+        if item and item not in seen and not gacha.left_out(item):
             seen.append(item)
     return seen
 
@@ -176,6 +176,26 @@ def crop_reference(frame, roi):
     left, top = int(x * sx), int(y * sy)
     right, bottom = min(width, int((x + w) * sx)), min(height, int((y + h) * sy))
     return frame[top:bottom, left:right], (left, top), (sx, sy)
+
+
+def ok_point(box) -> tuple[float, float]:
+    """Where to press 确认: the middle of the word the look found.
+
+    YES-BD2 #144 (v0.5.55, 1080p 简中): 「按了确认框的确认没有反应」, the player
+    「点击位置上调一点就行」.  The fixed point was measured on one 繁中
+    dialog; the dialog is as tall as its text (the 「先前的10次抽抽乐结果将消失」
+    line is not always there), so its buttons move up and down.  The word
+    sits in the middle of its button (繁中 1080/1440: 1044,675 = the measured
+    centre).  The fixed point only when no word box is known.
+    """
+    if box is None:
+        return DIALOG_OK_POINT
+    x = float(box.x) + float(box.width) / 2
+    y = float(box.y) + float(box.height) / 2
+    left, top, width, height = DIALOG_ROI
+    if not (left <= x <= left + width and top <= y <= top + height):
+        return DIALOG_OK_POINT
+    return x, y
 
 
 def snap_roi(box) -> tuple[int, int, int, int]:
@@ -466,7 +486,7 @@ class InfiniteGachaTask(TaskVisionMixin, BaseBD2Task):
     def run(self):
         goal = self.goal()
         if goal.empty:
-            message = "无限抽抽乐：还没设定要抽到什么（想要的服装、最少 SSR 数量或范围），没有开始。"
+            message = "无限抽抽乐：还没设置要抽到什么（想要的服装、最少 SSR 数量或范围），没有开始。"
             self.info_set("状态", message)
             self.log_warning(message, notify=True)
             return False
@@ -508,7 +528,7 @@ class InfiniteGachaTask(TaskVisionMixin, BaseBD2Task):
             if verdict.maybe:
                 return self._stop_maybe(frame, verdict)
             if self.draws >= total:
-                message = f"{LABEL}：已经再抽 {self.draws} 次（设定的上限），还没抽到想要的，停下。"
+                message = f"{LABEL}：已经再抽 {self.draws} 次（设置的上限），还没抽到想要的，停下。"
                 self.info_set("状态", message)
                 self.log_warning(message, notify=True)
                 return True
@@ -559,6 +579,25 @@ class InfiniteGachaTask(TaskVisionMixin, BaseBD2Task):
         confirmed = False  # 確認 pressed; the animation is on its way
         still = StillTimer()
         skip_at = 0.0
+        ring = {"up": -1e9, "clear": -1e9}  # last seen turning / not there
+
+        def server_busy() -> bool:
+            """Before a repeat or a give-up: the press was taken and the game
+            waits for its server (its ring turns; YES-BD2 #182: three presses
+            of 確認 in 5 s under the ring, then the run ended).  Looking takes
+            0.5 s, so the screen is looked at anew after it (True)."""
+            if monotonic() - ring["clear"] <= RING_CHECKED_FOR:
+                return False
+            if self._server_ring_up(quick=True):
+                if ring["up"] < 0:
+                    self.log_info(f"{LABEL}：游戏在转圈等服务器，等它的结果，先不补按。")
+                ring["up"] = monotonic()
+                still.reset()
+            else:
+                ring["clear"] = monotonic()
+                self._last_press = None  # just looked for: operate_click need not again
+            return True
+
         # The result page was just read: 再抽一次 at once, no look first.
         if not self._click_safe(*REROLL_POINT, "再抽一次"):  # 不用确认：下面的循环每次重看，结果页还在就补按
             return self._stop_stuck("再抽一次的位置不对")
@@ -567,6 +606,8 @@ class InfiniteGachaTask(TaskVisionMixin, BaseBD2Task):
         while True:
             now = monotonic()
             if now - started > LOADING_MAX_SECONDS:
+                if now - ring["up"] <= 2 * RING_CHECKED_FOR:
+                    return self._stop_stuck(server_wait.GIVE_UP_NOTE.format(seconds=now - started))
                 return self._stop_stuck("再抽一次后 45 秒还没看到新的结果页")
             frame, seen = self._see()
             kind = seen["kind"]
@@ -581,8 +622,10 @@ class InfiniteGachaTask(TaskVisionMixin, BaseBD2Task):
                 if confirmed and now - last_press["ok"] < OLD_PAGE_AFTER_OK:
                     self.sleep(LOOK_GAP)  # the old page a moment before the animation
                     continue
-                confirmed = False
                 if now - last_press["reroll"] >= PRESS_AGAIN_AFTER:
+                    if server_busy():
+                        continue
+                    confirmed = False
                     if presses["reroll"] >= PRESSES_MAX:
                         return self._stop_stuck("按了再抽一次没有反应")
                     if presses["reroll"]:
@@ -598,11 +641,13 @@ class InfiniteGachaTask(TaskVisionMixin, BaseBD2Task):
                 continue
             if kind == "dialog":
                 if now - last_press["ok"] >= PRESS_AGAIN_AFTER:
+                    if presses["ok"] and server_busy():
+                        continue
                     if presses["ok"] >= PRESSES_MAX:
                         return self._stop_stuck("按了确认框的确认没有反应")
                     if presses["ok"]:
                         self.log_info(f"{LABEL}：确认框还在，再按一次确认。")
-                    self._click_safe(*DIALOG_OK_POINT, "确认")  # 不用确认：这个循环每次重看，确认框还在就补按
+                    self._click_safe(*ok_point(seen.get("ok")), "确认")  # 不用确认：这个循环每次重看，确认框还在就补按
                     presses["ok"] += 1
                     last_press["ok"] = monotonic()
                     confirmed = True
@@ -615,6 +660,8 @@ class InfiniteGachaTask(TaskVisionMixin, BaseBD2Task):
                 continue
             # The animation (or a 5★ reveal): its ⏭ top right.
             if still.still_for(frame, now) >= STUCK_SECONDS:
+                if server_busy():
+                    continue
                 return self._stop_stuck(f"抽卡动画后的画面 {STUCK_SECONDS:.0f} 秒没有变化，也不是结果页")
             if now >= skip_at:
                 self._click_safe(*SKIP_POINT, "跳过动画")  # 不用确认：动画还在就一直点跳过

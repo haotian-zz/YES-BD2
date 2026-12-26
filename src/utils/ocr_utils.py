@@ -1,3 +1,5 @@
+import re
+import unicodedata
 from difflib import SequenceMatcher
 
 
@@ -7,6 +9,23 @@ def normalize_ocr_text(value: object, *, alnum_only: bool = False) -> str:
     if alnum_only:
         return "".join(character for character in lowered if character.isalnum())
     return "".join(lowered.split())
+
+
+def plain_latin(text: object) -> str:
+    """Accents off the Latin letters inside a word, the length unchanged: on
+    the English client OCR reads a plain E as É now and then (a preset 「TESTA」
+    as 「TÉSTA」, 「Recèntly Used」, 2K 2026-12-24).  A lone 「à」 (an icon) and
+    every other script stay."""
+    text = str(text or "")
+    if text.isascii():
+        return text
+    chars = list(text)
+    for index, char in enumerate(text):
+        base = unicodedata.normalize("NFD", char)[0]
+        beside = text[max(0, index - 1) : index] + text[index + 1 : index + 2]
+        if base != char and base.isascii() and base.isalpha() and any(c.isascii() and c.isalpha() for c in beside):
+            chars[index] = base
+    return "".join(chars)
 
 
 # OCR cuts the last character of a long label at the edge of its box: the quick
@@ -20,6 +39,51 @@ def keyword_read(keyword: str, normalized_text: str) -> bool:
     if keyword in normalized_text:
         return True
     return len(keyword) >= CUT_LABEL_MIN_CHARS and keyword[:-1] in normalized_text
+
+
+# A word that is a screen's title or a key's label (DEFEAT, VICTORY, REWARD,
+# SPACE, TAB) stands in a box of its own on every client.  The English client
+# also has these words inside sentences: 「Use your Characters' skills to defeat
+# your enemies!」 over a running battle was taken for a lost one (推剧情, 2K
+# 2026-12-24).  This many other characters (an icon read as a letter, a count)
+# may share the box, but no second word: the mission line 「Defeat Ran」 under
+# VICTORY made a won battle a lost one (推剧情, 2K 2026-12-24).
+TITLE_WORD_EXTRA = 4
+_LATIN_WORD = re.compile(r"[a-z]{2,}")
+
+
+def title_word_read(boxes, words) -> bool:
+    """One of ``words`` is a box of its own, not a word of a longer line."""
+    wanted = [normalize_ocr_text(word) for word in words]
+    for box in boxes or ():
+        name = rest = normalize_ocr_text(getattr(box, "name", ""))
+        for word in wanted:
+            rest = rest.replace(word, " ")
+        left = rest.replace(" ", "")
+        if rest != name and len(left) <= TITLE_WORD_EXTRA and not _LATIN_WORD.search(rest):
+            return True
+    return False
+
+
+def word_centre_x(box, words, text: object = None) -> float | None:
+    """x of one of ``words`` inside an OCR box, which may hold the labels of
+    neighbouring icons too: the share of the text before the word, of the
+    box's width.  ``text`` is the box's text as the caller reads it (繁→简
+    keeps one character per character), else the box's own name.
+
+    主页's icon rows put labels side by side and OCR joins them into one box
+    (2K clone 「战术教材通行证快速狩猎」; 2K daily 2026-12-18 「公会联合战重复战斗」,
+    whose centre is the gap between the two icons)."""
+    text = str(getattr(box, "name", "") if text is None else text) or ""
+    values = [getattr(box, key, None) for key in ("x", "width")]
+    if not text or any(value is None for value in values):
+        return None
+    left, width = (float(value) for value in values)
+    for word in words:
+        start = text.find(word)
+        if start >= 0:
+            return left + width * (start + len(word) / 2) / len(text)
+    return None
 
 
 def fuzzy_substring_match(

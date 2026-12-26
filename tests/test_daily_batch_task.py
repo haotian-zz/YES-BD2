@@ -150,10 +150,15 @@ class DailyBatchTaskTest(unittest.TestCase):
             "制作装备",
             "亲密度谈心",
             "格鲁TALK相遇",
+            # Leo 2026-12-22: 3 free 相遇 a day, all characters together.
+            "格鲁Talk",
             "跑商",
             "天赋升星",
             "领取任务奖励",
             "领取通行证",
+            # Leo 2026-12-20: the daily free 钻石礼包 in 付费商店, before the
+            # mail (a purchase lands in 商品邮箱).
+            "领取免费钻石",
             "领取通关礼包",
             "领取邮件",
             "领取成就奖励",
@@ -232,9 +237,6 @@ class DailyBatchTaskTest(unittest.TestCase):
 
     def test_the_allow_switch_is_gone(self):
         # Leo 2026-11-05 「直接移除他」.
-        from src.ui.shell.task_page import BATCH_OPTION_LABELS
-
-        self.assertNotIn("启用", BATCH_OPTION_LABELS)
         task = DailyBatchTask(SimpleNamespace(scene=None), SimpleNamespace())
         self.assertNotIn("启用", task.default_config)
         self.assertNotIn("启用", task.config_type)

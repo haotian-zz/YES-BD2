@@ -22,10 +22,13 @@ try:
 except ImportError:  # pragma: no cover - CI without OCR
     ONNXPaddleOcr = None
 
+from src.tasks import story_skip
+from src.tasks.glu_talk import screen as glu_talk
 from src.tasks.map_trade.models import ScreenState
 from src.tasks.map_trade.navigator import Navigator
 from src.tasks.map_trade.vision import Vision
 from src.utils import field_battle, known_popups, pvp_repeat, terms_dialog, title_screen
+from src.utils.game_text import to_tool_text
 
 FIXTURES = Path(__file__).parent / "fixtures"
 MANIFEST = FIXTURES / "pages.json"
@@ -42,6 +45,8 @@ TRADE_STATES = {
     # was taken for the field (3 player frames, screen library 2026-11-05).
     # The minimap's ≡ menu, open over the field.
     "field_nav_menu": ScreenState.SANDBOX,
+    # The square beside 洛兹, his 「F 洛兹」 prompt up (YES-BD2 #168 player).
+    "merchant_field": ScreenState.SANDBOX,
     "merchant_menu": ScreenState.MERCHANT_DIALOG,
     # The discount shop's 购买 page (a player's 1080p frame, 2026-11-02):
     # 跑商 presses its back once more, then Esc, only while it reads SHOP.
@@ -58,6 +63,36 @@ TRADE_STATES = {
     # The BROWN DUST II logo after a login tap (live 2K 2026-11-09).
     "loading": ScreenState.LOADING,
 }
+
+
+def _glu_talk_scene(nav, frame):
+    """The dialog over the middle of the screen (its words, whole-frame read)."""
+    x, y, w, h = glu_talk.DIALOG_ROI
+    boxes = [
+        SimpleNamespace(name=to_tool_text(box.name, True), x=box.x, y=box.y, width=box.width, height=box.height)
+        for box in nav.task.ocr(frame=frame)
+        if x <= box.x + box.width / 2 <= x + w and y <= box.y + box.height / 2 <= y + h
+    ]
+    return glu_talk.dialog_scene(boxes)
+
+
+def _regulars_book(nav, frame):
+    """常客笔记 (繁中 熟客錄) as GluTalkTask knows it: its title, or a card's line."""
+    from src.tasks.claim_page import PAGE_TITLE_ROI, ClaimPageMixin
+
+    texts = []
+    for x, y, w, h in (PAGE_TITLE_ROI, glu_talk.REGULARS_CARDS_ROI):
+        texts.append(
+            "".join(
+                to_tool_text(box.name, True)
+                for box in nav.task.ocr(frame=frame)
+                if x <= box.x + box.width / 2 <= x + w and y <= box.y + box.height / 2 <= y + h
+            )
+        )
+    return ClaimPageMixin._title_matches(texts[0], glu_talk.REGULARS_TITLE) or any(
+        word in texts[1] for word in glu_talk.REGULARS_WORDS
+    )
+
 
 # name -> (check, the pages it says yes on)
 CHECKS = {
@@ -97,7 +132,7 @@ CHECKS = {
     # F, M and P are sent only on it: on 主页 F opens the recent cartridge.
     "场景按键": (
         lambda nav, frame: nav._field_keycaps_shown(frame),
-        {"field", "field_nav_menu"},
+        {"field", "field_nav_menu", "merchant_field"},
     ),
     # 跑商 presses the 价目表's ✕ again, then Esc, only while its title reads,
     # and the sale dialog's ✕ only while 拥有/可购买 read (no picture of the
@@ -131,7 +166,8 @@ CHECKS = {
     "频道按钮": (
         lambda nav, frame: _channel_button(nav, frame),
         # The square's 「Ch.<n>」 stays readable under the 立即前往 dialog.
-        {"field_nav_menu", "square_hud_hidden", "travel_dialog_square"},
+        # On the square itself too: beside 洛兹 (YES-BD2 #168 player frame).
+        {"field_nav_menu", "square_hud_hidden", "travel_dialog_square", "merchant_field"},
     ),
     # The dialog that button opens is the second cue: recovery never
     # presses the top-left spot again once it shows (player report
@@ -182,6 +218,12 @@ CHECKS = {
         lambda nav, frame: _story_row(frame),
         {"story_scene"},
     ),
+    # Enter is pressed on the story's 「跳过对话」 box, on the way into a
+    # cartridge and on every way home too (YES-BD2 #177).
+    "跳过对话框": (
+        lambda nav, frame: getattr(story_skip.reading_of(frame), "kind", None) == story_skip.SKIP_DIALOG,
+        {"story_skip_box"},
+    ),
     # 推剧情 keeps pressing Enter on black narration with no F1/F2/F3 row, by
     # its middle lines (player 2026-12-04 「黑色背景纯文字的画面…卡住不动」).
     "剧情黑底旁白": (
@@ -212,6 +254,21 @@ CHECKS = {
         lambda nav, frame: _settle_window(nav, frame, by_tabs=True),
         {"settle_hunt_menu"},
     ),
+    # 格鲁Talk (繁中 2K 2026-12-22): its window is open with nothing over it,
+    # an answer waits in the chat, someone new is in 格鲁菲餐厅; the dialogs
+    # over it by their words.
+    "格鲁Talk窗口": (
+        lambda nav, frame: glu_talk.window_lit(frame),
+        {"glu_talk_contacts", "glu_talk_chat_answer"},
+    ),
+    "格鲁Talk回答": (
+        lambda nav, frame: bool(glu_talk.window_lit(frame) and glu_talk.answer_bars(frame)),
+        {"glu_talk_chat_answer"},
+    ),
+    "格鲁菲餐厅有缘之客": (lambda nav, frame: glu_talk.guest_bubble(frame), {"part_diner_guest"}),
+    "格鲁Talk相遇确认": (lambda nav, frame: _glu_talk_scene(nav, frame) == "event", {"glu_talk_event_dialog"}),
+    "格鲁菲餐厅常客笔记": (_regulars_book, {"regulars_book"}),
+    "格鲁Talk好感度奖励": (lambda nav, frame: _glu_talk_scene(nav, frame) == "reward", {"glu_talk_reward"}),
 }
 
 
@@ -355,8 +412,7 @@ class ManifestTest(unittest.TestCase):
         for _check, pages in CHECKS.values():
             named |= pages
         listed = set(load_pages().values())
-        # merchant_field has no picture yet: none was saved beside him.
-        self.assertEqual(set(), named - listed - {"merchant_field"})
+        self.assertEqual(set(), named - listed)
 
 
 @unittest.skipIf(ONNXPaddleOcr is None, "onnxocr not installed")

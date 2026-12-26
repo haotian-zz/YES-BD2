@@ -327,6 +327,22 @@ class LostScrollTest(unittest.TestCase):
         self.assertEqual(1, task._sweep_list(set()))
         self.assertEqual(["活动C"], state["opened"])
 
+    def test_every_scroll_gets_the_whole_time(self):
+        # A PC whose picture freezes mid-slide must not be read mid-slide.
+        from src.tasks import EventRewardTask as module
+
+        task, _state = self._task(positions=3, badge_at=2)
+        scroll, waits = task.scroll_client, []
+
+        def timed(*args, **kwargs):
+            waits.append(kwargs.get("after_sleep", 0))
+            scroll(*args, **kwargs)
+
+        task.scroll_client = timed
+        task._sweep_list(set())
+        self.assertGreaterEqual(len(waits), 2)
+        self.assertEqual({module.LIST_SETTLE_SECONDS}, set(waits))
+
     def test_bottom_is_a_list_that_stays_still_twice(self):
         task, state = self._task(positions=1, badge_at=None)
         self.assertEqual(0, task._sweep_list(set()))
@@ -467,6 +483,26 @@ class BadgesLeftTest(unittest.TestCase):
         skipped = {}
         task._sweep_list(skipped)
         self.assertEqual(2, state["opened"])
+        self.assertEqual({"拼图活动": "处理两次还在"}, skipped)
+
+    def test_a_badge_still_there_keeps_a_picture_of_its_page(self):
+        # 拼圖活動 12-18 and 12-23: skipped with no picture, so nobody could
+        # see the lit button the tool did not know.
+        task, _state = self._sweep_task(lambda _task: True)
+        saved = []
+        task.save_frame = lambda name, frame: saved.append((name, frame.shape))
+        task._sweep_list({})
+        self.assertEqual([("event_reward_still_badged_拼图活动", _frame().shape)], saved)
+
+    def test_a_picture_that_cannot_be_saved_does_not_stop_the_sweep(self):
+        task, _state = self._sweep_task(lambda _task: True)
+
+        def refuse(*_a):
+            raise OSError("disk full")
+
+        task.save_frame = refuse
+        skipped = {}
+        task._sweep_list(skipped)
         self.assertEqual({"拼图活动": "处理两次还在"}, skipped)
 
     def _run(self, left):

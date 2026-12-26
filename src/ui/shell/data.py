@@ -43,8 +43,10 @@ CHILD_META = {
     "救赎之塔": ("救赎之塔", "castle", "fight"),
     "亲密度谈心": ("亲密度谈心", "message-circle-heart", "grow"),
     "格鲁TALK相遇": ("格鲁TALK", "message-circle-more", "grow"),
+    "格鲁Talk": ("格鲁Talk", "message-square", "grow"),
     "领取任务奖励": ("任务奖励", "list-checks", "claim"),
     "领取通行证": ("通行证", "ticket", "claim"),
+    "领取免费钻石": ("免费钻石", "gem", "claim"),
     "领取邮件": ("邮件", "mail", "claim"),
     "领取成就奖励": ("成就奖励", "trophy", "claim"),
     "领取通关礼包": ("通关礼包", "gift", "claim"),
@@ -364,6 +366,29 @@ def child_record(child: Child) -> dict | None:
         "duration": sum(durations) if durations else None,
         "ok": all(bool(r.get("ok")) for r in records),
     }
+
+
+def faults_today() -> dict[str, str]:
+    """Items whose last run today failed and that were not done since:
+    run-record name -> why ("" when the run did not say)."""
+    from src.tasks import run_log
+
+    faults = {}
+    try:
+        for name, runs in run_log.group_by_task(run_log.entries()):
+            if runs and runs[-1].get("state") == run_log.FAIL:
+                faults[name] = str(runs[-1].get("note") or "")
+    except Exception as exc:
+        logger.warning(f"today's failures not read ({exc})")
+    return faults
+
+
+def child_fault(child: Child, faults: dict[str, str] | None = None) -> str | None:
+    """Why the item failed today, or None when it did not."""
+    if child_done(child):
+        return None
+    faults = faults_today() if faults is None else faults
+    return next((faults[name] for name in child_names(child) if name in faults), None)
 
 
 def child_names(child: Child) -> list[str]:

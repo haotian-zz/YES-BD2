@@ -11,6 +11,8 @@ from ok.device.intercation import INPUT, MOUSEINPUT, PostMessageInteraction, Sen
 from ok.util.logger import Logger
 from win32api import GetCursorPos, SetCursorPos
 
+from src.compat.letterbox_capture import to_client
+
 logger = Logger.get_logger(__name__)
 
 # On the 桌面分身 the game samples the cursor at a lower frame rate (Remote
@@ -89,6 +91,12 @@ class BD2Interaction(PostMessageInteraction):
     def on_visible(self, visible):
         self._activate_required = not visible
 
+    def client_point(self, x, y):
+        """A point on the captured picture as the message's lParam: in the
+        game's window, black bars and all (src/compat/letterbox_capture.py)."""
+        x, y = to_client(self.capture, x, y)
+        return win32api.MAKELONG(int(x), int(y))
+
     def scroll(self, x, y, scroll_amount):
         with self._input_lock:
             self.try_activate()
@@ -96,7 +104,7 @@ class BD2Interaction(PostMessageInteraction):
 
             base_hwnd = self.hwnd_window.top_hwnd or self.hwnd_window.hwnd
             if x > 0 and y > 0:
-                top_x, top_y = self.hwnd_window.get_top_window_cords(x, y)
+                top_x, top_y = self.hwnd_window.get_top_window_cords(*to_client(self.capture, x, y))
                 abs_x, abs_y = win32gui.ClientToScreen(base_hwnd, (int(top_x), int(top_y)))
                 self.bg_mouse_pos = (top_x, top_y)
                 self._dynamic_target_hwnd = self._target_hwnd_at(abs_x, abs_y, base_hwnd)
@@ -116,28 +124,28 @@ class BD2Interaction(PostMessageInteraction):
             old = GetCursorPos()
             held = None  # where the button went down and is not up yet
             try:
-                self.post(win32con.WM_MOUSEMOVE, 0, win32api.MAKELONG(x1, y1))
+                self.post(win32con.WM_MOUSEMOVE, 0, self.client_point(x1, y1))
                 _set_cursor(self.capture.get_abs_cords(x1, y1))
                 time.sleep(0.03)
-                self.post(win32con.WM_LBUTTONDOWN, win32con.MK_LBUTTON, win32api.MAKELONG(x1, y1))
+                self.post(win32con.WM_LBUTTONDOWN, win32con.MK_LBUTTON, self.client_point(x1, y1))
                 held = (x1, y1)
                 time.sleep(0.05)
                 for index in range(1, steps + 1):
                     x = round(x1 + (x2 - x1) * index / steps)
                     y = round(y1 + (y2 - y1) * index / steps)
                     _set_cursor(self.capture.get_abs_cords(x, y))
-                    self.post(win32con.WM_MOUSEMOVE, win32con.MK_LBUTTON, win32api.MAKELONG(x, y))
+                    self.post(win32con.WM_MOUSEMOVE, win32con.MK_LBUTTON, self.client_point(x, y))
                     held = (x, y)
                     time.sleep(duration / steps)
                 time.sleep(0.05)
-                self.post(win32con.WM_LBUTTONUP, 0, win32api.MAKELONG(x2, y2))
+                self.post(win32con.WM_LBUTTONUP, 0, self.client_point(x2, y2))
                 held = None
             finally:
                 if held is not None:
                     # Stopped mid-swipe (audit #63): never leave the game's
                     # left button held down.
                     try:
-                        self.post(win32con.WM_LBUTTONUP, 0, win32api.MAKELONG(*held))
+                        self.post(win32con.WM_LBUTTONUP, 0, self.client_point(*held))
                     except Exception as exc:
                         # 「失败后」 keeps this cleanup line from standing as the step's reason.
                         logger.warning(f"失败后放开左键也出错，游戏里左键可能还按着：{exc!r}")
@@ -186,7 +194,7 @@ class BD2Interaction(PostMessageInteraction):
                 _set_cursor((abs_x, abs_y))
                 time.sleep(0.025)
 
-            click_pos = win32api.MAKELONG(x, y)
+            click_pos = self.client_point(x, y)
             if key == "left":
                 btn_down = win32con.WM_LBUTTONDOWN
                 btn_mk = win32con.MK_LBUTTON
@@ -237,13 +245,6 @@ class BD2Interaction(PostMessageInteraction):
                     self.unblock_input()
             return result
 
-    def wait_until_idle(self, timeout: float = 2.0) -> bool:
-        """Wait until the current mouse operation releases the interaction lock."""
-        acquired = self._input_lock.acquire(timeout=max(0.0, timeout))
-        if acquired:
-            self._input_lock.release()
-        return acquired
-
     def move(self, x, y, down_btn=0):
         with self._input_lock:
             return super().move(x, y, down_btn=down_btn)
@@ -269,6 +270,8 @@ class BD2Interaction(PostMessageInteraction):
 
     def update_mouse_pos(self, x, y, activate=True):
         with self._input_lock:
+            if x != -1 and y != -1:
+                x, y = to_client(self.capture, x, y)
             return super().update_mouse_pos(x, y, activate=activate)
 
     def mouse_up(self, key="left"):
