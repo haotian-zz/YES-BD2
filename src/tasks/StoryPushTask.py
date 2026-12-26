@@ -17,7 +17,6 @@ test rule 「长时间无法推进时停下来一起分析原因」.
 from __future__ import annotations
 
 from collections import deque
-from time import monotonic
 
 import cv2
 from qfluentwidgets import FluentIcon
@@ -30,6 +29,7 @@ from src.tasks.DoomBookTask import (
 )
 from src.tasks.task_vision_mixin import REFERENCE_HEIGHT, REFERENCE_WIDTH
 from src.utils import field_battle, story_cards, story_push
+from src.utils.mouse_guard import clock as monotonic  # 等鼠标、等游戏出画面的时间不算
 from src.utils.press_confirm import wait_for
 from src.utils.story_push import StoryScreen
 

@@ -87,7 +87,7 @@ class PickLockedCaveTest(unittest.TestCase):
         flow = LockedFlow([rows], "最少", "暗", counts=DARK_LEAST)
         self.flow = flow
         why = flow._settle_pick_cave("快速狩猎·圣石洞穴")
-        self.assertEqual("关卡未解锁，材料未消耗，请至设定页修改关卡", why)
+        self.assertEqual("【需要你处理】关卡未解锁，材料未消耗，请至设置页修改关卡", why)
         self.assertEqual(why, flow._settle_cave_skip)
         self.assertEqual([], flow.clicks)
 

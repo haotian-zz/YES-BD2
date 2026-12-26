@@ -56,6 +56,7 @@ class EmptySkillBarStopTest(unittest.TestCase):
         warnings = []
         collector.task = SimpleNamespace(log_warning=lambda message, **_k: warnings.append(message))
         collector._cards_lacking_skills = set()
+        collector.progress = SimpleNamespace(state=SimpleNamespace(story_unfinished=set()))
 
         self.assertIsNone(self._fail(collector, CARD))
         self.assertIsNone(self._fail(collector, CARD))  # the same card run again
@@ -69,6 +70,7 @@ class EmptySkillBarStopTest(unittest.TestCase):
     def test_a_bar_that_shows_some_skill_never_stops_the_run(self):
         collector = _collector()
         collector._cards_lacking_skills = set()
+        collector.progress = SimpleNamespace(state=SimpleNamespace(story_unfinished=set()))
         for card_id in ("Q_cp1", "Q_cp2", "Q_cp3"):
             result = collector._skip_after_skill_failure(
                 SimpleNamespace(card_id=card_id, label=card_id),

@@ -13,14 +13,13 @@ The screens are in glu_talk_level/screen.py.
 
 from __future__ import annotations
 
-from time import monotonic
-
 from qfluentwidgets import FluentIcon
 
 from src.tasks import run_report
 from src.tasks.glu_talk_level import screen
 from src.tasks.recovery import recover_to_home
 from src.tasks.RewardClaimTasks import _ClaimTaskBase
+from src.utils.mouse_guard import clock as monotonic  # 等鼠标、等游戏出画面的时间不算
 from src.utils.ocr_utils import keyword_match_count, normalize_ocr_text
 from src.utils.press_confirm import wait_for
 
