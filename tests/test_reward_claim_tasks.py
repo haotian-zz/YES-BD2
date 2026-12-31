@@ -10,6 +10,7 @@ from src.tasks.claim_page import CLAIM_GREY, CLAIM_NO_BUTTON, CLAIM_PRESSED, fin
 from src.tasks.RewardClaimTasks import (
     ACHIEVEMENT_LEVEL_TAB_POINT,
     SHOP_FREE_ICON_ABOVE_TEXT,
+    SHOP_TITLE_KEYWORDS,
     SHOP_PACK_BADGE_STRIP,
     SHOP_PACK_BADGE_TO_CENTER,
     SHOP_PACK_SCROLL_ROUNDS,
@@ -454,6 +455,17 @@ class ClearPackClaimTest(unittest.TestCase):
         reads = iter(free_reads)
         task._wait_boxes = lambda *_args, **_kwargs: next(reads, [])
         return task
+
+    def test_paid_diamond_landing_is_an_entry_not_a_clear_pack(self):
+        task = self._task([])
+        self.assertTrue(task._title_matches("付费钻石商店", SHOP_TITLE_KEYWORDS))
+        self.assertFalse(task._title_matches("公会商店", SHOP_TITLE_KEYWORDS))
+        task._open_page_from_home = lambda *args: True
+        task._leave_to_home = lambda *args: True
+        task.capture_frame = lambda: badged_frame([], SHOP_TAB_BADGE_STRIP)
+        self.assertTrue(task.run_claim())
+        self.assertEqual([], task.clicks)
+        self.assertEqual(0, task.info["通关礼包领取"])
 
     def test_only_exact_free_is_pressed_above_its_caption(self):
         contents = SimpleNamespace(name="免费钻石500", x=1100, y=560, width=300, height=30)

@@ -93,7 +93,7 @@ PASS_MAX_VISITS = 2
 # 100 钻石 tier with a 「免费」 gift button; the paid tier next to it is never
 # touched.  A tab or pack with something free carries a red ◆「!」.
 SHOP_ENTRY_POINT = (1097, 1000)
-SHOP_TITLE_KEYWORDS = ("礼包",)
+SHOP_TITLE_KEYWORDS = ("礼包", "付费钻石商店")
 SHOP_TAB_BADGE_STRIP = (180, 110, 60, 500)
 SHOP_TAB_X = 174
 SHOP_TAB_BADGE_TO_CENTER = 22
