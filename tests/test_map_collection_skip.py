@@ -44,6 +44,7 @@ class SkipBrokenCardTest(unittest.TestCase):
         home_ok=True,
         recovered=None,
         unfinished=(),
+        search=None,
         reopen=None,
     ):
         events = []
@@ -101,9 +102,10 @@ class SkipBrokenCardTest(unittest.TestCase):
                 ),
                 return_home=lambda: events.append(("home",)) or home,
             )
+            self.navigator = navigator
             collector = Collector(task, object(), navigator, progress)
             collector._absorb_used_up = lambda **_kwargs: None
-            collector._ensure_search = lambda **_kwargs: None
+            collector._ensure_search = search or (lambda **_kwargs: None)
             collector._use_actions = (
                 (lambda actions, **kwargs: use_actions(progress, events, actions, **kwargs))
                 if use_actions
@@ -146,6 +148,46 @@ class SkipBrokenCardTest(unittest.TestCase):
         # 「停在」 names the skip, not the next card's step.
         stage = [value for key, value in self.infos if key == "当前阶段"][-1]
         self.assertEqual("地图采集：活动卡5跳过，没有完成", stage)
+
+    def test_a_card_opening_on_its_story_talk_is_skipped_once(self):
+        # bd2 session 2026-11-01: 角色卡3 opened on 「代号S莎拉」's talk.
+        selects = []
+
+        def select(card_id, *, enter_visually_complete):
+            selects.append(card_id)
+            if card_id == "Q_cp3":
+                self.navigator.opening_story_skipped = True
+                return ENTERED
+            return ENTERED
+
+        result, events, warnings, _state = self._run(("Q_cp3", "Q_ep7"), select=select)
+
+        self.assertEqual(["Q_cp3", "Q_ep7"], selects)  # no retry
+        self.assertNotIn(("collect", "Q_cp3", "main_area"), events)
+        self.assertIn(("collect", "Q_ep7", "main_area"), events)
+        self.assertIn(("home",), events)
+        self.assertIn("卡带剧情还没通关", result.message)
+
+    def test_a_character_card_without_collection_skills_is_not_retried(self):
+        # bd2 session 2026-11-01: 角色卡2 「未确认采集技能栏」 twice a run.
+        selects = []
+
+        def select(card_id, *, enter_visually_complete):
+            selects.append(card_id)
+            return ENTERED
+
+        def search(**_kwargs):
+            if selects[-1] == "Q_cp2":
+                return SkillExecutionResult(False, message="未确认采集技能栏")
+            return None
+
+        result, events, _warnings, _state = self._run(
+            ("Q_cp2", "Q_ep7"), select=select, search=search
+        )
+
+        self.assertEqual(["Q_cp2", "Q_ep7"], selects)
+        self.assertIn(("collect", "Q_ep7", "main_area"), events)
+        self.assertIn("技能轮盘上没有能用的采集技能", result.message)
 
     def test_every_missing_card_is_named_once(self):
         result, _events, _warnings, _state = self._run(

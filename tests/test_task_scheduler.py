@@ -177,12 +177,16 @@ class TaskScheduleStoreTest(unittest.TestCase):
             "每日跑商",
             "活动每日战斗",
             "救赎之塔",
+            "格鲁TALK相遇",
             "领取常客圣石",
             "每日精炼一次",
             "爛装强化分解",
             "领取任务奖励",
             "领取通行证",
             "领取邮件",
+            "领取成就奖励",
+            "领取通关礼包",
+            "天赋升星",
             "每周跑图",
         ):
             self.assertEqual(scheduler.TASK_POLICIES[name].anchor, "daily")

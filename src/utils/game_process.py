@@ -13,6 +13,7 @@ import os
 from src.utils import player_fix
 from src.compat import real_pc_guard
 from src.game_path import get_game_exe_names
+from src.utils.process_snapshot import pids_named
 
 CLOSE_WAIT_SECONDS = 15.0
 
@@ -27,17 +28,20 @@ def _game_processes() -> list | None:
         session_of = ctypes.windll.kernel32.ProcessIdToSessionId
     except AttributeError:
         return None
-    names = {name.lower() for name in get_game_exe_names()}
     own = ctypes.c_ulong(0)
     own_read = session_of(os.getpid(), ctypes.byref(own))
     found = []
     unread = []
     elsewhere = []
-    for process in psutil.process_iter(["pid", "name"]):
-        if (process.info.get("name") or "").lower() not in names:
+    # Toolhelp32 names (process_snapshot): psutil reads each name slowly for
+    # a non-administrator session user (bd2 session 2026-10-22).
+    for pid in pids_named(get_game_exe_names()):
+        try:
+            process = psutil.Process(pid)
+        except psutil.NoSuchProcess:
             continue
         session = ctypes.c_ulong(0)
-        if not own_read or not session_of(process.info["pid"], ctypes.byref(session)):
+        if not own_read or not session_of(pid, ctypes.byref(session)):
             unread.append(process)
         elif session.value == own.value:
             found.append(process)
@@ -156,15 +160,7 @@ def game_above_tool() -> bool:
     if _tool_is_admin():
         return False
     try:
-        import psutil
-    except ImportError:
-        return False
-    names = {name.lower() for name in get_game_exe_names()}
-    pids = []
-    try:
-        for process in psutil.process_iter(["pid", "name"]):
-            if (process.info.get("name") or "").lower() in names:
-                pids.append(process.info["pid"])
+        pids = pids_named(get_game_exe_names())
     except Exception:
         return False
     if not pids:

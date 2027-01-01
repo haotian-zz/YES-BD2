@@ -19,6 +19,7 @@ import sys
 import time
 from pathlib import Path
 
+from src.utils.process_snapshot import pids_named
 from src.compat.own_python import PYTHON_FLAGS
 from src.utils import real_registry
 
@@ -330,12 +331,7 @@ def _current_user_sid() -> str | None:
 
 def viewer_running() -> bool:
     try:
-        import psutil
-
-        return any(
-            (process.info.get("name") or "").lower() == "clonedesktop.exe"
-            for process in psutil.process_iter(["name"])
-        )
+        return bool(pids_named({"clonedesktop.exe"}))
     except Exception:
         return False
 
@@ -360,15 +356,11 @@ def _console_session() -> int | None:
 def _viewer_in_other_session(own: int) -> bool:
     """CloneDesktop.exe runs in a session other than ``own`` (the clone's parent)."""
     try:
-        import psutil
-
-        processes = list(psutil.process_iter(["pid", "name"]))
+        viewers = pids_named({"clonedesktop.exe"})
     except Exception:
         return False
-    for process in processes:
-        if (process.info.get("name") or "").lower() != "clonedesktop.exe":
-            continue
-        session = _session_of(process.info["pid"])
+    for pid in viewers:
+        session = _session_of(pid)
         if session is None or session != own:
             return True
     return False
@@ -448,15 +440,9 @@ def _in_clone_session(names: set[str]) -> bool:
     child = child_session_id()
     if child is None or in_clone():
         return False
-    try:
-        import psutil
-    except ImportError:
-        return False
-    for process in psutil.process_iter(["pid", "name"]):
-        if (process.info.get("name") or "").lower() not in names:
-            continue
+    for pid in pids_named(names):
         session = ctypes.c_ulong(0)
-        if ctypes.windll.kernel32.ProcessIdToSessionId(process.info["pid"], ctypes.byref(session)):
+        if ctypes.windll.kernel32.ProcessIdToSessionId(pid, ctypes.byref(session)):
             if session.value == child:
                 return True
     return False
@@ -552,12 +538,11 @@ def end_clone(timeout: float = LOGOFF_WAIT_SECONDS) -> bool:
     except ImportError:
         return False
     ask_capture_to_stop()
-    for process in psutil.process_iter(["name"]):
-        if (process.info.get("name") or "").lower() != "clonedesktop.exe":
-            continue
+    for pid in pids_named({"clonedesktop.exe"}):
         # 强制结束前先拿掉它右下角的「桌面分身」图示，不留殘影（2K 2026-12-09）。
-        _remove_tray_icons(getattr(process, "pid", None))
+        _remove_tray_icons(pid)
         try:
+            process = psutil.Process(pid)
             process.terminate()
             process.wait(5)
         except psutil.NoSuchProcess:

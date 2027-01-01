@@ -66,6 +66,17 @@ STAR_PIXEL_THRESHOLD = 0.90
 STAR_VERIFY_ATTEMPTS = 5
 STAR_VERIFY_INTERVAL = 0.25
 STAR_POST_CLICK_DELAY = 1.0
+# A star that did not change is pressed once more (presses in all).
+STAR_PRESSES = 3
+# The 收藏 toasts stack over the second row of goods (1920x1080, live
+# 2026-10-26); a press waits up to this long for them to fade.
+STAR_TOAST_REGION = (
+    780 / FHD_1080.width,
+    160 / FHD_1080.height,
+    1470 / FHD_1080.width,
+    290 / FHD_1080.height,
+)
+STAR_TOAST_FADE_SECONDS = 3.0
 STAR_REMOVE_TOAST_KEYWORD = "从收藏中移除"
 STAR_ADD_TOAST_KEYWORD = "加入收藏"
 BUY_ALL_FAVORITES_KEYWORD = "购买全部收藏"
@@ -91,6 +102,15 @@ BUY_CONFIRM_KEYWORDS = (
     "是否购买所有加入收藏的商品",
 )
 BUY_CONFIRM_TIMEOUT = STUCK_SECONDS
+# 「一键购买全部收藏」 with nothing starred opens no dialog; the game shows
+# this toast above the goods instead (bd2 session account, 2026-10-22).
+BUY_NO_FAVORITES_TOAST_KEYWORD = "没有加入的商品"
+BUY_NO_FAVORITES_TOAST_REGION = (
+    560 / FHD_1080.width,
+    200 / FHD_1080.height,
+    1360 / FHD_1080.width,
+    280 / FHD_1080.height,
+)
 # A press that opened nothing is pressed once more after this long (a
 # player's 2026-10-16 run sat 10 s on the unchanged shop and was stopped).
 BUY_CONFIRM_FIRST_TIMEOUT = 4.0

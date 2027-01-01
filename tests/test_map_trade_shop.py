@@ -38,6 +38,7 @@ from src.tasks.map_trade.trader import (
 from src.tasks.map_trade.trader_constants import (
     SHOP_CARTRIDGE_OCR_RELATIVE_ROI,
     SHOP_UP_SCROLL_RECOGNITION_INTERVAL,
+    STAR_PRESSES,
 )
 from src.tasks.map_trade.vision import Vision
 from src.utils.calibration import FHD_1080
@@ -407,6 +408,7 @@ class ShopAndCatalogTest(unittest.TestCase):
 
         trader._star_state = star_state
 
+        trader._wait_star_toast_gone = lambda: None
         self.assertTrue(trader._align_unfavorited_points("S1"))
         self.assertEqual([(*SHOP_FAVORITE_POINTS[6], STAR_POST_CLICK_DELAY)], clicks)
         self.assertEqual(1.0, STAR_POST_CLICK_DELAY)
@@ -425,11 +427,78 @@ class ShopAndCatalogTest(unittest.TestCase):
         trader._star_state = lambda _frame, slot, _point: states.get(slot)
         trader._wait_for_yellow_star = lambda _slot, _point: True
 
+        trader._wait_star_toast_gone = lambda: None
         self.assertTrue(trader._align_unfavorited_points("S1"))
         self.assertEqual(
             [(*SHOP_FAVORITE_POINTS[1], STAR_POST_CLICK_DELAY)],
             clicks,
         )
+
+    def _star_trader(self, clicks):
+        task = SimpleNamespace(
+            operate_click=lambda x, y, after_sleep=0: clicks.append((x, y, after_sleep)),
+            log_warning=lambda *_args, **_kwargs: None,
+            log_info=lambda *_args, **_kwargs: None,
+            info_set=lambda *_args, **_kwargs: None,
+            sleep=lambda *_args: None,
+        )
+        trader = object.__new__(Trader)
+        trader.task = task
+        trader.vision = SimpleNamespace(
+            capture=lambda: np.zeros((1080, 1920, 3), dtype=np.uint8),
+            ocr_text=lambda *_a, **_k: "已将商品哈密瓜加入收藏",
+            simplify=lambda text: text,
+        )
+        return trader
+
+    def test_another_slots_toast_does_not_pass_a_gray_star(self):
+        # Live 2026-10-26: S5 #3 (白糖) stayed gray under #1's 哈密瓜 toast.
+        trader = self._star_trader([])
+        trader._star_state = lambda _frame, _slot, _point: "gray"
+        self.assertFalse(trader._wait_for_yellow_star(3, SHOP_FAVORITE_POINTS[3]))
+
+    def test_toast_passes_a_star_it_covers(self):
+        trader = self._star_trader([])
+        trader._star_state = lambda _frame, _slot, _point: None
+        self.assertTrue(trader._wait_for_yellow_star(1, SHOP_FAVORITE_POINTS[1]))
+
+    def test_a_star_that_stayed_gray_is_pressed_once_more(self):
+        clicks = []
+        trader = self._star_trader(clicks)
+        point = SHOP_FAVORITE_POINTS[1]
+
+        def star_state(_frame, slot, _point):
+            if slot != 1:
+                return None
+            return "yellow" if len(clicks) >= 2 else "gray"
+
+        trader._star_state = star_state
+        trader.vision.ocr_text = lambda *_a, **_k: ""
+        self.assertTrue(trader._align_unfavorited_points("S1"))
+        self.assertEqual([(*point, STAR_POST_CLICK_DELAY)] * 2, clicks)
+
+    def test_a_star_that_never_changes_fails_after_three_presses(self):
+        clicks = []
+        trader = self._star_trader(clicks)
+        trader._star_state = lambda _frame, slot, _point: "gray" if slot == 1 else None
+        trader.vision.ocr_text = lambda *_a, **_k: ""
+        self.assertFalse(trader._align_unfavorited_points("S1"))
+        self.assertEqual(STAR_PRESSES, len(clicks))
+
+    def test_a_star_press_waits_for_the_last_toast_to_fade(self):
+        # Live 2026-10-26: presses under the stacked toasts were lost.
+        clicks = []
+        trader = self._star_trader(clicks)
+        reads = iter(["已将商品哈密瓜加入收藏", "已将商品哈密瓜加入收藏", ""])
+        trader.vision.ocr_text = lambda *_a, **_k: next(reads, "")
+        waited = []
+        trader.task.sleep = waited.append
+        trader._star_state = lambda _frame, slot, _point: (
+            ("yellow" if clicks else "gray") if slot == 1 else None
+        )
+        self.assertTrue(trader._align_unfavorited_points("S1"))
+        self.assertEqual(1, len(clicks))
+        self.assertGreaterEqual(len(waited), 2)
 
     def test_gray_star_detection_anchors_enlarged_region_at_supplied_point(self):
         captured = []
@@ -511,7 +580,7 @@ class ShopAndCatalogTest(unittest.TestCase):
         trader = object.__new__(Trader)
         trader.task = task
         trader.vision = vision
-        trader._gray_star_present = lambda *_args: False
+        trader._star_state = lambda *_args: None  # covered by the toast
 
         self.assertTrue(trader._wait_for_gray_star(6, SHOP_FAVORITE_POINTS[6]))
         self.assertIn(("6 取消收藏提示", "已将商品甜椒从收藏中移除"), statuses)
@@ -533,7 +602,7 @@ class ShopAndCatalogTest(unittest.TestCase):
         trader = object.__new__(Trader)
         trader.task = task
         trader.vision = vision
-        trader._gray_star_present = lambda *_args: False
+        trader._star_state = lambda *_args: None  # covered by the toast
 
         self.assertFalse(trader._wait_for_gray_star(6, SHOP_FAVORITE_POINTS[6]))
         self.assertTrue(any("取消收藏未生效" in message for message in warnings))

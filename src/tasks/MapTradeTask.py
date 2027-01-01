@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import json
+import logging
+import threading
+import time
 from pathlib import Path
 
 from ok import Config
@@ -41,7 +44,11 @@ from src.tasks.map_trade.sale_days import (
 from src.tasks.map_trade.trade_place import DEFAULT_TRADE_PLACE, TRADE_PLACE_KEY, TRADE_PLACES
 from src.tasks.map_trade.trader import Trader
 from src.tasks.map_trade.trader_constants import split_items
-from src.tasks.map_trade.trader_cooking import MAIN_COOKING_RECIPES
+from src.tasks.map_trade.trader_cooking import (
+    MAIN_COOKING_RECIPES,
+    PRACTICE_COOKING_DEFAULT,
+    PRACTICE_COOKING_KEY,
+)
 from src.tasks.map_trade.vision import Vision
 from src.utils.frozen_screen import FrozenScreen, FrozenWatch
 from src.utils.wait_limits import LOADING_MAX_SECONDS
@@ -168,8 +175,11 @@ class MapAutomationTaskBase(BaseBD2Task):
         held: list[str] = []
         # Home was not reached after a failed phase: nothing more is tried.
         stranded = False
-        # Why the first failed phase failed, for the 状态 line.
+        # Why the first failed phase failed, for the 状态 line (and the
+        # batch summary's ``_why``: bd2 会话 2026-10-22, 料理 failed but the
+        # summary gave 卖's last line as the reason).
         first_why = ""
+        self._why = ""
         self.info_set("状态", f"{self.task_log_name}启动。")
         try:
             for index, (name, config_key, action) in enumerate(phases):
@@ -189,6 +199,7 @@ class MapAutomationTaskBase(BaseBD2Task):
                     continue
                 self.info_set("当前阶段", name)
                 self.log_info(f"{self.task_log_name}：开始{name}。")
+                phase_since = time.time()
                 try:
                     result = action()
                     success = bool(getattr(result, "success", result))
@@ -205,6 +216,7 @@ class MapAutomationTaskBase(BaseBD2Task):
                     else:
                         (completed if success else failed).append(name)
                     if not success:
+                        message = message or self._last_warning_since(phase_since)
                         if message and not first_why:
                             first_why = message if len(phases) == 1 else f"{name}：{message}"
                         self._note_phase_problem("fail", f"{name}：{message}" if message else name)
@@ -258,6 +270,7 @@ class MapAutomationTaskBase(BaseBD2Task):
             # batch's summary show this line.
             if not first_why and "返回章节主页" in failed:
                 first_why = "做完后回不到章节主页"
+            self._why = first_why
             why = " ".join(first_why.split()).rstrip("。.；;")
             if len(why) > STATUS_WHY_CHARS:
                 why = why[: STATUS_WHY_CHARS - 1] + "…"
@@ -279,6 +292,16 @@ class MapAutomationTaskBase(BaseBD2Task):
         self.info_set("状态", f"{self.task_log_name}完成。")
         self.log_completion(f"{self.task_log_name}：所有已开启流程完成。")
         return True
+
+    @staticmethod
+    def _last_warning_since(since: float) -> str:
+        """The phase's last warning, e.g. 料理's 「三个技能组中都未…」."""
+        for _at, level, text in reversed(
+            problem_report.recent_lines(since, threading.get_ident())
+        ):
+            if level >= logging.WARNING:
+                return text.rstrip("。")
+        return ""
 
     def _return_home_after_phases(self, navigator) -> bool:
         """Home by the navigator, else by the generic back arrows and dialogs."""
@@ -400,6 +423,7 @@ class MapTradeTask(MapAutomationTaskBase):
                 "制作料理": True,
                 "料理清单": list(MAIN_COOKING_RECIPES),
                 "5星料理": [],
+                PRACTICE_COOKING_KEY: PRACTICE_COOKING_DEFAULT,
                 # Cooked last, from the game's 2026-11-19 update on.
                 EXTRA_COOKING_KEY: list(EXTRA_COOKING_RECIPES),
                 EXTRA_COOKING_OPTIONS_KEY: list(EXTRA_COOKING_RECIPES),
@@ -430,6 +454,10 @@ class MapTradeTask(MapAutomationTaskBase):
                 "制作料理": "购买后按优先级制作料理，全部选择 MAX；灰色料理跳过。",
                 "料理清单": "要制作的料理（全部选择 MAX）；取消勾选的不做。街头烤鸡肉串总在最后。",
                 "5星料理": "额外制作的白框五道料理，默认不选；街头烤鸡肉串始终最后制作。",
+                PRACTICE_COOKING_KEY: (
+                    "选中的料理一道都做不了时（还没学到食谱或材料不够），先做列表里第一道亮着的料理这么多份，"
+                    "攒料理技能经验；每份花 2 个天赋神药。0 为不做。"
+                ),
                 EXTRA_COOKING_KEY: "2026-11-19 改版后开始出售的料理，排在最后制作；取消勾选的不做。",
                 "买": (
                     "按每日08:00库存批次到跑商地点选的商人处砍价（梦幻广场的洛兹或第一章的无聊收集狂大叔，"
@@ -482,7 +510,8 @@ class MapTradeTask(MapAutomationTaskBase):
         self.default_config[SALE_TABLE_KEY] = table_for()
         self.config_type.update(
             {
-                "制作料理": {"sub_configs": {True: ["料理清单", "5星料理", EXTRA_COOKING_KEY]}},
+                "制作料理": {"sub_configs": {True: ["料理清单", "5星料理", EXTRA_COOKING_KEY, PRACTICE_COOKING_KEY]}},
+                PRACTICE_COOKING_KEY: {"min": 0, "max": 500, "step": 10},
                 TRADE_PLACE_KEY: {"type": "drop_down", "options": list(TRADE_PLACES)},
                 EXTRA_COOKING_KEY: {
                     "type": "multi_selection",
@@ -627,3 +656,21 @@ class MapTradeTask(MapAutomationTaskBase):
             return self._run_phases(navigator, phases, after_home=trader.left_shop)
         finally:
             trade_detail.publish(self, getattr(trader, "trade_detail", None))
+
+
+class TradeFavoritesTask(MapTradeTask):
+    """Star the goods by the local table, then trade (developer helper).
+
+    The 收藏重建周期 setting was taken out (Leo 2026-10-05); an account whose
+    shop has nothing starred buys nothing every day (bd2 session 2026-10-24
+    to 10-26: 「收藏中没有加入的商品」).  This runs the kept rebuild once:
+    every cartridge's stars are set by SHOP_UNFAVORITED_POINTS, then the
+    trade goes on as usual.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.name = "跑商（先重建收藏）"
+        self.description = "按本地收藏表把 31 张商品卡带的收藏点好，再照常跑商（开发用）。"
+        self.visible = False
+        self.default_config.update({"收藏重建周期": "每次"})

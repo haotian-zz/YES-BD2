@@ -79,7 +79,7 @@ BOTTOM_STRIP_RELATIVE_ROI = (0.0, 0.84, 1.0, 1.0)
 # beside it is the menu: 暂停 (title), 重新挑战, 点击继续 (繁中 「繼續」 alone),
 # the 技能过场动画 settings (繁中 「技能詮釋動畫」).
 PAUSE_MENU_TEXTS = (
-    "暂停", "暫停", "重新挑战", "重新挑戰", "点击继续", "點擊繼續",
+    "暂停", "暫停", "点击继续", "點擊繼續",
     "技能过场动画", "技能過場動畫", "技能诠释动画", "技能詮釋動畫",
 )
 PAUSE_MENU_TEXTS_ALONE = ("继续", "繼續")

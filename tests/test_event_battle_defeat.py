@@ -24,6 +24,7 @@ from src.tasks.EventBattleTask import (
     NORMAL_ONLY_KEY,
     PROGRESS_ROI,
     RESULT_BUTTONS_ROI,
+    UNKNOWN_END_TAPS,
     EventBattleTask,
 )
 
@@ -150,12 +151,25 @@ class DefeatScreenTest(unittest.TestCase):
             result = task._watch_auto_battle(5, CHALLENGE_MODE)
         return task, result
 
-    def test_unknown_screen_gets_one_blank_tap_then_fails_without_esc(self):
+    def test_unknown_screen_gets_three_blank_taps_then_fails_without_esc(self):
         # Leo 2026-10-14: 8 s, not 30; never end a battle half way.
-        task, result = self._unknown([BATTLE] + [{}] * 50)
+        task, result = self._unknown([BATTLE] + [{}] * 80)
         self.assertIsNone(result)
-        self.assertEqual([DEFEAT_BLANK_POINT], task.clicks)
+        self.assertEqual([DEFEAT_BLANK_POINT] * 3, task.clicks)
         self.assertIn("认不出的画面", task._why)
+
+    def test_picture_before_victory_is_tapped_until_the_result_shows(self):
+        # bd2 会话 2026-11-06: a first clear's costume picture (no text) stayed
+        # after one tap; the VICTORY page with 返回 came after more.
+        result_screen = {"buttons": ["返回"]}
+        task, result = self._unknown(
+            [BATTLE] + [{}] * 7 + [result_screen] * 2, leave=lambda: True
+        )
+        self.assertEqual(5, result)
+        # More than the one tap that failed before, never more than allowed.
+        self.assertGreaterEqual(len(task.clicks), 2)
+        self.assertLessEqual(len(task.clicks), UNKNOWN_END_TAPS)
+        self.assertEqual({DEFEAT_BLANK_POINT}, set(task.clicks))
 
     def test_battle_text_coming_back_keeps_watching(self):
         # A skill animation hid the battle text for a while: not an end.

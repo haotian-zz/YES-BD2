@@ -1073,7 +1073,9 @@ class SellFlowTest(unittest.TestCase):
         self.assertEqual(list(SALE_FULL_PAGE_OCR_LOOKS), looks)
         self.assertEqual([], match_calls)
         self.assertTrue(trader._last_sale_unavailable)
-        self.assertEqual("全画面OCR未识别到商品名", trader._last_sale_reason)
+        self.assertEqual(
+            "这家商店的出售列表里没有这个商品（游戏没列出来，卖不了）", trader._last_sale_reason
+        )
 
     def test_locate_sale_items_scales_left_roi_at_720p(self):
         frame = np.zeros((720, 1280, 3), dtype=np.uint8)
@@ -4095,8 +4097,14 @@ class TradeMerchantNavigationTest(unittest.TestCase):
         frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
         vision = SimpleNamespace(
             capture=lambda: frame,
+            # A list is read in turn, its last text from then on.
             ocr_text=lambda _frame, name, roi=None: (
-                self.ocr_reads.append((name, roi)) or texts.get(name, "")
+                self.ocr_reads.append((name, roi))
+                or (
+                    (texts[name].pop(0) if len(texts[name]) > 1 else texts[name][0])
+                    if isinstance(texts.get(name), list)
+                    else texts.get(name, "")
+                )
             ),
             click_ocr=lambda patterns, roi, after_sleep, name: (
                 self.ocr_clicks.append((tuple(patterns), roi, after_sleep, name))
@@ -5130,6 +5138,66 @@ class BuyPhaseAndClassifyTest(unittest.TestCase):
             [((969, 669), frame.shape, 0.3)] * 2 + [(1045 / 1920, 697 / 1080, 0.8)], clicks
         )
 
+    def test_no_favorites_toast_skips_the_buy_without_confirming(self):
+        from src.tasks.map_trade.phase_ledger import PhaseDeferred
+        from src.tasks.map_trade.trader_constants import BUY_NO_FAVORITES_TOAST_REGION
+
+        clicks = []
+        warnings = []
+        ocr_regions = []
+        frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+
+        def ocr_text(_frame, _name, relative_roi):
+            ocr_regions.append(relative_roi)
+            if relative_roi == BUY_NO_FAVORITES_TOAST_REGION:
+                return "收藏中没有加入的商品。"
+            return "100"
+
+        trader = object.__new__(Trader)
+        trader.task = SimpleNamespace(
+            operate_click=lambda *args, **_kwargs: clicks.append(args),
+            sleep=lambda *_args: None,
+            log_info=lambda *_args, **_kwargs: None,
+            log_warning=lambda message, **_kwargs: warnings.append(message),
+            info_set=lambda *_args: None,
+        )
+        trader.vision = SimpleNamespace(
+            capture=lambda: frame,
+            ocr_text=ocr_text,
+            simplify=lambda value: value,
+            click_client=lambda point, shape, after_sleep=0: clicks.append(point),
+        )
+        trader._wait_for_buy_all_favorites_state = lambda *_a: self.fail("pressed again")
+        trader._sold_out_after_buy = lambda: self.fail("confirmed at the fixed point")
+        trader.navigator = SimpleNamespace(
+            leave_shop_to_merchant=lambda: SimpleNamespace(success=True, message="")
+        )
+
+        result = trader.buy_all_favorites(located=((1435, 1005), frame))
+
+        self.assertIsInstance(result, PhaseDeferred)
+        self.assertTrue(result.success)
+        self.assertEqual([(1435, 1005)], clicks)
+        self.assertIn(BUY_NO_FAVORITES_TOAST_REGION, ocr_regions)
+        self.assertEqual(1, len(warnings))
+        self.assertIn("收藏", warnings[0])
+
+    def test_purchase_dialog_is_not_mistaken_for_the_no_favorites_toast(self):
+        trader = object.__new__(Trader)
+        trader.task = SimpleNamespace(
+            sleep=lambda *_args: None,
+            log_warning=lambda *_args, **_kwargs: None,
+            info_set=lambda *_args: None,
+        )
+        trader.vision = SimpleNamespace(
+            capture=lambda: np.zeros((1080, 1920, 3), dtype=np.uint8),
+            ocr_text=lambda *_args, **_kwargs: "一键购买全部收藏",
+            simplify=lambda value: value,
+        )
+
+        self.assertFalse(trader._wait_for_purchase_confirmation(timeout=0.0))
+        self.assertFalse(trader._no_favorites_seen)
+
     def test_buy_home_confirmation_needs_enough_cues_and_brightness(self):
         announcement_signals = []
         task = SimpleNamespace(
@@ -5723,7 +5791,11 @@ class BuyPhaseAndClassifyTest(unittest.TestCase):
         )
         navigator = Navigator(task, vision)
         navigator.ensure_small_minimap = lambda: True
-        navigator.classify = lambda: ScreenState.SHOP
+        # The shop until 关闭商店, then the merchant menu and the field.
+        screens = iter([ScreenState.SHOP])
+        navigator.classify = lambda: next(screens, ScreenState.SANDBOX)
+        trade_screens = iter([ScreenState.SHOP])
+        navigator.classify_trade = lambda: next(trade_screens, ScreenState.MERCHANT_DIALOG)
         navigator._wait_for_ocr_keywords = (
             lambda keywords, timeout, name, interval=0.5, relative_roi=None, quiet=False: (
                 actions.append(("ocr", keywords, timeout, name, interval, relative_roi)) or True
@@ -6268,6 +6340,63 @@ class PlainShopForSellingTest(unittest.TestCase):
         navigator._click_chapter_home_button = lambda: clicks.append(("home",))
         navigator._wait_for_cartridge_home = lambda **_k: True
         self.assertTrue(navigator._return_home_from_discount_shop().success)
+
+    def test_shop_still_up_after_close_shop_stops_before_home(self):
+        # Live 2026-10-25: the next back press and the home button's fixed
+        # point landed on the shop and opened its 金币 card.
+        from src.tasks.map_trade.navigator_constants import DISCOUNT_SHOP_CLOSE_POINT
+
+        clicks = []
+        navigator = self._navigator(clicks=clicks)
+        navigator._close_sale_dialog_before_return = lambda: True
+        navigator._click_shop_close_control = lambda **_k: clicks.append(("close",))
+        navigator._wait_for_ocr_keywords = lambda *_a, **_k: True
+        navigator.classify_trade = lambda: ScreenState.SHOP
+        navigator.classify = lambda: ScreenState.SHOP
+        navigator._click_chapter_home_button = lambda: clicks.append(("home",))
+        navigator._discount_close_dialog_shown = lambda: False
+        navigator._back_at_merchant_after_close = lambda: False
+        result = navigator._return_home_from_discount_shop()
+        # Answered 关闭商店 with the shop still up is not closed: the shop's
+        # back is pressed again, and the home button never.
+        self.assertFalse(result.success)
+        self.assertEqual([("close",), ("click", DISCOUNT_SHOP_CLOSE_POINT)], clicks[:2])
+        self.assertGreaterEqual(clicks.count(("close",)), 2)
+        self.assertNotIn(("home",), clicks)
+
+    def _home_button_missed(self, state):
+        clicks = []
+        navigator = self._navigator(clicks=clicks)
+        navigator.vision.match = lambda *_a, **_k: SimpleNamespace(
+            score=-1.0, pixel_score=-1.0, zncc_score=-1.0, center=(0, 0)
+        )
+        navigator.vision.passes = lambda *_a, **_k: False
+        navigator.classify = lambda: state
+        navigator._click_chapter_home_button()
+        return clicks
+
+    def test_home_button_fixed_point_is_not_pressed_over_the_shop(self):
+        from src.tasks.map_trade.navigator_constants import CHAPTER_HOME_POINT
+
+        self.assertEqual([], self._home_button_missed(ScreenState.SHOP))
+        self.assertEqual([("click", CHAPTER_HOME_POINT)], self._home_button_missed(ScreenState.SANDBOX))
+
+    def test_item_card_is_closed_before_return(self):
+        from src.tasks.map_trade.trader_constants import SALE_CLOSE_POINT
+
+        clicks = []
+        navigator = self._navigator(clicks=clicks)
+        reads = iter(["金币 X 拥有53,248,539个 用金子铸造的闪光硬币。", "购买 血骑士", "购买 血骑士"])
+        navigator.vision.ocr_text = lambda *_a, **_k: next(reads)
+        self.assertTrue(navigator._close_sale_dialog_before_return())
+        self.assertEqual([("click", SALE_CLOSE_POINT)], clicks)
+
+    def test_unknown_owned_text_is_not_pressed(self):
+        clicks = []
+        navigator = self._navigator(clicks=clicks)
+        navigator.vision.ocr_text = lambda *_a, **_k: "出售 拥有"
+        self.assertFalse(navigator._close_sale_dialog_before_return())
+        self.assertEqual([], clicks)
 
     def test_sell_phase_enters_without_bargaining(self):
         source = Path("src/tasks/map_trade/trader_sell.py").read_text(encoding="utf-8")

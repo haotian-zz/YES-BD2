@@ -333,6 +333,22 @@ class NavigatorTest(unittest.TestCase):
             )
         )
 
+    def _direct_teleport_navigator(self, modes):
+        clicks, infos = [], []
+        navigator = Navigator(
+            SimpleNamespace(info_set=lambda *_args: None, log_info=infos.append, sleep=lambda *_a: None),
+            SimpleNamespace(
+                click_client=lambda center, *_args, **_kwargs: clicks.append(center),
+                capture=lambda: np.zeros((4, 4, 3), dtype=np.uint8),
+            ),
+        )
+        navigator._wait_for_loading_screen = lambda _timeout: True
+        pages = iter(modes)
+        navigator._detect_map_page_mode = lambda _frame: SimpleNamespace(
+            mode=next(pages, MapPageMode.UNKNOWN)
+        )
+        return navigator, clicks, infos
+
     def test_sandbox_large_map_is_rejected_before_area_controls_are_scanned(self):
         frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
         vision = SimpleNamespace(
@@ -718,6 +734,46 @@ class NavigatorTest(unittest.TestCase):
 
         self.assertTrue(result.success)
         self.assertIn("艾琳", result.message)
+
+    def _restart_navigator(self, page_mode, calls):
+        card = CARD_BY_ID["Q_sp10"]
+        navigator = Navigator(
+            SimpleNamespace(log_info=lambda text: calls.append(("log", text))),
+            SimpleNamespace(capture=lambda: np.zeros((1080, 1920, 3), np.uint8)),
+        )
+        navigator._status = lambda *_args: None
+        navigator._detect_map_page_mode = lambda _frame: SimpleNamespace(mode=page_mode)
+        navigator._close_confirmed_map_page = lambda modes, **_k: (
+            calls.append(("close", tuple(modes)))
+            or NavigationResult(True, ScreenState.SANDBOX)
+        )
+        navigator.ensure_small_minimap = lambda: calls.append(("minimap",)) or True
+        navigator._click_sandbox_teleport_interaction = lambda *a, **k: (
+            calls.append(("hand",)) or False
+        )
+        navigator._travel_to_hunting_ground = lambda: "艾琳"
+        navigator.current_collection_target = lambda _card: card.targets[0].key
+        return card, navigator
+
+    def test_restart_from_the_field_closes_nothing(self):
+        calls = []
+        card, navigator = self._restart_navigator(MapPageMode.UNKNOWN, calls)
+
+        result = navigator.prepare_collection_main_area(card.card_id, via_hunting_ground=True)
+
+        self.assertTrue(result.success, result.message)
+        self.assertEqual([("minimap",), ("hand",)], calls)
+
+    def test_first_entry_does_not_look_for_a_teleport_page(self):
+        calls = []
+        card, navigator = self._restart_navigator(MapPageMode.DIRECT_TELEPORT, calls)
+        navigator._prepare_collection_main_area = lambda *_a, **_k: NavigationResult(
+            True, ScreenState.SANDBOX
+        )
+
+        navigator.prepare_collection_main_area(card.card_id)
+
+        self.assertEqual([("minimap",)], calls)
 
     def _circle_page_navigator(self, opens):
         """Hand always read; ``opens`` answers each wait for the 传送页."""
@@ -1207,6 +1263,7 @@ class NavigatorTest(unittest.TestCase):
         vision = SimpleNamespace(click_client=lambda *_args, **_kwargs: None)
         navigator = Navigator(task, vision)
         navigator.ensure_small_minimap = lambda: True
+        navigator._no_active_teleport_shown = lambda: False
         card = CARD_BY_ID["Q_sp1"]
         missing = self._area_context(
             card.targets[1].title,
@@ -1251,6 +1308,27 @@ class NavigatorTest(unittest.TestCase):
         result = navigator._click_collection_destination(card, card.targets[1], multiple)
         self.assertTrue(result.success)
         self.assertEqual([stronger], selected)
+
+    def test_map_without_an_activated_circle_is_closed_and_named(self):
+        # bd2 会话 2026-10-27: 第11章罗坦城门 「没有已激活的魔法阵。」; the map
+        # page stayed open and every way home found no HUD.
+        from src.tasks.map_trade.models import NO_ACTIVE_TELEPORT_NOTE
+
+        navigator = Navigator(
+            SimpleNamespace(info_set=lambda *_args: None),
+            SimpleNamespace(
+                capture=lambda: None,
+                ocr_text=lambda *_a, **_k: "移动魔法阵 战斗Ⅰ 罗坦城门 没有已激活的魔法阵。",
+            ),
+        )
+        closed = []
+        navigator._close_area_map = lambda context: closed.append(context)
+        card = CARD_BY_ID["Q_sp11"]
+        missing = self._area_context(card.targets[1].title, card.targets[1].key, teleports=())
+        result = navigator._click_collection_destination(card, card.targets[1], missing)
+        self.assertFalse(result.success)
+        self.assertIn(NO_ACTIVE_TELEPORT_NOTE, result.message)
+        self.assertEqual([missing], closed)
 
     def test_collection_destination_fails_when_arrival_map_does_not_match(self):
         card = CARD_BY_ID["Q_sp1"]
@@ -1797,6 +1875,38 @@ class NavigatorTest(unittest.TestCase):
             AREA_MAP_TELEPORT_BRIGHT_NEUTRAL_RATIO,
         )
         self.assertEqual((enabled,), navigator._teleport_map_teleports(frame))
+
+
+class ReturnHomeFromBattleTest(unittest.TestCase):
+    """bd2 session 2026-10-22: a field battle left the trade way home with
+    「没有已确认的安全返回路径」 three times in a row."""
+
+    def _navigator(self, leave_result, states):
+        from src.tasks.map_trade.navigator import Navigator
+
+        navigator = object.__new__(Navigator)
+        fled = []
+        navigator.task = SimpleNamespace(
+            leave_field_battle=lambda label: fled.append(label) or leave_result,
+            operate_click=lambda *_a, **_k: None,
+        )
+        navigator._discount_close_dialog_shown = lambda: False
+        navigator._cancel_auto_move_dialog = lambda: None
+        navigator._merchant_menu_shown = lambda: False
+        navigator._shop_state_at_once = lambda: None
+        screens = iter(states)
+        navigator.classify = lambda *_a, **_k: next(screens)
+        return navigator, fled
+
+    def test_battle_on_the_way_home_is_run_away_from(self):
+        navigator, fled = self._navigator("left", (ScreenState.UNKNOWN, ScreenState.HOME))
+        self.assertTrue(navigator._return_home_pass().success)
+        self.assertEqual(["跑商返回主页"], fled)
+
+    def test_a_known_screen_is_never_taken_for_a_battle(self):
+        navigator, fled = self._navigator("left", (ScreenState.HOME,))
+        self.assertTrue(navigator._return_home_pass().success)
+        self.assertEqual([], fled)
 
 
 class CollectionPageSeekTest(unittest.TestCase):

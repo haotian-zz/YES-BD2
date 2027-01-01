@@ -3259,8 +3259,20 @@ class CollectionRouteTest(unittest.TestCase):
     """User 2026-09-28: on the last map go backwards, otherwise start from
     the town; a failed move restarts via the hunting ground."""
 
-    def _run(self, here, *, fail_first_advance=False, card_id="Q_sp6"):
+    def _run(
+        self,
+        here,
+        *,
+        fail_first_advance=False,
+        card_id="Q_sp6",
+        fail_message="走不过去",
+        extra_card_id=None,
+        selected=None,
+        outcome=None,
+    ):
         card = CARD_BY_ID[card_id]
+        cards = (card,) if extra_card_id is None else (card, CARD_BY_ID[extra_card_id])
+        selected = [] if selected is None else selected
         events = []
         with tempfile.TemporaryDirectory() as temp_dir:
             progress = ProgressStore(
@@ -3279,11 +3291,12 @@ class CollectionRouteTest(unittest.TestCase):
                 events.append(("go", current.key, target.key))
                 if failed[0]:
                     failed[0] = False
-                    return NavigationResult(False, ScreenState.SANDBOX, "走不过去")
+                    return NavigationResult(False, ScreenState.SANDBOX, fail_message)
                 return NavigationResult(True, ScreenState.SANDBOX)
 
             navigator = SimpleNamespace(
-                select_collection_card=lambda card_id, **_k: CollectionCardSelectionResult(
+                select_collection_card=lambda card_id, **_k: selected.append(card_id)
+                or CollectionCardSelectionResult(
                     CollectionCardSelectionOutcome.ENTERED,
                     NavigationResult(True, ScreenState.SANDBOX),
                 ),
@@ -3299,6 +3312,7 @@ class CollectionRouteTest(unittest.TestCase):
                 inspect_collection_card_completion=lambda _card_id: NavigationResult(
                     True, ScreenState.CARD_MENU
                 ),
+                return_home=lambda: NavigationResult(True, ScreenState.HOME),
             )
             collector = Collector(task, object(), navigator, progress)
             collector._absorb_used_up = lambda **_kwargs: None
@@ -3312,8 +3326,10 @@ class CollectionRouteTest(unittest.TestCase):
             collector._use_actions = use_actions
             # 压制 goes first on its own (Leo 2026-12-05); not what this test is about.
             collector._suppress_first = lambda *_a, **_k: SkillExecutionResult(True)
-            with patch("src.tasks.map_trade.collector.COLLECTABLE_CARDS", (card,)):
-                collector.run()
+            with patch("src.tasks.map_trade.collector.COLLECTABLE_CARDS", cards):
+                result = collector.run()
+        if outcome is not None:
+            outcome.append(result)
         return events
 
     def test_on_the_last_map_the_route_goes_backwards(self):
@@ -3366,3 +3382,35 @@ class CollectionRouteTest(unittest.TestCase):
             ["main_area", "battle_area_1", "battle_area_2"],
             [event[1] for event in events if event[0] == "collect"],
         )
+
+    def test_a_map_never_activated_skips_the_card_without_a_restart(self):
+        # bd2 会话 2026-10-27: 第11～13章 「没有已激活的魔法阵」 each time.
+        from src.tasks.map_trade.models import NO_ACTIVE_TELEPORT_NOTE
+
+        events = self._run(
+            "main_area",
+            fail_first_advance=True,
+            fail_message=f"罗坦城门{NO_ACTIVE_TELEPORT_NOTE}",
+        )
+        # No restart, and no second pass either.
+        self.assertEqual([("collect", "main_area"), ("go", "main_area", "battle_area_1")], events)
+
+    def test_a_full_consumables_bag_stops_the_run(self):
+        # bd2 session 2026-11-18: 「消耗品背包需有空位」 on the way to each
+        # battle area; 第8、9、10章 were skipped one after another.
+        from src.tasks.map_trade.navigator_constants import CONSUMABLE_BAG_FULL_MESSAGE
+
+        selected, outcome = [], []
+        events = self._run(
+            "main_area",
+            fail_first_advance=True,
+            fail_message=f"传送到贫民区后未确认剧情箱庭：{CONSUMABLE_BAG_FULL_MESSAGE}",
+            extra_card_id="Q_sp7",
+            selected=selected,
+            outcome=outcome,
+        )
+        # No restart via the hunting ground (a battle area too), no next card.
+        self.assertEqual([("collect", "main_area"), ("go", "main_area", "battle_area_1")], events)
+        self.assertEqual(["Q_sp6"], selected)
+        self.assertFalse(outcome[0].success)
+        self.assertIn(CONSUMABLE_BAG_FULL_MESSAGE, outcome[0].message)

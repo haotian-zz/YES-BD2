@@ -922,6 +922,7 @@ class PVPTaskHelperTest(unittest.TestCase):
         task = object.__new__(PVPTask)
         # The F / P shortcut fallback is not sent here (game not in front).
         task.tap_key = lambda *_args, **_kwargs: False
+        task.leave_field_battle = lambda *_args, **_kwargs: "none"
         task.log_info = lambda *_args, **_kwargs: None
         calls = []
         home_results = iter((True, False, False))  # the last: the key fallback
@@ -2837,6 +2838,81 @@ class PVPTaskHelperTest(unittest.TestCase):
             task.log_warning.assert_called_once()
 
         self.assertEqual([(True, True, True)] * 2, operates)
+
+    def _start_with_switch(self, switch_results, short=False):
+        task = object.__new__(PVPTask)
+        task.config = {}
+        task.info_set = lambda *_args, **_kwargs: None
+        task.log_info = lambda *_args, **_kwargs: None
+        task._stage_move_mode = lambda: "click"
+        task._ensure_background_mode = lambda: False
+        task._click_pvp_stage_once = lambda _timeout: True
+        task._wait_for_ocr_patterns = lambda *_args, **_kwargs: (True, "自动战斗")
+        opened = []
+        task._open_auto_battle_menu = lambda: opened.append(1) or True
+        results = iter(switch_results)
+
+        def ensure():
+            task._free_cocktails_short = short
+            return next(results)
+
+        task._ensure_free_ap_enabled = ensure
+        closed = []
+        task._close_auto_battle_dialogs = lambda: closed.append(1)
+        task._save_flow_diagnostic = lambda *_args, **_kwargs: None
+        task._ensure_multiplier = lambda _multiplier: True
+        task._select_battle_count = lambda _multiplier: True
+        task._press_battle_start = lambda _multiplier: "started"
+        return PVPTask._start_auto_battle(task, 40), len(opened), len(closed)
+
+    def test_free_switch_not_taking_reopens_the_menu_once(self):
+        # bd2 会话 2026-10-22: two presses did nothing, a rerun took one.
+        self.assertEqual(("started", 2, 1), self._start_with_switch([False, True]))
+        self.assertEqual(("failed", 2, 2), self._start_with_switch([False, False]))
+
+    def test_a_menu_that_never_opens_after_the_season_ended_is_season_ended(self):
+        # bd2 session 2026-11-01: header 「结束 · 未进入名次」, 自动战斗 dead.
+        task = object.__new__(PVPTask)
+        task.config = {}
+        task.info_set = lambda *_args, **_kwargs: None
+        task.log_info = lambda *_args, **_kwargs: None
+        task._stage_move_mode = lambda: "click"
+        task._click_pvp_stage_once = lambda _timeout: True
+        header = ["结束 未进入名次 胜利分 1600"]
+
+        def ocr(patterns, *_args, **kwargs):
+            if kwargs.get("name") == "PVP 赛季状态":
+                return bool(header) and "结束" in header[0], header[0] if header else ""
+            return True, "自动战斗"
+
+        task._wait_for_ocr_patterns = ocr
+        task._open_auto_battle_menu = lambda: False
+        self.assertEqual("season_ended", PVPTask._start_auto_battle(task, 40))
+        header[0] = "第3赛季 未进入名次 胜利分 1600"
+        self.assertEqual("failed", PVPTask._start_auto_battle(task, 40))
+
+    def _walk_with_stage_gone(self, loaded):
+        task = object.__new__(PVPTask)
+        task.info_set = lambda *_args, **_kwargs: None
+        task.log_info = lambda *_args, **_kwargs: None
+        task.sleep = lambda _seconds: None
+        task._pre_battle_visible = lambda: False
+        task._stage_in_view = lambda *_a: None
+        task._press_stage_reset = lambda _why: False  # 定位修正 found nothing
+        waits = []
+        task._wait_for_ocr_patterns = lambda *_args, **kwargs: waits.append(kwargs["timeout"]) or (loaded, "")
+        return PVPTask._walk_onto_stage(task), waits
+
+    def test_stage_gone_waits_for_the_pre_battle_loading(self):
+        # live 2026-10-23: the walk reached the stage, the loading frame hid it
+        # and the walk gave up 1 s before 阵形设置 showed.
+        from src.tasks.PVPTask import PVP_STAGE_LOADING_SECONDS
+
+        self.assertEqual((True, [PVP_STAGE_LOADING_SECONDS]), self._walk_with_stage_gone(True))
+        self.assertEqual((False, [PVP_STAGE_LOADING_SECONDS]), self._walk_with_stage_gone(False))
+
+    def test_no_free_cocktail_is_not_retried(self):
+        self.assertEqual(("free_empty", 1, 1), self._start_with_switch([False], short=True))
 
     def test_start_auto_battle_clicks_start_without_start_ocr_gate(self):
         task = object.__new__(PVPTask)

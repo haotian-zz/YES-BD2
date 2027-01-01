@@ -182,6 +182,9 @@ MOVE_KEY_CODES = (0x57, 0x41, 0x53, 0x44, 0x25, 0x26, 0x27, 0x28)
 # P on 主页 opens the 游戏卡珍藏集 instead, which H cannot leave (live 4K
 # 2026-10-11), so P is never sent while 主页 shows.
 HOME_KEY = "H"
+# Every third blank-spot click in a row (no gap over the limit) is Esc instead.
+HOME_ANNOUNCEMENT_ESC_EVERY = 3
+HOME_ANNOUNCEMENT_STREAK_GAP_SECONDS = 15.0
 RECENT_CARTRIDGE_KEY = "F"
 # _recent_cartridge_guard: a 镜中之战 重复战斗 runs; the recent card is not pressed.
 RECENT_CARTRIDGE_BUSY = "running"
@@ -2467,16 +2470,18 @@ class BaseBD2Task(BaseTask):
     # 每周偷窃 walks the same maps and runs away too (Leo 2026-12-22, #169).
     FIELD_BATTLE_ESCAPE = False
 
-    def leave_field_battle(self, label: str, boxes=None) -> str:
+    def leave_field_battle(self, label: str, boxes=None, *, allowed: bool = False) -> str:
         """A field battle on screen (src/utils/field_battle): run away from
         it, or press 「离开」 (lost: 「返回」) on its result.  "none" (no battle here, or a task
         that never runs away), "left" (back on the field) or why it could not
-        be left.
+        be left.  ``allowed`` runs away for a task without
+        FIELD_BATTLE_ESCAPE, at a point it decided to (主线推图 after its
+        last lost battle).
 
         Leo 2026-10-22 「判定進戰鬥 就直接按esc 1秒按一下 最多按4下 看到有逃跑就
         不按」 (with auto battle on, the first Esc ends it, the next opens the
         menu)."""
-        if not getattr(self, "FIELD_BATTLE_ESCAPE", False):
+        if not (allowed or getattr(self, "FIELD_BATTLE_ESCAPE", False)):
             return "none"
         # Set when the battle had already ended (its result's 「离开」 was
         # pressed): nothing was run from, the monster is gone.
@@ -3369,7 +3374,21 @@ class BaseBD2Task(BaseTask):
         )
         if now - last_click_at < 1.0:
             return True
+        streak = getattr(self, "_home_announcement_clear_streak", 0)
+        if now - last_click_at > HOME_ANNOUNCEMENT_STREAK_GAP_SECONDS:
+            streak = 0
         self._last_home_announcement_clear_at = now
+        self._home_announcement_clear_streak = streak + 1
+        if self._home_announcement_clear_streak % HOME_ANNOUNCEMENT_ESC_EVERY == 0:
+            # Live 2026-10-24: a page opened from 主页 (通行证) dims the home
+            # behind it the same way; the blank spot does nothing there and
+            # recovery clicked it for a minute.  Esc closes such a page as
+            # well as an announcement.
+            self.log_info(
+                f"{context}：点清理位置 {streak} 次主页还是暗的，改按 Esc。"
+            )
+            self.tap_escape(after_sleep=1.0)
+            return True
 
         clear_x, clear_y = HOME_ANNOUNCEMENT_CLEAR_RELATIVE_POINT
         self.info_set(
@@ -3569,6 +3588,14 @@ class BaseBD2Task(BaseTask):
                     return False
         for press in (1, 2):
             if press > 1 and home_now():
+                break
+            # A field battle over the field (a monster beside the spawn
+            # point, bd2 session 2026-10-22 跑图): P does nothing there and
+            # the battle went on under two presses.  Run away first.
+            leave = getattr(self, "leave_field_battle", None)
+            left = leave("切换卡带") if callable(leave) else "none"
+            if left not in ("none", "left"):
+                self.log_warning(f"切换卡带：撞到怪进了战斗，{left}。")
                 break
             if close_popup is not None and close_popup():
                 self.log_info("进卡带后有弹窗挡住，已先关掉再按快捷键。")

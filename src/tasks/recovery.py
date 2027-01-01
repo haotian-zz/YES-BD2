@@ -31,7 +31,12 @@ from src.utils import field_battle, home_confirmation, known_popups, special_pag
 from src.utils.game_text import to_tool_text
 from src.utils.press_confirm import wait_for
 from src.utils.home_confirmation import HOME_LEFT_COLUMN_REQUIRED_HITS
-from src.utils.ocr_utils import normalize_ocr_text
+from src.utils.ocr_utils import fuzzy_substring_match, normalize_ocr_text
+from src.utils.square_hud import (
+    SQUARE_HOME_RELATIVE_POINT,
+    SQUARE_PARTY_OCR_RELATIVE_ROI,
+    square_party_label_read,
+)
 from src.utils.wait_limits import LOADING_MAX_SECONDS
 
 # Room for the Esc steps after the back arrow and H, plus the top-right
@@ -47,6 +52,8 @@ BACK_HOME_WAIT_SECONDS = 4.5
 # Mean grey difference (on a 1/8 thumbnail) that counts as a new screen.
 FRAME_CHANGE_MIN_DIFF = 8.0
 BACK_BUTTON_POINT = (150 / REFERENCE_WIDTH, 50 / REFERENCE_HEIGHT)
+# Home presses in the square before falling back to back/H/Esc.
+SQUARE_HOME_PRESSES_MAX = 2
 # In a field (广场, 箱庭) the top-left spot holds the channel button
 # 「Ch.137」 instead of a back arrow: a press there opens 选择频道 (player
 # v0.2.29 2026-11-03, square buttons hidden after the goddess wish: back
@@ -151,6 +158,11 @@ TAP_RESULT_POINT = (1282, 410)
 FIGHT_PAUSE_PRESSES_MAX = 2
 # The game went back to its title screen (08:00 reset, disconnect, restart):
 # src/utils/title_screen.py, also with TOUCH TO START hidden (YES-BD2 #75).
+# The login-time game-data download prompt (下载 185 MB, 取消/下载) is part of
+# login: recovery pressed its 取消 and the prompt came back (bd2 session
+# 2026-10-22, 每日跑商 started on it).  Auto-login presses 下载 instead.
+LOGIN_DOWNLOAD_TEXTS = ("下载容量", "将下载游戏所需数据")
+
 # The game's 使用条款 dialog (src/utils/terms_dialog.py): nothing is pressed
 # there, Esc least of all (it closes the game at once, live 4K 桌面分身
 # 2026-12-06).  The player agrees; the auto-login then goes on.
@@ -159,22 +171,31 @@ TERMS_WHY = (
     "游戏停在「同意《棕色尘埃2》使用条款」的画面，这要你本人同意；"
     "工具不会替你按，也不会按 Esc（在这个画面按 Esc 游戏会直接关掉）"
 )
+# The 确认年龄 dialog (birth date): the player's own, nothing typed or pressed.
+AGE_WHY = "游戏停在「确认年龄」的画面（填出生年月日），这要你本人填；工具不会替你填，也不会按确认"
 
 
 def _handle_dialog(task, vision: Vision) -> str:
     """Close one known dialog: "dismissed", "quit" (the game's quit dialog,
-    cancelled), "terms" (the 使用条款 dialog, nothing pressed), "title"
-    (title screen), "battle" (a field battle being fought) or "none"."""
+    cancelled), "terms" / "age" (the 使用条款 / 确认年龄 dialog, nothing
+    pressed), "title"
+    (title screen or its data download prompt), "battle" (a field battle
+    being fought) or "none"."""
 
     frame = task.capture_frame()
     height, width = frame.shape[:2]
     boxes = vision.ocr_boxes(frame, "恢复主页弹窗")
+    if terms_dialog.age_shown(boxes):
+        return "age"
     if terms_dialog.shown(boxes):
         return "terms"
     # A server notice (「与服务器断开连接。重新开始游戏(-6)」) over the title:
     # its 确认 first.  Handed to the auto-login as "title", nobody pressed it
     # and the run waited 36 minutes (Leo's 4K 桌面分身 log 2026-12-10 18:18).
     if title_screen.shown(boxes, frame.shape) and known_popups.server_error(boxes) is None:
+        return "title"
+    text = "".join(normalize_ocr_text(getattr(box, "name", "")) for box in boxes)
+    if any(words in text for words in LOGIN_DOWNLOAD_TEXTS):
         return "title"
     if getattr(task, "FIELD_BATTLE_ESCAPE", False) and field_battle.battle_shown(boxes):
         # Back, H and Esc do nothing in a battle; Esc even ends the auto
@@ -183,6 +204,10 @@ def _handle_dialog(task, vision: Vision) -> str:
         # or run-away dialog open is the same battle (player summary
         # v0.4.19 2026-11-27): run away, never 点击继续 back into it.
         return "battle"
+    if field_battle.pause_menu(boxes):
+        # Its settings rows hold a 「关闭」 option, not a close button: pressing
+        # it changed the player's settings (bd2 session 2026-10-22).
+        return "none"
     if _leave_special_page(task, vision, frame, boxes):
         return "dismissed"
     press = known_popups.pick(boxes, allow_cancel=True)
@@ -685,6 +710,15 @@ def _leave_fishing(task, vision, keys: list | None = None) -> bool:
     return True
 
 
+def _square_shown(navigator, frame) -> bool:
+    ocr_text = getattr(navigator.vision, "ocr_text", None)
+    if not callable(ocr_text) or not isinstance(frame, np.ndarray) or frame.ndim != 3:
+        return False
+    return square_party_label_read(
+        ocr_text(frame, "广场创建队伍", relative_roi=SQUARE_PARTY_OCR_RELATIVE_ROI)
+    )
+
+
 def field_shown(task) -> bool:
     """The field (箱庭) is on screen now: templates only, no OCR, so the
     auto-login can look on every clearing round (see in_game_page)."""
@@ -855,6 +889,7 @@ def _recover_to_home(task, attempts: int) -> bool:
     back_moved = 0
     escape_presses = 0
     escape_stopped = False
+    square_presses = 0
     real_back_pressed = False
     house_presses = 0
     house_blind_pressed = False
@@ -924,16 +959,25 @@ def _recover_to_home(task, attempts: int) -> bool:
                     break  # the shop has no other way out (see below)
                 task.log_info("恢复主页：跑商自己的返回按了没反应，画面没变，改按 H 和 Esc。")
             continue
+        # Back, H and Esc do nothing in a story talk (bd2 session
+        # 2026-11-01: 角色卡3's three-minute opening outlasted every attempt).
+        skip_talk = getattr(navigator, "_skip_story_talk", None)
+        if callable(skip_talk) and skip_talk(vision.capture()):
+            task.log_info("恢复主页：画面在放剧情对话，按跳过。")
+            continue
         outcome = _handle_dialog(task, vision)
-        if outcome == "terms":
+        if outcome in ("terms", "age"):
             # Like the title screen: the login goes on once the player has
-            # agreed, and a waiting 一键日常 then carries on from here.
+            # agreed (or filled in the birth date), and a waiting 一键日常
+            # then carries on from here.
+            why = AGE_WHY if outcome == "age" else TERMS_WHY
+            done = "填好后" if outcome == "age" else "同意后"
             task._recovery_saw_title = True
             rearmed = _rearm_auto_login(task)
-            task._recovery_why = TERMS_WHY
+            task._recovery_why = why
             task.log_warning(
-                f"恢复主页：{TERMS_WHY}。"
-                + ("同意后自动登录会接着登录。" if rearmed else "同意后请手动登录。"),
+                f"恢复主页：{why}。"
+                + (f"{done}自动登录会接着登录。" if rearmed else f"{done}请手动登录。"),
                 notify=True,
             )
             _keep_failure_picture(task, navigator)
@@ -1014,6 +1058,16 @@ def _recover_to_home(task, attempts: int) -> bool:
                 return False
         else:
             black_waits = 0
+        if square_presses < SQUARE_HOME_PRESSES_MAX and _square_shown(navigator, frame):
+            # The square's top-left is its channel button (Ch.163): the back
+            # press opened 选择频道, 取消 closed it, round and round (bd2
+            # session 2026-11-01, 广场女神像).  Its home button is top right.
+            square_presses += 1
+            task.log_info("恢复主页：画面是梦幻广场，点右上角主页。")
+            task.operate_click(*SQUARE_HOME_RELATIVE_POINT, after_sleep=0.5)  # 不用确认：下面 _wait_after_back 看有没有回主页
+            if _wait_after_back(task, navigator, frame):
+                return True
+            continue
         # One unclassified frame may just be an animation over the home
         # screen; the back arrow on home would open the field map instead.
         # After our own back press the settle is already covered below.

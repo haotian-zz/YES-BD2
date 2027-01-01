@@ -58,11 +58,13 @@ class EndCloneTest(unittest.TestCase):
 
         psutil = types.SimpleNamespace(
             process_iter=lambda _attrs=None: [_Viewer(steps)],
+            Process=lambda _pid: _Viewer(steps),
             NoSuchProcess=type("NoSuchProcess", (Exception,), {}),
         )
         with (
             mock.patch.dict(sys.modules, {"psutil": psutil}),
             mock.patch.object(clone_desktop, "child_session_id", return_value=CHILD),
+            mock.patch.object(clone_desktop, "pids_named", return_value=[4242]),
             mock.patch.object(clone_desktop, "in_clone", return_value=False),
             mock.patch.object(clone_desktop, "clone_open", side_effect=clone_open),
             mock.patch.object(clone_desktop.subprocess, "run", side_effect=run),
@@ -92,7 +94,7 @@ class EndCloneTest(unittest.TestCase):
             side_effect=lambda pid: order.append(("icons", pid)) or 1,
         ):
             _ended, _waited, steps = self._end(1.0)
-        self.assertEqual(order, [("icons", 4321)])
+        self.assertEqual(order, [("icons", 4242)])
         self.assertEqual(steps[1], "viewer closed")
 
     def test_a_clone_that_never_signs_out_is_given_up_at_the_cap(self):

@@ -1571,6 +1571,11 @@ class TradeNavigationMixin:
                     return
             if attempt < SHOP_CLOSE_CLICK_RETRIES:
                 self.task.sleep(SHOP_CLOSE_CLICK_INTERVAL)
+        if self.classify() == ScreenState.SHOP:
+            # Live 2026-10-25: the shop was still open and the fixed point is
+            # its 金币 counter; the 金币 card it opened held the return up.
+            self._status("箱庭主页按钮", "模板未命中，画面还是商店，不点标定相对点")
+            return
         self._status("箱庭主页按钮", "模板未命中，回退到标定相对点(1797,63)")
         self.task.operate_click(*CHAPTER_HOME_POINT, after_sleep=after_sleep)
 
@@ -1706,6 +1711,13 @@ class TradeNavigationMixin:
                 # A 自动移动 dialog over the map hides it from classify (YES-BD2 #24).
                 cancel_auto_move()
             state = self.classify()
+            if state == ScreenState.UNKNOWN:
+                # A field battle (a monster beside the spawn point) has no way
+                # home of its own: run away, then go on from the field (bd2
+                # session 2026-10-22, 循环砍价 and 跑图 stopped in one).
+                leave = getattr(self.task, "leave_field_battle", None)
+                if callable(leave) and leave("跑商返回主页") == "left":
+                    state = self.classify()
             # The merchant menu can classify as SHOP (its 商店 bubble) or as
             # UNKNOWN (live 2026-09-27, a failed sell left it open).
             if state in {ScreenState.SHOP, ScreenState.UNKNOWN} and self._merchant_menu_shown():
@@ -1895,7 +1907,10 @@ class TradeNavigationMixin:
             quiet=True,
         ):
             self.task.operate_click(*DISCOUNT_SHOP_CLOSE_POINT, after_sleep=0.8)
-            return True
+            # Live 2026-10-25: the shop was still up after 关闭商店, and the
+            # next back press and the home button landed on it.  Closed only
+            # once the merchant menu (or the field) is back; else the press
+            # loop looks again.
         return self._back_at_merchant_after_close()
 
     def _back_at_merchant_after_close(self) -> bool:
@@ -2056,12 +2071,14 @@ class TradeNavigationMixin:
         text = read_dialog()
         if "拥有" not in text and "可购买" not in text:
             return True
-        if not (
-            SALE_OWNED_PATTERN.search(text)
-            and SALE_AVAILABLE_PATTERN.search(text)
-            and "出售" in text
-        ):
+        sale = SALE_AVAILABLE_PATTERN.search(text) and "出售" in text
+        # An item card (live 2026-10-25: 「金币 拥有53,248,539个」 from a press
+        # on the shop's gold counter) has the same frame and ✕.
+        item_card = "可购买" not in text and "出售" not in text
+        if not (SALE_OWNED_PATTERN.search(text) and (sale or item_card)):
             return False
+        if item_card:
+            self.task.log_info("跑商：返回前有物品说明框开着，点 ✕ 关掉。")
         self.task.operate_click(*SALE_CLOSE_POINT, after_sleep=0.5)
         end_at = monotonic() + SALE_DIALOG_TIMEOUT
         stable_hits = 0

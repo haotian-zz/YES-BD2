@@ -62,7 +62,7 @@ class PickLockedCaveTest(unittest.TestCase):
     def tearDown(self):
         sqh.radio_chosen = self._radio
 
-    def test_issue_125_locked_dark_cave_given_up_without_redo(self):
+    def test_issue_125_locked_dark_cave_passed_over_for_the_next_least(self):
         for rows, text, traditional in (
             (SCROLLED_CN, LOCK_CN, False),
             (SCROLLED_TW, LOCK_TW, True),
@@ -74,11 +74,22 @@ class PickLockedCaveTest(unittest.TestCase):
                 )
                 self.flow = flow
                 flow._settle_cave_difficulty = "极难"
-                why = flow._settle_pick_cave("快速狩猎·圣石洞穴")
-                self.assertEqual(player_fix.mark("关卡未解锁，材料未消耗，请至设置页修改关卡"), why)
-                self.assertEqual(why, flow._settle_cave_skip)
+                # Fork (bd2 会话 2026-12-05): the next least held open cave.
+                self.assertIsNone(flow._settle_pick_cave("快速狩猎·圣石洞穴"))
+                self.assertFalse(getattr(flow, "_settle_cave_skip", ""))
                 self.assertTrue(any("暗属性洞穴极难还没解锁" in line for line in flow.logs), flow.logs)
-                self.assertEqual([], flow.clicks)
+                self.assertEqual("光", flow.chosen)
+
+    def test_every_cave_on_the_list_locked_is_skipped(self):
+        rows = SCROLLED_CN
+        for y in (405, 505):  # beside 光明 and 黑暗
+            rows = with_lock(rows, LOCK_CN, y)
+        flow = LockedFlow([rows], "最少", "暗", counts=DARK_LEAST)
+        self.flow = flow
+        why = flow._settle_pick_cave("快速狩猎·圣石洞穴")
+        self.assertEqual("关卡未解锁，材料未消耗，请至设定页修改关卡", why)
+        self.assertEqual(why, flow._settle_cave_skip)
+        self.assertEqual([], flow.clicks)
 
     def test_unlocked_cave_still_chosen_as_before(self):
         flow = LockedFlow([with_lock(SCROLLED_CN, LOCK_CN, 505)], "光", "暗")
@@ -122,7 +133,8 @@ class SetupStopsBeforeGreyConfirmTest(unittest.TestCase):
 
             def press_and_confirm(self, label, press, confirmed, **_):
                 self.pressed.append(label)
-                return label.endswith("打开☰设置")
+                # Every lower 难度 tab "taken" (lit_tab is faked below).
+                return label.endswith("打开☰设置") or "：选" in label
 
             def _settle_pick_cave(self, label):
                 self._settle_cave_skip = sqh.CAVE_LOCKED_NOTE

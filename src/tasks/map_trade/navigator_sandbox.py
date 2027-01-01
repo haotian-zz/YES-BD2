@@ -29,6 +29,8 @@ from src.tasks.map_trade.models import (
     CARD_BY_ID,
     CIRCLE_EXIT_WALKS,
     EVENT_WALK_EDGES,
+    NO_ACTIVE_TELEPORT_NOTE,
+    NO_ACTIVE_TELEPORT_TEXT,
     NPC_TRIP_IS_TOWN_CARD_IDS,
     RESTART_NAV_ENTRIES,
     RESUMING_WALK_CARD_IDS,
@@ -73,6 +75,7 @@ from src.tasks.map_trade.navigator_constants import (
     BATTLE_RESULT_LEAVE_TEXT,
     EXIT_PICKER_BATTLE,
     EXIT_PICKER_SAFE,
+    CONSUMABLE_BAG_FULL_MESSAGE,
     FIRST_CARD_PAID_DIALOG_MESSAGE,
     AREA_MAP_TELEPORT_BRIGHT_MAXIMUM_SPREAD,
     AREA_MAP_TELEPORT_BRIGHT_MINIMUM_GRAY,
@@ -347,6 +350,11 @@ TELEPORT_START_GRACE_SECONDS = STUCK_SECONDS
 TELEPORT_LOADING_AFTER_PAGE_SECONDS = 5.0
 # What reopens a circle's 传送页 that did not open after its hand.
 CIRCLE_PAGE_AGAIN = ("hand", "key")
+
+# Every way to a circle failed (no circle near, none on the area map, the ≡
+# menu without 狩猎场/艾琳): the same map fails the same way again.
+NO_WAY_TO_TOWN_NOTE = "小地图导航也没能去狩猎场或艾琳"
+
 
 class _MinimapStill:
     """Whether the minimap has stayed put for MINIMAP_STILL_LOOKS looks in a
@@ -1078,6 +1086,12 @@ class SandboxNavigationMixin:
                     return handled
                 if handled:
                     continue
+            elif (
+                handle_intermediate
+                and last_state == ScreenState.LOADING
+                and self._skip_story_talk(frame)
+            ):
+                continue
             if interval > 0:
                 self.task.sleep(interval)
         return NavigationResult(False, last_state, failure_message)
@@ -1163,9 +1177,8 @@ class SandboxNavigationMixin:
             frame = self.vision.capture()
             # The black loading screen needs none of the home/field checks
             # (~0.6 s a read; Leo 2026-10-01: 換圖速度).
-            last_state = (
-                ScreenState.LOADING if self._loading_black(frame) else self.classify(frame)
-            )
+            black = self._loading_black(frame)
+            last_state = ScreenState.LOADING if black else self.classify(frame)
             self._status("导航状态", last_state.value)
             if last_state == ScreenState.SANDBOX:
                 hits += 1
@@ -1203,6 +1216,10 @@ class SandboxNavigationMixin:
                             self._opening_story_left = False
                             end_at = min(max(end_at, monotonic() + stall), walk_cap)
                         continue
+                elif handle_intermediate and not black and self._skip_story_talk(frame):
+                    # A story talk over a dark room reads as loading (bd2
+                    # session 2026-11-01, 角色卡3).
+                    continue
             if interval > 0:
                 self.task.sleep(interval)
         return last_state, frame
@@ -1234,8 +1251,13 @@ class SandboxNavigationMixin:
             )
             # No 派遣 look on the map run's cards (Leo 12-06 「派遣已經不用管了」):
             # an F next to an NPC opens his 天赋技能 panel (4K live 2026-12-06).
-            # A dialog that may spend something stops here, not retried.
-            if result.success or attempt or result.message == FIRST_CARD_PAID_DIALOG_MESSAGE:
+            # A dialog that may spend something stops here, not retried; so
+            # does a full consumables bag (the next try meets it again).
+            if (
+                result.success
+                or attempt
+                or result.message in (FIRST_CARD_PAID_DIALOG_MESSAGE, CONSUMABLE_BAG_FULL_MESSAGE)
+            ):
                 return result
             remaining = min(wait_seconds, max(0.0, deadline - monotonic()))
             if remaining <= 0.0:
@@ -3767,6 +3789,14 @@ class SandboxNavigationMixin:
                 (f"传送前地图名不符：expected={target.title}, actual={context.raw_text or '-'}"),
             )
         teleport = self._select_map_teleport(context.teleports)
+        if teleport is None and self._no_active_teleport_shown():
+            # The page says no circle of this map is activated yet: closed
+            # here, the HUD stays hidden under the map, and the way home
+            # after this found no ≡ / C·H·M·Q (bd2 会话 2026-10-27, 第11～14章).
+            self._close_area_map(context)
+            return NavigationResult(
+                False, ScreenState.SANDBOX, f"{target.title}{NO_ACTIVE_TELEPORT_NOTE}"
+            )
         if teleport is None:
             context = self._recheck_teleport_circles(target, context)
             teleport = self._select_map_teleport(context.teleports)
@@ -4118,7 +4148,7 @@ class SandboxNavigationMixin:
             why = getattr(self, "_nav_failure", "")
             tried = (
                 f"{opened.message}；走去地图传送门失败（{walked.message}）；"
-                "小地图导航也没能去狩猎场或艾琳"
+                f"{NO_WAY_TO_TOWN_NOTE}"
             )
             if why.startswith(STORY_NOT_CLEARED):
                 # What the player can do comes first (Leo 2026-12-11).
@@ -5221,6 +5251,29 @@ class SandboxNavigationMixin:
         if callable(log):
             log(text)
 
+    def _close_leftover_teleport_page(self) -> None:
+        """A teleport page still open hides the HUD every way home needs.
+
+        bd2 会话 2026-11-10 第10章: both presses on 官邸地下 were lost, so
+        移动魔法阵 stayed up through the arrival wait, and the hand, the
+        area map and the ≡ menu all failed under it (also 2026-11-02,
+        卢戈森林深处).  Closed first; a field is left alone.
+        """
+        try:
+            frame = self.vision.capture()
+            mode = self._detect_map_page_mode(frame).mode
+        except (TaskDisabledException, FinishedException):
+            raise
+        except Exception:
+            return
+        if not mode.is_teleport_map:
+            return
+        self._status("导航状态", f"传送页还开着（{mode.value}），先关掉再回主城")
+        self._log_info("跑图：传送页还开着（传送没开始），先关掉再回主城。")
+        closed = self._close_confirmed_map_page({mode}, timeout=8.0)
+        if not closed.success:
+            self._status("导航状态", f"关传送页没成功：{closed.message}")
+
     def _with_npc_trip_failure(self, result: NavigationResult, npc_why: str) -> NavigationResult:
         """A later fallback's failure, with why the NPC trip before it failed:
         that trip is the usual way, so its failure is the cause to read."""
@@ -5626,6 +5679,11 @@ class SandboxNavigationMixin:
         if direction == "right":
             return context.right_arrow is None and context.left_arrow is not None
         return context.left_arrow is None and context.right_arrow is not None
+
+    def _no_active_teleport_shown(self) -> bool:
+        """The teleport map says this map has no activated circle."""
+        text = normalize_text(self.vision.ocr_text(self.vision.capture(), "传送阵地图未激活"))
+        return NO_ACTIVE_TELEPORT_TEXT in text
 
     def _close_area_map(self, context: AreaMapContext) -> NavigationResult:
         if not context.map_page_mode.is_teleport_map:

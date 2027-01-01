@@ -745,3 +745,199 @@ class ShortWindowFlowTest(unittest.TestCase):
         self.assertEqual(2, len(flow.clicks), flow.clicks)  # ☰ once, 确认 once
         self.assertFalse(flow.open)
         self.assertFalse(flow.notes)
+
+
+# bd2 会话 2026-12-05 16:01 (简中 1080p): 圣石洞穴 设置 at 极难, list scrolled
+# to its end; 光明 / 黑暗 locked, 黑暗 chosen, 确认 grey.  Stones held:
+# 火 36274, 水 31199, 风 32814, 光 24305, 暗 15927 (暗 the least).
+CAVES_END_CN = [
+    ("风之洞穴", 640, 411, 80, 24),
+    ("光明洞穴", 640, 511, 80, 24),
+    ("消灭该难度的首领后即可进行", 970, 511, 258, 24),
+    ("黑暗洞穴", 640, 611, 80, 24),
+    ("消灭该难度的首领后即可进行", 970, 611, 258, 24),
+]
+CAVES_TOP_CN = [
+    ("火之洞穴", 640, 411, 80, 24),
+    ("水之洞穴", 640, 511, 80, 24),
+    ("风之洞穴", 640, 611, 80, 24),
+]
+STONES_1205 = {"火": 36274, "水": 31199, "风": 32814, "光": 24305, "暗": 15927}
+
+
+class LockedCaveTest(unittest.TestCase):
+    def test_locked_caves_are_read_on_both_clients(self):
+        def locks(boxes):
+            return {k: sqh.cave_locked(boxes, box) for k, box in sqh.cave_boxes(boxes).items()}
+
+        self.assertEqual({"风": False, "光": True, "暗": True}, locks(read(CAVES_END_CN)))
+        tw = [
+            ("風之洞穴", 640, 411, 80, 24),
+            ("光明洞穴", 640, 511, 80, 24),
+            ("消滅該難度的首領後即可進行", 970, 511, 258, 24),
+            ("黑暗洞穴", 640, 611, 80, 24),
+        ]
+        self.assertEqual({"风": False, "光": True, "暗": False}, locks(read(tw, traditional=True)))
+
+    def test_grey_confirm(self):
+        self.assertTrue(sqh.confirm_greyed(frame("settle_1205_cn_menu_crystal_locked")))
+        self.assertFalse(sqh.confirm_greyed(frame("settle_1203_cn_menu_crystal_end")))
+        self.assertFalse(sqh.confirm_greyed(frame("settle_1203_cn_menu_hunt")))
+        # No window (the dimmed page): never a grey button.
+        self.assertFalse(sqh.confirm_greyed(frame("settle_1203_cn_before")))
+
+
+class CaveFlow(sqh.SettleQuickHuntMixin):
+    """The cave list as screens (top first); scrolling moves between them."""
+
+    def __init__(self, screens, prefs=("暗", "光", "水", "风", "火")):
+        self.screens = [read(rows) for rows in screens]
+        self.at = len(self.screens) - 1  # left at the end, as in the 12-05 frame
+        self._prefs = list(prefs)
+        self.clicks = []
+        self.chosen = None
+        self.logs = []
+
+    def _settle_cave_preferences(self):
+        return list(self._prefs)
+
+    def _settle_list_boxes_now(self, _name):
+        return self.screens[self.at]
+
+    def _boxes_text(self, boxes):
+        return " ".join(b.name for b in boxes)
+
+    def scroll_client(self, _point, notches, **_kw):
+        self.at = max(0, self.at - 1) if notches > 0 else min(len(self.screens) - 1, self.at + 1)
+
+    def capture_frame(self):
+        image = np.zeros((1080, 1920, 3), np.uint8)
+        if self.chosen is not None:
+            y = round(self.chosen)
+            image[y - 5 : y + 6, sqh.RADIO_X - 5 : sqh.RADIO_X + 6] = 220
+        return image
+
+    def _click_reference_box(self, box, after_sleep=0.0):
+        y = float(box.y) + float(box.height) / 2
+        self.clicks.append((round(float(box.x) + float(box.width) / 2), round(y)))
+        self.chosen = y
+
+    def press_and_confirm(self, _label, press, confirmed, still_before=None, timeout=0.0, **_kw):
+        press()
+        return bool(confirmed())
+
+    def _status_set(self, *_args):
+        pass
+
+    def log_info(self, text, **_kw):
+        self.logs.append(text)
+
+
+class LockedCaveFlowTest(unittest.TestCase):
+    def test_least_held_open_cave_is_chosen(self):
+        flow = CaveFlow([CAVES_TOP_CN, CAVES_END_CN])
+        self.assertIsNone(flow._settle_pick_cave("快速狩猎·圣石洞穴"))
+        # 暗 and 光 locked: 水 (31199) is the least held open one.
+        self.assertEqual([(680, 523)], flow.clicks)
+        self.assertFalse(getattr(flow, "_settle_cave_skip", ""))
+        self.assertTrue(any("改打水属性洞穴" in line for line in flow.logs), flow.logs)
+
+    def test_every_cave_locked(self):
+        locked = [(t, x, y, w, h) for t, x, y, w, h in CAVES_TOP_CN] + [
+            ("消灭该难度的首领后即可进行", 970, y, 258, 24) for y in (411, 511, 611)
+        ]
+        end = CAVES_END_CN + [("消灭该难度的首领后即可进行", 970, 411, 258, 24)]
+        flow = CaveFlow([locked, end])
+        self.assertEqual(sqh.CAVE_LOCKED_NOTE, flow._settle_pick_cave("快速狩猎·圣石洞穴"))
+        self.assertEqual(sqh.CAVE_LOCKED_NOTE, flow._settle_cave_skip)
+        self.assertEqual([], flow.clicks)
+
+    def test_no_stone_counts_is_a_failure(self):
+        flow = CaveFlow([CAVES_TOP_CN, CAVES_END_CN], prefs=())
+        self.assertEqual("圣石数量没读到，不知道打哪个洞穴", flow._settle_pick_cave("快速狩猎·圣石洞穴"))
+        self.assertFalse(getattr(flow, "_settle_cave_skip", ""))
+
+
+class SetupFlow(sqh.SettleQuickHuntMixin):
+    """_settle_hunt_setup with the window, tabs and caves faked."""
+
+    def __init__(self, caves_by_level, confirm_frame):
+        self.config = {}
+        self.caves_by_level = caves_by_level
+        self.level = None
+        self.tabs = []
+        self.confirm_frame = confirm_frame
+        self.presses = []
+        self.notes = []
+        self.open = False
+
+    def _settle_hunt_window(self, _row):
+        return self.open
+
+    def _settle_any_window(self):
+        return self.open
+
+    def _settle_window(self):
+        return sqh.TALL
+
+    def _settle_pick_tab(self, _label, _window, want):
+        self.tabs.append(want)
+        self.level = want
+        return True
+
+    def _settle_pick_cave(self, _label):
+        if self.caves_by_level[self.level] == "locked":
+            self._settle_cave_skip = sqh.CAVE_LOCKED_NOTE
+            return sqh.CAVE_LOCKED_NOTE
+        return None
+
+    def capture_frame(self):
+        return self.confirm_frame
+
+    def _click_reference(self, x, y, after_sleep=0.0):
+        if not self.open:
+            self.open = True
+            return
+        self.presses.append("确认" if x == sqh.CONFIRM_X else "取消")
+        self.open = False
+
+    def press_and_confirm(self, _label, press, confirmed, still_before=None, timeout=0.0, **_kw):
+        press()
+        return bool(confirmed())
+
+    def _status_set(self, *_args):
+        pass
+
+    def log_info(self, *_args, **_kw):
+        pass
+
+    def _note_why(self, why):
+        self.notes.append(why)
+
+    def _save_flow_diagnostic(self, _name):
+        pass
+
+
+class LockedCaveSetupTest(unittest.TestCase):
+    def test_all_locked_at_extreme_goes_down_a_difficulty(self):
+        caves = {2: "locked", 1: "picked", 0: "picked"}
+        flow = SetupFlow(caves, frame("settle_1203_cn_menu_crystal_end"))
+        self.assertTrue(flow._settle_hunt_setup(sqh.CRYSTAL, 476), flow.notes)
+        self.assertEqual([2, 1], flow.tabs)
+        self.assertEqual(["确认"], flow.presses)
+
+    def test_every_difficulty_locked_is_skipped(self):
+        # Skipped with Leo's 结算 line (YES-BD2 #125), not a failure reason.
+        caves = {2: "locked", 1: "locked", 0: "locked"}
+        flow = SetupFlow(caves, frame("settle_1203_cn_menu_crystal_end"))
+        self.assertFalse(flow._settle_hunt_setup(sqh.CRYSTAL, 476))
+        self.assertEqual([2, 1, 0], flow.tabs)
+        self.assertEqual(["取消"], flow.presses)
+        self.assertEqual([], flow.notes)
+        self.assertEqual(sqh.CAVE_LOCKED_NOTE, flow._settle_cave_skip)
+
+    def test_grey_confirm_is_never_pressed(self):
+        flow = SetupFlow({2: "picked"}, frame("settle_1205_cn_menu_crystal_locked"))
+        self.assertFalse(flow._settle_hunt_setup(sqh.CRYSTAL, 476))
+        self.assertEqual(["取消"], flow.presses)
+        self.assertIn("灰的", flow.notes[0])

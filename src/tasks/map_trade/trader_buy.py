@@ -36,6 +36,8 @@ from src.tasks.map_trade.trader_constants import (
     BUY_CONFIRM_POST_CLICK_DELAY,
     BUY_CONFIRM_PRE_CLICK_DELAY,
     BUY_CONFIRM_TIMEOUT,
+    BUY_NO_FAVORITES_TOAST_KEYWORD,
+    BUY_NO_FAVORITES_TOAST_REGION,
     BUY_GOLD_REGION,
     BUY_TO_SELL_INTERVAL,
     BUY_TO_SELL_POST_CLICK_DELAY,
@@ -71,6 +73,8 @@ def buy_confirm_point() -> tuple[float, float]:
 
 
 class BuyFlowMixin:
+    _no_favorites_seen = False
+
     def run_buy(self) -> bool:
         stock_date = purchase_stock_date(self._current_market_time())
         self._status("购买库存日期", stock_date.isoformat())
@@ -212,7 +216,8 @@ class BuyFlowMixin:
         )
         return False
 
-    def buy_all_favorites(self, located=None) -> bool:
+    def buy_all_favorites(self, located=None) -> bool | PhaseDeferred:
+        self._no_favorites_seen = False
         if located is None:
             located = self._wait_for_buy_all_favorites_state()
         if located is None:
@@ -231,6 +236,8 @@ class BuyFlowMixin:
         if not self._wait_for_purchase_confirmation(
             BUY_CONFIRM_FIRST_TIMEOUT, log_timeout=False
         ):
+            if self._no_favorites_seen:
+                return self._skip_buy_nothing_favorited()
             # A swallowed press leaves the shop as it was: press the button
             # once more, only while it is still read and no part of the
             # dialog shows.  It only opens the confirm dialog; buying needs
@@ -280,6 +287,12 @@ class BuyFlowMixin:
             return nothing
         return self._confirm_unread_purchase_dialog()
 
+    def _no_favorites_toast_shown(self, frame) -> bool:
+        text = normalize_text(self.vision.simplify(self.vision.ocr_text(
+            frame, "收藏为空提示", relative_roi=BUY_NO_FAVORITES_TOAST_REGION
+        )))
+        return normalize_text(self.vision.simplify(BUY_NO_FAVORITES_TOAST_KEYWORD)) in text
+
     def _nothing_favorited(self):
         """No confirm dialog came and every item on the page has a gray star:
         the player has no favourites to buy, so nothing more is pressed
@@ -304,6 +317,11 @@ class BuyFlowMixin:
         if not states or "yellow" in states:
             return None
         self.task.log_info("买：按了两次「一键购买全部收藏」都没有跳出确认窗，这页商品也全是灰星。")
+        return self._skip_buy_nothing_favorited()
+
+    def _skip_buy_nothing_favorited(self):
+        """Nothing is starred (all gray stars, or the game's 「收藏中没有加入的
+        商品」 toast): say so, leave the shop, skip only 买."""
         self.task.log_warning(f"买：{NO_FAVORITES_MESSAGE}。", notify=True)
         # Nothing bought: leave the shop so 料理 and 卖 start from the
         # merchant as when 买 is off (卖 would wait for 售罄 here).
@@ -493,6 +511,9 @@ class BuyFlowMixin:
             )
             if matched == len(BUY_CONFIRM_KEYWORDS):
                 return True
+            if not matched and self._no_favorites_toast_shown(frame):
+                self._no_favorites_seen = True
+                return False
             if monotonic() >= end_at:
                 break
             self.task.sleep(BUY_CONFIRM_INTERVAL)

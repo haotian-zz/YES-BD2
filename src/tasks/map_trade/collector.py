@@ -13,6 +13,7 @@ from src.tasks.map_trade.card_status import (
     CollectionCardSelectionOutcome,
     CollectionCardSelectionResult,
 )
+from src.tasks.map_trade.navigator_sandbox import NO_WAY_TO_TOWN_NOTE
 from src.tasks.map_trade.collector_constants import (
     ABSORB_ACTION,
     ABSORB_FULL_ACTIONS,
@@ -29,12 +30,14 @@ from src.tasks.map_trade.collector_skills import SkillExecutionMixin
 from src.tasks.map_trade.models import (
     COLLECTABLE_CARDS,
     LAST_MAP_THEN_TOWN_CARD_IDS,
+    NO_ACTIVE_TELEPORT_NOTE,
     TOWN_THEN_LAST_CARD_IDS,
     CollectionActionState,
     CollectionMapRole,
     CollectionResult,
 )
 from src.tasks.map_trade.navigator import Navigator
+from src.tasks.map_trade.navigator_constants import CONSUMABLE_BAG_FULL_MESSAGE
 from src.tasks.map_trade.navigator_constants import (
     CARD_MENU_HOME_FAILED_PREFIX,
     QUICK_SWITCH_OPEN_FAILED_MESSAGE,
@@ -90,6 +93,21 @@ def chapter_filter(text) -> set[int | str] | None:
     return wanted or None
 
 
+# Cards on which no skill group showed any collection skill before the run
+# stops: one could be a misread bar, two mean the bar holds none.
+SKILL_BAR_EMPTY_STOP_CARDS = 2
+
+
+OWN_WHEEL_NOTE = (
+    "这张卡自己的技能轮盘上没有能用的采集技能（角色卡/活动卡的剧情推进后才会开放，"
+    "或要在这张卡的技能轮盘里装上）"
+)
+
+
+def _own_wheel_card(card_id: str) -> bool:
+    """角色卡 / 活动卡: a skill wheel of their own (no TAB groups)."""
+    return card_id.startswith(("Q_cp", "Q_ep"))
+
 class Collector(SkillExecutionMixin):
     def __init__(
         self,
@@ -135,6 +153,7 @@ class Collector(SkillExecutionMixin):
         self._skill_skips: dict[str, str] = {}
         self._unconfirmed_cards: set[str] = set()
         self._suppress_locked_told: set[str] = set()
+        self._cards_lacking_skills: set[str] = set()
         # card_id -> why a card was skipped (player report 2026-10-17: the
         # summary said only 「这次跳过」 and the stage left over from before).
         self._skip_reasons: dict[str, str] = {}
@@ -427,6 +446,8 @@ class Collector(SkillExecutionMixin):
                         current = here
                     continue
                 if arrived is not None and not arrived.success:
+                    if CONSUMABLE_BAG_FULL_MESSAGE in arrived.message:
+                        return self._bag_full_stop(card, target, completed_this_run)
                     if CIRCLES_NOT_OPEN in str(arrived.message):
                         # The target's teleport page was read and shows no
                         # usable circle: going back by 艾琳 reads the same page
@@ -441,7 +462,8 @@ class Collector(SkillExecutionMixin):
                         if stopped is not None:
                             return stopped
                         break
-                    if restarted:
+                    # Never activated: the same page waits after a restart.
+                    if restarted or NO_ACTIVE_TELEPORT_NOTE in arrived.message:
                         if target.key == restart_failed_at:
                             # The same map failed again after going back by
                             # 艾琳: the card's retry would meet it a third
@@ -954,7 +976,14 @@ class Collector(SkillExecutionMixin):
             self.task.log_warning(f"地图采集：{card.label}{why}，不再重跑，先跑下一张。")
             return False
         reason = self._skip_reasons.get(card.card_id, "")
-        return not reason.startswith("进不去")
+        # A map never activated waits the same way on the retry.
+        return (
+            not reason.startswith("进不去")
+            and NO_ACTIVE_TELEPORT_NOTE not in reason
+            and OWN_WHEEL_NOTE not in reason
+            # 第13章 10-28 and 11-01: all three ways home failed both times.
+            and NO_WAY_TO_TOWN_NOTE not in reason
+        )
 
     def _forget_card_problems(self, card) -> None:
         """The retry's own outcome is what the report tells."""
@@ -1123,6 +1152,8 @@ class Collector(SkillExecutionMixin):
         """Leo 2026-10-12: a skill that cannot be confirmed on one map skips
         that card and the run goes on; the report names the card, the map and
         why.  Used-up skills still end the day's run.  None = go on."""
+        lacking = self._skill_bar_lacked_skills
+        self._skill_bar_lacked_skills = False
         if result.depleted:
             return self._skill_failure(card.card_id, stage, result, completed_this_run)
         self._record_skill_failure(card.card_id, stage, result)
@@ -1135,10 +1166,32 @@ class Collector(SkillExecutionMixin):
             return self._skip_card(card, STORY_ONLY_STARTED, completed_this_run)
         problem = f"{stage}技能操作失败" + (f"：{result.message}" if result.message else "")
         problem = self._connection_lost() or problem
+        if _own_wheel_card(card.card_id) and result.message == "未确认采集技能栏":
+            # Character and event cards carry their own wheel, not the story
+            # cards' three groups; until their story is played its collection
+            # skills are off (bd2 session 2026-10-31: 角色卡2 only 探查, 角色卡3
+            # 吸收 ⊘).  A retry fails the same way, so none is made.
+            problem = f"{stage}技能操作失败：{OWN_WHEEL_NOTE}"
+            lacking = False
         self._skill_skips.setdefault(card.card_id, problem)
         if self._press_probably_taken(result):
             self._unconfirmed_cards.add(card.card_id)
-        return self._skip_card(card, problem, completed_this_run)
+        skipped = self._skip_card(card, problem, completed_this_run)
+        if not lacking:
+            return skipped
+        # No group holds a collection skill on two cards: every later card
+        # fails the same way (bd2 session 2026-10-22 skipped card after card,
+        # each run twice).  Stop the run and say what the player must set.
+        lacking_cards = set(getattr(self, "_cards_lacking_skills", ())) | {card.card_id}
+        self._cards_lacking_skills = lacking_cards
+        if skipped is not None or len(lacking_cards) < SKILL_BAR_EMPTY_STOP_CARDS:
+            return skipped
+        message = (
+            f"{len(lacking_cards)}张卡带上三个技能组都没有采集技能（探查、吸收、召集、压制），"
+            "技能栏里没装采集技能。请先在游戏里把采集技能装进技能组，停止本次跑图"
+        )
+        self.task.log_warning(f"地图采集：{message}。", notify=True)
+        return CollectionResult(False, completed_submaps=completed_this_run, message=message)
 
     def _leave_battle(self, card, role) -> str:
         """A field battle on screen after a press: see BaseBD2Task.leave_field_battle."""
@@ -1265,6 +1318,17 @@ class Collector(SkillExecutionMixin):
             success=result.success and not failed,
             message=f"{note}；{result.message}" if result.message else note,
         )
+
+    def _bag_full_stop(self, card, target, completed_this_run: int) -> CollectionResult:
+        """Every battle area waits on the same full bag (bd2 session
+        2026-11-18: 第8、9、10章 each skipped after it); stop and say so."""
+
+        message = (
+            f"{CONSUMABLE_BAG_FULL_MESSAGE}（{card.label}去{target.title}时游戏提示"
+            "「消耗品背包需有空位」），停止跑图；清出消耗品背包空位后再跑"
+        )
+        self.task.log_warning(f"地图采集：{message}")
+        return CollectionResult(False, completed_submaps=completed_this_run, message=message)
 
     def _skill_failure(
         self,

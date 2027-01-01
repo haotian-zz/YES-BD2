@@ -38,6 +38,7 @@ import numpy as np
 from src.utils import game_day_login, player_fix
 from src.tasks import daily_settle, problem_report, run_report
 from src.tasks.quick_hunt import (
+    QUICK_HUNT_STONE_ELEMENTS,
     QUICK_HUNT_DIFFICULTIES as DIFFICULTIES,
     QUICK_HUNT_DIFFICULTY_DEFAULT as DIFFICULTY_DEFAULT,
     QUICK_HUNT_DIFFICULTY_KEYS,
@@ -178,6 +179,13 @@ CONFIRM_GREY_LOOKS = 2
 CONFIRM_GREY_LOOK_SECONDS = 0.4
 STAGE_PATTERN = re.compile(r"^\d{1,2}[.．。,]")
 CONFIRM_X, CANCEL_X = 1071, 848
+# A greyed 确认 (the chosen cave or stage is locked in this 难度): flat grey
+# ≈ 82 (bd2 会话 2026-12-05 16:01, 极难 with 黑暗洞穴 chosen); a lit one is
+# ≈ 215 like 取消.  Above the dimmed page (≈ 10-40) so a window measured
+# wrong never reads as a grey button.
+CONFIRM_HALF_WIDTH, CONFIRM_HALF_HEIGHT = 90, 14
+CONFIRM_GREY_RANGE = (60, 140)
+CONFIRM_GREY_SPREAD = 20
 CONFIRM_POINT = (CONFIRM_X, TALL_WINDOW[1] - BUTTON_ABOVE_BOTTOM)
 CANCEL_POINT = (CANCEL_X, TALL_WINDOW[1] - BUTTON_ABOVE_BOTTOM)
 
@@ -581,6 +589,21 @@ def cave_rows(boxes: list) -> dict[str, float]:
     }
 
 
+def confirm_greyed(frame, window: SettingsWindow = TALL) -> bool:
+    """The window's 确认 is the flat grey of a button that cannot be pressed."""
+    ref = reference_frame(frame)
+    x, y = window.confirm_point
+    patch = ref[
+        max(0, y - CONFIRM_HALF_HEIGHT) : y + CONFIRM_HALF_HEIGHT + 1,
+        max(0, x - CONFIRM_HALF_WIDTH) : x + CONFIRM_HALF_WIDTH + 1,
+    ]
+    if patch.size == 0 or patch.ndim != 3:
+        return False
+    median = np.median(patch.reshape(-1, patch.shape[-1])[:, :3].astype(float), axis=0)
+    low, high = CONFIRM_GREY_RANGE
+    return low <= float(median.max()) <= high and float(median.max() - median.min()) <= CONFIRM_GREY_SPREAD
+
+
 def double_case(doubled: dict[str, bool]) -> str | None:
     """"金币" / "史莱姆" / "都" from the 哥布林 / 史莱姆 ribbons; None: neither read."""
     gold, slime = doubled.get(GOBLIN.label, False), doubled.get(SLIME.label, False)
@@ -828,24 +851,30 @@ class SettleQuickHuntMixin(daily_settle.DailySettleMixin):
         window = self._settle_window()
         self.log_info(f"{label}：设置窗口 y {window.top:.0f}–{window.bottom:.0f}。")
 
-        if lit_tab(self.capture_frame(), window) != want:
-            point = window.tab_point(want)
-            picked = self.press_and_confirm(
-                f"{label}：选{DIFFICULTIES[want]}",
-                lambda: self._click_reference(*point, after_sleep=0.5),
-                lambda: lit_tab(self.capture_frame(), window) == want,
-                eager=True,
-                still_before=lambda: lit_tab(self.capture_frame(), window) != want,
-                timeout=2.0,
-            )
-            if not picked:
-                return self._settle_hunt_give_up(label, f"{row.label}的难度「{DIFFICULTIES[want]}」没选上")
+        if not self._settle_pick_tab(label, window, want):
+            return self._settle_hunt_give_up(label, f"{row.label}的难度「{DIFFICULTIES[want]}」没选上")
 
         if row is CRYSTAL:
-            self._settle_cave_difficulty = DIFFICULTIES[want]
-            self._settle_cave_skip = ""
-            cave_problem = self._settle_pick_cave(label)
+            # A cave locked in this 难度 (its boss not beaten yet) greys 确认
+            # (bd2 会话 2026-12-05: 极难 暗/光 locked, 暗 the least held;
+            # YES-BD2 #125): the least held open cave, else the next 难度
+            # down; every 难度 locked → skipped with Leo's 结算 line.
+            cave_problem = None
+            for level in range(want, -1, -1):
+                if level != want:
+                    self.log_info(
+                        f"{label}：{DIFFICULTIES[level + 1]}的洞穴都锁着，降到{DIFFICULTIES[level]}。"
+                    )
+                    if not self._settle_pick_tab(label, window, level):
+                        return self._settle_hunt_give_up(label, f"圣石洞穴的难度「{DIFFICULTIES[level]}」没选上")
+                self._settle_cave_difficulty = DIFFICULTIES[level]
+                self._settle_cave_skip = ""
+                cave_problem = self._settle_pick_cave(label)
+                if not self._settle_cave_skip:
+                    want = level
+                    break
             if cave_problem and self._settle_cave_skip:
+                self.log_info(f"{label}：每个难度能打的洞穴都锁着，跳过，火把不用。")
                 self._settle_hunt_cancel(label)
                 return False
             if cave_problem:
@@ -867,6 +896,13 @@ class SettleQuickHuntMixin(daily_settle.DailySettleMixin):
             self._settle_hunt_cancel(label)
             return False
 
+        if confirm_greyed(self.capture_frame(), window):
+            # Never pressed grey: it does nothing, and the 确认 then
+            # looked failed twice before 取消 (12-05).
+            return self._settle_hunt_give_up(
+                label, f"{row.label}设置的「确认」是灰的（选的关卡在{DIFFICULTIES[want]}还不能打）"
+            )
+
         closed = self.press_and_confirm(
             f"{label}：确认",
             lambda: self._click_reference(*window.confirm_point, after_sleep=0.6),
@@ -879,6 +915,19 @@ class SettleQuickHuntMixin(daily_settle.DailySettleMixin):
         self.log_info(f"{label}：难度{DIFFICULTIES[want]}，已确认。")
         return True
 
+    def _settle_pick_tab(self, label: str, window: SettingsWindow, want: int) -> bool:
+        if lit_tab(self.capture_frame(), window) == want:
+            return True
+        point = window.tab_point(want)
+        return bool(
+            self.press_and_confirm(
+                f"{label}：选{DIFFICULTIES[want]}",
+                lambda: self._click_reference(*point, after_sleep=0.5),
+                lambda: lit_tab(self.capture_frame(), window) == want,
+                still_before=lambda: lit_tab(self.capture_frame(), window) != want,
+                timeout=2.0,
+            )
+        )
     def _settle_confirm_grey(self, window: SettingsWindow) -> bool:
         """确认 stays grey on every look (a tab just pressed may still fade)."""
         for look in range(CONFIRM_GREY_LOOKS):
@@ -910,36 +959,64 @@ class SettleQuickHuntMixin(daily_settle.DailySettleMixin):
     def _settle_list_boxes_now(self, name: str) -> list:
         return self._reference_boxes(self.capture_frame(), LIST_ROI, name)
 
-    def _settle_pick_cave(self, label: str) -> str | None:
-        """Choose the element's cave in the ☰ list; None when chosen, else why.
-
-        All five caves are open every day (Leo 12-05), but the list can open
-        scrolled down to the cave chosen last (issue #109 / #111: 光明 and
-        黑暗 shown, 火 above out of sight), so it is searched up AND down."""
+    def _settle_cave_preferences(self) -> list[str]:
+        """Elements in the order to try: the player's pick (or the least
+        held) first; after it the least held first when the counts were
+        read, else the others in list order.  [] when nothing was read."""
         element = self._quick_hunt_stone_element()  # the setting, or the least held
         if element is None:
+            return []
+        counts = getattr(self, "_quick_hunt_last_stone_counts", None)
+        prefs = [element]
+        if counts:
+            prefs = sorted(QUICK_HUNT_STONE_ELEMENTS, key=counts.__getitem__)
+            if prefs[0] != element:
+                prefs = [element] + [e for e in prefs if e != element]
+        return prefs + [e for e in QUICK_HUNT_STONE_ELEMENTS if e not in prefs]
+
+    def _settle_pick_cave(self, label: str) -> str | None:
+        """Choose the most wanted cave open in this 难度; None when chosen, else why.
+
+        All five caves are listed, but the list can open scrolled down to the
+        cave chosen last (issue #109 / #111: 光明 and 黑暗 shown, 火 above out
+        of sight), so it is searched up AND down.  A cave locked in this 难度
+        (「消灭该难度的首领后即可进行」 beside it, YES-BD2 #125, bd2 会话
+        2026-12-05) is passed over for the next least held; every one locked
+        sets ``_settle_cave_skip`` (the caller then tries a lower 难度)."""
+        prefs = self._settle_cave_preferences()
+        if not prefs:
             return "圣石数量没读到，不知道打哪个洞穴"
-        self._settle_cave_list_boxes = []
-        box, seen = self._settle_find_cave(element)
-        if box is None:
-            self.log_info(
-                f"{label}：洞穴列表上下都找过，没找到{element}属性洞穴"
-                f"（看到：{'、'.join(seen) or '没读到洞穴名'}）。"
-            )
-            return f"圣石洞穴列表里没找到{element}属性洞穴"
-        if cave_locked(self._settle_cave_list_boxes, box):
-            difficulty = str(getattr(self, "_settle_cave_difficulty", "") or "")
-            # Its 确认 stays grey (YES-BD2 #125).  Leo 12-15 「處理就是跳過
-            # 然後結算要說關卡未解鎖」: skipped, not failed; the other hunts
-            # and 一键进行 still run.
-            self.log_info(
-                f"{label}：{element}属性洞穴{difficulty or '这个难度'}还没解锁"
-                f"（要先打倒该难度首领），跳过，火把不用。"
-            )
-            # Leo's own words for the summary (12-15).
-            self._settle_cave_skip = CAVE_LOCKED_NOTE
-            problem_report.keep_skip_frame(CAVE_LOCKED_NOTE, self.capture_frame())
-            return CAVE_LOCKED_NOTE
+        difficulty = str(getattr(self, "_settle_cave_difficulty", "") or "")
+        locked: list[str] = []
+        for element in prefs:
+            self._settle_cave_list_boxes = []
+            box, seen = self._settle_find_cave(element)
+            if box is None:
+                if not locked:
+                    # The wanted cave not read at all: a reading problem,
+                    # not a lock (the others are not tried).
+                    self.log_info(
+                        f"{label}：洞穴列表上下都找过，没找到{element}属性洞穴"
+                        f"（看到：{'、'.join(seen) or '没读到洞穴名'}）。"
+                    )
+                    return f"圣石洞穴列表里没找到{element}属性洞穴"
+                continue
+            if cave_locked(self._settle_cave_list_boxes, box):
+                # Its 确认 stays grey (YES-BD2 #125).
+                self.log_info(
+                    f"{label}：{element}属性洞穴{difficulty or '这个难度'}还没解锁（要先打倒该难度首领）。"
+                )
+                locked.append(element)
+                continue
+            if locked:
+                self.log_info(f"{label}：{'、'.join(locked)}属性洞穴这个难度锁着，改打{element}属性洞穴。")
+            return self._settle_press_cave(label, element, box)
+        # Leo's own words for the summary (12-15): skipped, not failed.
+        self._settle_cave_skip = CAVE_LOCKED_NOTE
+        return CAVE_LOCKED_NOTE
+
+    def _settle_press_cave(self, label: str, element: str, box) -> str | None:
+        self._status_set("快速狩猎圣石洞穴", f"{element}属性")
         y = float(box.y) + float(box.height) / 2
         if radio_chosen(self.capture_frame(), y):
             self.log_info(f"{label}：{element}属性洞穴已选上。")

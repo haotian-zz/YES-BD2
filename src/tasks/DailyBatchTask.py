@@ -17,6 +17,7 @@ from src.tasks.DoomBookTask import DoomBookTask
 from src.tasks.EventBattleTask import EventBattleTask
 from src.tasks.EventRewardTask import EventRewardTask
 from src.tasks import GatherTask as gather
+from src.tasks.GluTalkLevelTask import GluTalkLevelTask
 from src.tasks.GearTasks import DailyRefineTask
 from src.tasks.JunkGearTask import AFTER_GACHA_KEY, JunkGearTask
 from src.tasks.map_trade.phase_ledger import ONLY_INCOMPLETE_KEY
@@ -25,10 +26,18 @@ from src.tasks.MapTradeTask import MapTradeTask
 from src.tasks.PVPTask import PVPTask
 from src.tasks.QuickHuntTask import QuickHuntTask
 from src.tasks.RedemptionTowerTask import RedemptionTowerTask
+from src.tasks.RewardClaimTasks import (
+    AchievementRewardTask,
+    ClearPackRewardTask,
+    MailRewardTask,
+    MissionRewardTask,
+    PassRewardTask,
+    VoteRewardTask,
+)
 from src.tasks.FreeDiamondTask import FreeDiamondTask
 from src.tasks.GluTalkTask import GluTalkTask
-from src.tasks.RewardClaimTasks import MailRewardTask, MissionRewardTask, PassRewardTask, VoteRewardTask
 from src.tasks.run_history import day_start_ts
+from src.tasks.TalentStarUpTask import TalentStarUpTask
 from src.tasks.steal import with_map_run
 from src.tasks.StealTask import StealTask
 from src.tasks.task_notifications import (
@@ -36,6 +45,7 @@ from src.tasks.task_notifications import (
     suppress_task_completion_notifications,
 )
 from src.utils import game_day_login, game_process, game_size, keep_awake, scheduled_start
+from src.utils.press_confirm import wait_for
 from src.utils.stop_exc import reraise_if_stopping
 from src.utils.system_shutdown import schedule as _schedule_system_shutdown
 
@@ -101,6 +111,8 @@ CRASH_RESTARTS_MAX = 2
 # A closed game may be the player's doing (the taskbar, the window's X): this
 # long to press 停止 before it is opened again (decision 9 of the 10-10 plan, its default).
 REOPEN_COUNTDOWN_SECONDS = 10
+# A headless start logs in itself (with a data download after an update).
+HEADLESS_LOGIN_MAX_SECONDS = 900
 REOPEN_AFTER_CRASH = "游戏关掉了，{left} 秒后重开，按停止取消。"
 # The game was left open over 08:00 (src/utils/game_day_login.py).
 REOPEN_FOR_NEW_DAY = "游戏是早上 8 点前打开的，次数还是昨天的，{left} 秒后重开游戏，按停止取消。"
@@ -215,10 +227,17 @@ DAILY_BATCH_CHILDREN = (
     DailyBatchChild("制作装备", CraftGearTask, weekly=True),
     # Leo 2026-10-21: LV20 costumes talked up to 15/15, three talks a day below.
     DailyBatchChild("亲密度谈心", AffinityTalkTask),
+    # User 2026-11-06: the 3 free 格鲁TALK encounters, people below Lv10, the
+    # highest first (50 钻石 a level).
+    DailyBatchChild("格鲁TALK相遇", GluTalkLevelTask),
+    # Upstream's own talk after it: 常客笔记 (100 钻石 each), gifts, whatever is left.
     # Leo 2026-12-22 「每日再多一個格魯talk」: 3 free 相遇 a day, all characters.
     DailyBatchChild("格鲁Talk", GluTalkTask),
     # 料理 in 跑商 is a weekly mission (12-03 notice), so before 任务奖励.
     DailyBatchChild("跑商", MapTradeTask),
+    # 2026-10-24: 料理/砍价 fill their talents in 跑商, the map run the
+    # rest; star up the full ones the scripts use (user: only those).
+    DailyBatchChild("天赋升星", TalentStarUpTask),
     # 每日结算's last item, kept at the end: missions everything above
     # finished (镜中之战, 料理, 公会签到 ...) are claimed here.
     DailyBatchChild("领取任务奖励", MissionRewardTask),
@@ -227,7 +246,11 @@ DAILY_BATCH_CHILDREN = (
     # Leo 2026-12-20 「現在每天可以領一次免費鑽石 但是要進付費商店」: the free
     # 钻石礼包 in 付费商店; a purchase goes to 商品邮箱, so before the mail.
     DailyBatchChild("领取免费钻石", FreeDiamondTask),
+    # 2026-10-24: the free 100 钻石 of each cleared card come by mail.
+    DailyBatchChild("领取通关礼包", ClearPackRewardTask),
     DailyBatchChild("领取邮件", MailRewardTask),
+    # 2026-10-23: 成就经验 fills 成就等级, whose levels pay 钻石.
+    DailyBatchChild("领取成就奖励", AchievementRewardTask),
     # Red-badged 活动 pages after the mail (Leo 2026-10-03), before the long map run.
     DailyBatchChild("领取活动奖励", EventRewardTask),
     # Weekly progress, spread over the days: at most 7 cards a day.  Last of
@@ -517,16 +540,59 @@ class ChildBatchTask(BaseTask):
             return False
         return login_task.finish_in_game()
 
+    @staticmethod
+    def _headless() -> bool:
+        """Started by ``ok.cli run_task``: no GUI, and the process ends with
+        this task, so the login trigger never gets to re-queue it."""
+        try:
+            from ok import og
+
+            return not bool((getattr(og, "config", None) or {}).get("use_gui", True))
+        except Exception:
+            return False
+
+    def _log_in_here(self) -> bool:
+        """Run the auto-login step here until it reaches 主页 (live 2026-10-24:
+        a headless start on 「TOUCH TO START」 deferred and the process ended
+        without running anything)."""
+        from src.tasks.trigger.AutoLoginTask import AutoLoginTask
+
+        login = self.executor.get_task_by_class(AutoLoginTask)
+        self.log_info(f"{self.batch_label}：游戏在标题画面，先自动登录。")
+
+        def logged_in() -> bool:
+            if getattr(login, "_finished", False):
+                return True
+            login.run()
+            return False
+
+        if wait_for(logged_in, HEADLESS_LOGIN_MAX_SECONDS, sleep=self.sleep, poll=1.0):
+            self.log_info(f"{self.batch_label}：自动登录完成，开始执行。")
+            return True
+        self.log_warning(
+            f"{self.batch_label}：自动登录 {HEADLESS_LOGIN_MAX_SECONDS // 60} 分钟还没到主页，停止。"
+        )
+        return False
+
     def run(self, run_mode: str | None = None):
         self.player_stepped_in = False  # left by a run stopped while paused
         if self._auto_login_pending() and not self._settle_login_in_game():
-            # 门控期间不消费注入的 run_mode，放行后的正式运行再取。
-            self._start_after_login = True
-            self.info_set("状态", "等待自动登录完成，完成后自动开始。")
-            self.log_info(f"{self.batch_label}：自动登录未完成，待登录完成后自动开始。")
-            return True
+            if self._headless():
+                if not self._log_in_here():
+                    return False
+            else:
+                # 门控期间不消费注入的 run_mode，放行后的正式运行再取。
+                self._start_after_login = True
+                self.info_set("状态", "等待自动登录完成，完成后自动开始。")
+                self.log_info(f"{self.batch_label}：自动登录未完成，待登录完成后自动开始。")
+                return True
         if self._reopen_for_new_day():
-            return True  # as above: the login starts this run again
+            if not self._headless():
+                return True  # as above: the login starts this run again
+            # Nobody re-queues a headless run: log in here and go on.
+            self._start_after_login = False
+            if not self._log_in_here():
+                return False
         run_mode = self._take_run_mode(run_mode)
         if not getattr(self, "_resuming_after_crash", False):
             # A start by the player: the count of 闪退 restarts begins again.

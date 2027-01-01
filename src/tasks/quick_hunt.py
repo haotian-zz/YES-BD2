@@ -209,6 +209,8 @@ QUICK_HUNT_FREE_SWITCH_SETTLE_SECONDS = 2.0
 # Parts of the quick-hunt dialog / cave list are read for this long after
 # a click before a miss counts (one look failed when they drew late).
 QUICK_HUNT_DIALOG_DRAW_SECONDS = 3.0
+# 「狩猎」 pressed and its dialog still up this long: the press was lost.
+QUICK_HUNT_START_REPRESS_SECONDS = 1.5
 # Words only the open quick-hunt dialog shows in its count row.
 QUICK_HUNT_DIALOG_BUTTONS = re.compile(r"取消|MIN|MAX", re.IGNORECASE)
 QUICK_HUNT_HOME_LAST_WAIT_SECONDS = 6.0
@@ -224,7 +226,12 @@ SMALL_TEXT_HEIGHT = 2160
 
 QUICK_HUNT_BUTTON_ROI = _quick_hunt_relative_roi(1720, 1018, 1599, 963)
 
-QUICK_HUNT_COUNT_ROI = _quick_hunt_relative_roi(1298, 826, 623, 257)
+# Above 20 hunts the dialog adds a line (「每次进行20次狩猎，若中途断线，将返还
+# 未消耗的米饭。」) and grows: 取消 / 「狩猎 🍚 N」 move from y≈783 down to y≈810
+# (free rice 180 = 30 hunts since the 2026-12-03 update; live 1080p).  The old
+# bottom edge 805 cut the button text in half, the cost read None and every
+# quick hunt was cancelled, so both rows reach 845 and cover either height.
+QUICK_HUNT_COUNT_ROI = _quick_hunt_relative_roi(1298, 845, 623, 257)
 
 # The 狩猎 ●cost button.  Game update 2026-12-03: past 20 hunts the dialog
 # shows one more line (每次进行20次狩猎，如果在进行途中结束游戏，将归还未使用的
@@ -289,6 +296,9 @@ QUICK_HUNT_ADVENTURE_MAP_PATTERNS = {
 }
 
 QUICK_HUNT_CRYSTAL_POINT = (177, 449)
+# After a map pick, this long without 快速狩猎 means the pick may be lost.
+QUICK_HUNT_REOPEN_AFTER_SECONDS = 3.0
+QUICK_HUNT_LOCKED_BUTTON = "难度挑战"
 
 # 狩猎场 heads the menu's left column (label about (175, 188) at 1080p, its
 # icon above it; hunt-route-1011.jpg).
@@ -820,7 +830,7 @@ class QuickHuntFeatureMixin:
             result = self._quick_hunt_run_hunting_ground()
         else:
             result = self._quick_hunt_run_adventure(target)
-        if result in {"failed", "wrong_map"}:
+        if result in {"failed", "wrong_map", "locked"}:
             return False
         if result == "depleted" or self._quick_hunt_resource_empty("米饭"):
             self._status_set("快速狩猎米饭", "已耗尽")
@@ -930,25 +940,63 @@ class QuickHuntFeatureMixin:
             self._status_set("快速狩猎火把", "0，跳过")
             return True
 
-        element = self._quick_hunt_stone_element()
-        if element is None:
+        elements = self._quick_hunt_stone_elements()
+        if not elements:
             return False
-        clicked = self._quick_hunt_click_ocr(
-            [rf"{re.escape(element)}.?之?.?洞穴"],
-            QUICK_HUNT_STONE_LIST_ROI,
-            self._quick_hunt_ui_timeout(),
-            name=f"选择{element}属性洞穴",
-        )
-        if not clicked:
+        for element in elements:
+            result = self._quick_hunt_run_stone_cave(element)
+            if result != "locked":
+                break
+            if len(elements) > 1:
+                self.log_info(f"快速狩猎：{element}之洞穴还没通关过，不能快速狩猎，换下一个属性。")
+        if result == "locked":
+            self.log_info(
+                f"快速狩猎：{'、'.join(elements)}之洞穴都还没通关过（按钮是「难度挑战」），"
+                "火把没打。请先在游戏里手动通关一次，或换一个圣石属性。"
+            )
             return False
-        result = self._quick_hunt_execute_current_map("MAX", f"{element}属性圣石")
         if result == "failed":
             return False
         self._status_set("快速狩猎火把", "已耗尽" if result == "depleted" else "完成")
         return True
 
+    def _quick_hunt_run_stone_cave(self, element: str) -> str:
+        """Pick one element's cave and spend the torches there."""
+        cave = [rf"{re.escape(element)}.?之?.?洞穴"]
+        clicked = self._quick_hunt_click_ocr(
+            cave,
+            QUICK_HUNT_STONE_LIST_ROI,
+            self._quick_hunt_ui_timeout(),
+            name=f"选择{element}属性洞穴",
+        )
+        if not clicked:
+            return "failed"
+        # bd2 会话 2026-10-22: the cave click was swallowed, the list stayed
+        # and the run waited 8 s for 快速狩猎 and started over.  Picking a
+        # cave spends nothing: the dialog opener presses it once more.
+        self._quick_hunt_reopen = lambda: self._quick_hunt_click_ocr(
+            cave, QUICK_HUNT_STONE_LIST_ROI, 1.0, name=f"再选{element}属性洞穴"
+        )
+        return self._quick_hunt_execute_current_map("MAX", f"{element}属性圣石")
+
+    def _quick_hunt_stone_elements(self) -> list[str]:
+        """The elements to try in turn: the player's pick, or least held first.
+
+        bd2 会话 2026-10-22: 暗 was the least held, but that account had
+        never cleared 暗之洞穴, whose button reads 「难度挑战」 instead of
+        快速狩猎; 最少 then goes on to the next least held.
+        """
+        element = self._quick_hunt_stone_element()
+        if element is None:
+            return []
+        counts = getattr(self, "_quick_hunt_last_stone_counts", None)
+        if not counts:
+            return [element]
+        return sorted(QUICK_HUNT_STONE_ELEMENTS, key=counts.__getitem__)
+
     def _quick_hunt_stone_element(self) -> str | None:
         """The element the torches go to: the player's pick, or the least held."""
+        self._quick_hunt_last_stone_counts = None
         chosen = str(self.config.get(QUICK_HUNT_STONE_KEY, QUICK_HUNT_STONE_LEAST) or "")
         if chosen in QUICK_HUNT_STONE_ELEMENTS:
             # A picked element needs no count read.
@@ -960,6 +1008,7 @@ class QuickHuntFeatureMixin:
         stone_counts = self._quick_hunt_stone_counts()
         if stone_counts is None:
             return None
+        self._quick_hunt_last_stone_counts = stone_counts
         element = min(QUICK_HUNT_STONE_ELEMENTS, key=stone_counts.__getitem__)
         self._status_set(
             "快速狩猎圣石数量",
@@ -1110,7 +1159,7 @@ class QuickHuntFeatureMixin:
     ) -> str:
         self._status_set("快速狩猎当前阶段", stage)
         if not self._quick_hunt_open_dialog(stage):
-            return "failed"
+            return "locked" if getattr(self, "_quick_hunt_map_locked", False) else "failed"
         if expected_map_pattern is not None:
             map_state, map_text, actual_map = self._quick_hunt_wait_map_confirmation(
                 expected_map_pattern,
@@ -1164,15 +1213,26 @@ class QuickHuntFeatureMixin:
         """
         button = f"{stage}-快速狩猎按钮"
         self._quick_hunt_dialog_last_read = None
-        if not wait_for(
-            lambda: self._quick_hunt_button_ready(stage),
-            self._quick_hunt_ui_timeout(),
-            sleep=self.sleep,
-            poll=0.4,
-        ):
+        self._quick_hunt_map_locked = False
+        reopen = getattr(self, "_quick_hunt_reopen", None)
+        self._quick_hunt_reopen = None
+        ready = lambda: self._quick_hunt_button_ready(stage)  # noqa: E731
+        timeout = self._quick_hunt_ui_timeout()
+        if reopen is not None:
+            # The map was just picked: a lost pick still shows the list, so
+            # it is picked again (once) when the button is not up soon.
+            if not wait_for(ready, QUICK_HUNT_REOPEN_AFTER_SECONDS, sleep=self.sleep, poll=0.4):
+                if reopen():
+                    self.log_info(f"快速狩猎：{stage}没打开，列表还在，再点一次。")
+            else:
+                timeout = 0.0
+        if timeout and not wait_for(ready, timeout, sleep=self.sleep, poll=0.4):
+            if self._quick_hunt_map_locked:
+                self.log_info(f"快速狩猎：{stage}只有「难度挑战」，这张图还没通关过。")
+                return False
             self.log_info(
                 f"快速狩猎：{stage}页一直没看到可以按的「快速狩猎」按钮，没按"
-                f"（等了 {self._quick_hunt_ui_timeout():.0f} 秒）"
+                f"（等了 {timeout:.0f} 秒）"
             )
             return False
         outcome = self.press_and_confirm(
@@ -1202,10 +1262,12 @@ class QuickHuntFeatureMixin:
         boxes = self._quick_vision().ocr_boxes(
             frame, f"{stage}-快速狩猎按钮", relative_roi=QUICK_HUNT_BUTTON_ROI
         )
+        texts = [self._normalize_text(getattr(box, "name", "")) for box in boxes]
+        # A map never cleared shows 「难度挑战」 where 快速狩猎 would be.
+        self._quick_hunt_map_locked = any(QUICK_HUNT_LOCKED_BUTTON in text for text in texts)
         return any(
-            "快速狩猎" in self._normalize_text(getattr(box, "name", ""))
-            and self._quick_hunt_box_enabled(frame, box)
-            for box in boxes
+            "快速狩猎" in text and self._quick_hunt_box_enabled(frame, box)
+            for text, box in zip(texts, boxes)
         )
 
     def _quick_hunt_dialog_visible(self, stage: str) -> bool:
@@ -1335,6 +1397,8 @@ class QuickHuntFeatureMixin:
             seconds = LOADING_MAX_SECONDS
         # The result is itself an overlay this step reads: no popup closing.
         wait = load_wait(monotonic(), seconds, before=scene_at_press(self), popups=False)
+        pressed_at = monotonic()
+        repressed = False
         while True:
             frame = self.capture_frame()
             reward_text = self._quick_hunt_ocr_text(
@@ -1350,12 +1414,30 @@ class QuickHuntFeatureMixin:
                 QUICK_HUNT_DIALOG_ROI,
                 name=f"{stage}-异常",
             )
-            if any(
-                keyword in self._normalize_text(dialog_text)
-                for keyword in ("不足", "无法", "耗尽")
-            ):
+            normalized = self._normalize_text(dialog_text)
+            if any(keyword in normalized for keyword in ("不足", "无法", "耗尽")):
                 self._click_mf_reference(1, 1, after_sleep=0.5)  # 不用确认：资源用完就结束，提示留给回主页关
                 return "depleted"
+            # bd2 会话 2026-11-02: the 狩猎 press was swallowed and the
+            # dialog (取消 / 狩猎 60) just stayed until the stuck watch fired.
+            # The dialog closes once a press counts, so while it is still up
+            # the hunt has not started: press it once more.
+            if (
+                not repressed
+                and "取消" in normalized
+                and "狩猎" in normalized
+                and monotonic() - pressed_at >= QUICK_HUNT_START_REPRESS_SECONDS
+            ):
+                repressed = True
+                if self._quick_hunt_click_ocr(
+                    [r"狩猎"],
+                    QUICK_HUNT_START_ROI,
+                    1.0,
+                    name=f"{stage}-再按开始狩猎",
+                    require_enabled=True,
+                ):
+                    self.log_info(f"快速狩猎：{stage}按了「狩猎」视窗还在，再按一次。")
+                continue
             if wait.over(frame, monotonic(), loading=is_loading_dark(frame)):
                 break
             self.sleep(0.5)

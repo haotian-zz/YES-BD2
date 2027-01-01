@@ -25,6 +25,31 @@ TERMS_MESSAGE = (
 )
 
 
+# The game's 「确认年龄」 dialog (出生年月日 + 确认), new with v2.40.16: live
+# 2026-12-08 on win4090 it came up once before the title.  The birth date is
+# the player's own: nothing is typed or pressed anywhere (auto-login and the
+# way home), the player is told, like the terms dialog.
+AGE_WORDS = (
+    "确认年龄",
+    "確認年齡",
+    "出生日期",
+    "生年月日",
+    "생년월일",
+    "dateofbirth",
+    "birthdate",
+)
+AGE_MESSAGE = (
+    "游戏在让你确认年龄（填出生年月日）。这要你本人填，"
+    "工具不会替你填日期或按「确认」；请自己填好按确认，按完工具会接着登录。"
+)
+
+
+def age_shown(boxes) -> bool:
+    """The 确认年龄 dialog: its title or the birth-date line."""
+    text = normalize_ocr_text(" ".join(str(getattr(box, "name", "")) for box in boxes or ()))
+    return any(word in text for word in AGE_WORDS)
+
+
 def shown(boxes) -> bool:
     """「全部同意」, or a terms title together with 「同意」.
 

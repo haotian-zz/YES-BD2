@@ -173,6 +173,8 @@ class RunHistoryStoreTest(unittest.TestCase):
                         _record_wish=lambda: None,
                         # No server notice on screen.
                         _close_server_error=lambda: None,
+                        # 每日结算页没结算成，女神像走广场那条路。
+                        _goddess_on_settlement_page=lambda: None,
                         # No 背景模式 battle left on 主页.
                         _repeat_before_start=lambda: False,
                     )

@@ -42,8 +42,12 @@ from src.tasks.map_trade.navigator_constants import (
     CHARACTER_BADGE_WINDOW,
     CHARACTER_CATEGORY_HIGHLIGHT_REGION,
     CHARACTER_CATEGORY_POINT,
+    BAG_FULL_CLOSE_SECONDS,
+    CONSUMABLE_BAG_FULL_MESSAGE,
+    CONSUMABLE_BAG_FULL_WORDS,
     EVENT_CARD_CHARACTER_NUMBERS,
     FIRST_CARD_CONFIRM_REGION,
+    TALK_SKIP_CONFIRM_REGION,
     FIRST_CARD_DIALOG_REGION,
     FIRST_CARD_INSERT_REGION,
     FIRST_CARD_PAID_DIALOG_MESSAGE,
@@ -132,6 +136,8 @@ from src.utils.cartridge_quick_switch import (
     page_names_read,
 )
 from src.utils.colour_rules import switch_knob_side, switch_yellow_ratio
+from src.utils.ocr_utils import keyword_read
+from src.utils import story_push
 from src.utils.press_confirm import RETRY_AFTER_SECONDS, press_and_confirm
 from src.utils.settle import wait_settled
 from src.utils.wait_limits import STUCK_SECONDS
@@ -2356,6 +2362,48 @@ class StoryCardNavigationMixin:
         )
         return None
 
+    def _skip_story_talk(self, frame: np.ndarray) -> bool:
+        """A card whose story was never played opens on its talk (bd2 session
+        2026-11-01, 角色卡3: 「代号S莎拉」 speech bubbles, F1/F2/F3 top
+        right, read as loading for a minute, then 「进不去」 and home could
+        not be found).  The talk is skipped (F2, then 「跳过对话」's 确认), as
+        主线推图 does, and the card is noted: its skills stay off until the
+        player plays its story (user 2026-11-01: 退出这张卡带)."""
+        if not isinstance(frame, np.ndarray) or frame.ndim != 3 or frame.shape[0] < 100:
+            return False
+        if getattr(self, "story_talk_skipped", False):
+            boxes = self.vision.ocr_boxes(frame, "跳过对话确认", relative_roi=TALK_SKIP_CONFIRM_REGION)
+            texts = [normalize_text(self.vision.simplify(str(getattr(b, "name", "")))) for b in boxes]
+            if any("跳过对话" in text for text in texts):
+                for box, text in zip(boxes, texts):
+                    if text == "确认" and getattr(box, "x", None) is not None:
+                        center = (
+                            round(box.x + box.width / 2),
+                            round(box.y + box.height / 2),
+                        )
+                        self.vision.click_client(center, frame.shape, after_sleep=1.2)  # 不用确认：入场等待下一轮重看画面
+                        self._status("导航状态", "确认跳过卡带剧情对话")
+                        return True
+        frame_1080 = (
+            frame
+            if frame.shape[:2] == (1080, 1920)
+            else cv2.resize(frame, (1920, 1080), interpolation=cv2.INTER_AREA)
+        )
+        if not story_push.talk_shown(frame_1080):  # 有备案：只是看有没有剧情对话，没有就照常往下走
+            return False
+        self.story_talk_skipped = True
+        self.opening_story_skipped = True  # what the collector looks at
+        # story_push points are 1920x1080; click_client takes frame pixels
+        # (click_reference here is 1280x720: the first live press landed
+        # at x 1920, off the 跳过 button).
+        x, y = story_push.TALK_SKIP_POINT
+        height, width = frame.shape[:2]
+        self.vision.click_client(  # 不用确认：下一轮看「跳过对话」
+            (round(x * width / 1920), round(y * height / 1080)), frame.shape, after_sleep=1.2
+        )
+        self._status("导航状态", "卡带在放剧情对话，按跳过")
+        return True
+
     def enter_probe_story_card(self, probed: ProbedStoryCard) -> NavigationResult:
         """Click the revalidated probe center and confirm a stable sandbox."""
 
@@ -2402,6 +2450,8 @@ class StoryCardNavigationMixin:
                 self.vision.ocr_text(frame, "首次卡带对话", roi=FIRST_CARD_DIALOG_REGION)
             )
         )
+        if all(word in dialog for word in CONSUMABLE_BAG_FULL_WORDS):
+            return self._close_bag_full_dialog(frame, boxes, texts)
         paid = [
             word
             for word in FIRST_CARD_PAID_WORDS
@@ -2409,19 +2459,81 @@ class StoryCardNavigationMixin:
         ]
         if paid:
             return self._refuse_story_card_dialog(frame, paid)
+        if self._click_exact_confirm(frame, boxes, texts):  # 不用确认：等箱庭循环下一帧再看
+            self._status("导航状态", "确认首次卡带对话")
+            return True
+        return False
+
+    @staticmethod
+    def _exact_confirm_point(boxes, texts: list[str]) -> tuple[int, int] | None:
+        """Centre of the OCR box that reads exactly 确认."""
+
         for box, text in zip(boxes, texts):
             attrs = tuple(getattr(box, key, None) for key in ("x", "y", "width", "height"))
             if text != "确认" or any(value is None for value in attrs):
                 continue
             x, y, width, height = (float(value) for value in attrs)
-            self.vision.click_client(
-                (round(x + width / 2), round(y + height / 2)), frame.shape, after_sleep=0.8
+            return round(x + width / 2), round(y + height / 2)
+        return None
+
+    def _click_exact_confirm(self, frame: np.ndarray, boxes, texts: list[str]) -> bool:
+        """Press the OCR box that reads exactly 确认."""
+
+        point = self._exact_confirm_point(boxes, texts)
+        if point is None:
+            return False
+        self.vision.click_client(point, frame.shape, after_sleep=0.8)
+        return True
+
+    def _bag_full_dialog_shown(self) -> bool:
+        """「无法移动：消耗品背包需有空位」 is on a fresh frame."""
+
+        dialog = normalize_text(
+            self.vision.simplify(
+                self.vision.ocr_text(
+                    self.vision.capture(), "首次卡带对话", roi=FIRST_CARD_DIALOG_REGION
+                )
             )
-            if story_skip.says_skip_box(dialog):
-                self.opening_story_skipped = True
-            self._status("导航状态", "确认首次卡带对话")
-            return True
-        return False
+        )
+        return all(word in dialog for word in CONSUMABLE_BAG_FULL_WORDS)
+
+    def _close_bag_full_dialog(
+        self, frame: np.ndarray, boxes, texts: list[str]
+    ) -> NavigationResult:
+        """「无法移动：消耗品背包需有空位」: close it and stop the move."""
+
+        evidence = "-"
+        try:
+            evidence = self.task.save_frame("map_bag_full_dialog", frame).name
+        except (OSError, ValueError) as exc:
+            self.task.log_warning(f"诊断截图保存失败：{exc}")
+        # bd2 session 2026-11-19: the 确认 pressed 0.5 s after the notice came
+        # up was lost and the notice stayed, so the way home could not read the
+        # page.  Only a notice is closed here: pressed again while it is shown.
+        point = self._exact_confirm_point(boxes, texts)
+        if point is None:
+            outcome = "没找到确认按钮"
+        else:
+            pressed = press_and_confirm(
+                "消耗品背包满提示的确认",
+                lambda: self.vision.click_client(point, frame.shape, after_sleep=0.8),
+                lambda: not self._bag_full_dialog_shown(),
+                still_before=self._bag_full_dialog_shown,
+                sleep=self.task.sleep,
+                log=self.task.log_info,
+                timeout=BAG_FULL_CLOSE_SECONDS,
+            )
+            outcome = (
+                "已按确认关掉提示"
+                if pressed
+                else f"按了{pressed.presses}次确认提示还在"
+            )
+        self.task.log_warning(
+            f"{CONSUMABLE_BAG_FULL_MESSAGE}：游戏提示「消耗品背包需有空位，才能前往战斗区域」，"
+            f"{outcome}（截图 {evidence}）。"
+        )
+        self._status("导航状态", CONSUMABLE_BAG_FULL_MESSAGE)
+        return NavigationResult(False, ScreenState.UNKNOWN, CONSUMABLE_BAG_FULL_MESSAGE)
 
     def _skip_opening_story(self, frame: np.ndarray) -> bool:
         """The cartridge's opening story, or its 「跳过对话」 box, on the way in:

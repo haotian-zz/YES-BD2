@@ -435,6 +435,36 @@ class DailyTaskHelperTest(unittest.TestCase):
         # The re-presses are held longer than a normal click.
         self.assertEqual([0.15, 0.15], holds)
 
+    def test_guild_join_page_skips_the_sign_in(self):
+        # No guild: the entry opens 申请列表/创建公会 (bd2 session 2026-10-22).
+        task = object.__new__(DailyTask)
+        task.config = {"公会入口阈值": 0.78}
+        task.capture_frame = lambda: np.zeros((10, 10, 3), dtype=np.uint8)
+        task.info_set = lambda *_args, **_kwargs: None
+        task.log_info = lambda *_args, **_kwargs: None
+        task.sleep = lambda *_args, **_kwargs: None
+        task._match = lambda _frame, spec: (
+            MatchResult(0.9, (0, 0), (1, 1), pixel_score=0.9)
+            if spec is GUILD_TEMPLATE
+            else MatchResult(-1.0, (0, 0), (0, 0))
+        )
+        clicks = []
+        task._click_reference = lambda x, y, **_kwargs: clicks.append((x, y))
+        task._wait_guild_page = lambda _timeout: ("not_joined", "申请列表 创建公会")
+        task._wait_for_home_confirmation = lambda *_args, **_kwargs: True
+
+        self.assertEqual(STEP_SKIPPED, DailyTask.run_guild_sign_in(task))
+        self.assertEqual([(370, 155), (100, 50)], clicks)
+
+    def test_guild_page_reader_names_the_join_page(self):
+        task = object.__new__(DailyTask)
+        task.capture_frame = lambda: np.zeros((10, 10, 3), dtype=np.uint8)
+        task.sleep = lambda *_args, **_kwargs: None
+        task._ocr_text = lambda *_args, **_kwargs: "公会 申请列表 推荐公会 创建公会"
+        task._keyword_match_count = lambda text, words: sum(1 for w in words if w in text)
+
+        self.assertEqual("not_joined", DailyTask._wait_guild_page(task, 0.0)[0])
+
     def test_guild_entry_is_not_pressed_again_once_home_is_gone(self):
         # Loading (home gone, guild page not yet up): wait, never re-press.
         task = object.__new__(DailyTask)
@@ -999,14 +1029,19 @@ class DailyTaskHelperTest(unittest.TestCase):
             (1599 / 1920, 963 / 1080, 1720 / 1920, 1018 / 1080),
             QUICK_HUNT_BUTTON_ROI,
         )
+        # Both reach 845: above 20 hunts the dialog grows and the buttons
+        # move from y≈783 to y≈810 (live 2026-12-03, 180 free rice).
         self.assertEqual(
-            (623 / 1920, 257 / 1080, 1298 / 1920, 826 / 1080),
+            (623 / 1920, 257 / 1080, 1298 / 1920, 845 / 1080),
             QUICK_HUNT_COUNT_ROI,
         )
         self.assertEqual(
             (963 / 1920, 762 / 1080, 1136 / 1920, 845 / 1080),  # 2026-12-03 note line
             QUICK_HUNT_START_ROI,
         )
+        for button_y in (783, 810):
+            self.assertLess(QUICK_HUNT_START_ROI[1], (button_y - 18) / 1080)
+            self.assertGreater(QUICK_HUNT_START_ROI[3], (button_y + 18) / 1080)
         self.assertEqual(
             (857 / 1920, 965 / 1080, 1055 / 1920, 1019 / 1080),
             QUICK_HUNT_REWARD_ROI,
@@ -1996,19 +2031,33 @@ class DailyTaskHelperTest(unittest.TestCase):
         )
         self.assertEqual("['公会签到', '我的小屋', '一键收菜', '游戏内容奖励']", infos["完成"])
 
-    def test_a_failed_step_off_home_is_not_tried_again(self):
-        task, calls, _infos = self._run_task(False, home_back=False)
+    def test_a_failed_step_off_home_is_tried_again_once_home_is_back(self):
+        # bd2 会话 2026-10-27: the 小屋 press opened a SEASON shop page.
+        task, calls, infos = self._run_task(False, home_back=False)
+        results = iter((False, True))
+        task.run_guild_sign_in = lambda: calls.append("guild") or next(results)
 
         with patch("src.tasks.DailyTask.recover_to_home", return_value=True):
+            self.assertTrue(DailyTask.run(task))
+        self.assertEqual(2, calls.count("guild"))
+        self.assertEqual("['公会签到', '一键收菜', '游戏内容奖励']", infos["完成"])
+
+    def test_a_failed_step_whose_way_home_fails_is_not_tried_again(self):
+        task, calls, _infos = self._run_task(False, home_back=False)
+
+        with patch("src.tasks.DailyTask.recover_to_home", return_value=False) as recover:
             self.assertFalse(DailyTask.run(task))
         self.assertEqual(1, calls.count("guild"))
+        recover.assert_called_once_with(task)
 
     def test_daily_run_goes_home_after_a_failed_step_left_elsewhere(self):
         task, calls, _infos = self._run_task(RuntimeError("boom"), home_back=False)
 
         with patch("src.tasks.DailyTask.recover_to_home", return_value=True) as recover:
             self.assertFalse(DailyTask.run(task))
-        recover.assert_called_once_with(task)
+        # Home again before the retry, and again after it.
+        self.assertEqual(2, recover.call_count)
+        self.assertEqual(2, calls.count("guild"))
         self.assertEqual(["business", "content"], calls[-2:])
 
     def test_daily_run_stops_when_home_cannot_be_confirmed_after_a_failure(self):

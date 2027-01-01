@@ -208,6 +208,14 @@ def current_size(executor) -> tuple[int, int] | None:
     return width, height
 
 
+def near_miss(size: tuple[int, int] | None) -> tuple[int, int] | None:
+    """The supported size ``size`` is a pixel or two off from, else None."""
+    if size is None or tuple(size) in SUPPORTED_SIZES:
+        return None
+    for w, h in SUPPORTED_SIZES:
+        if abs(int(size[0]) - w) <= TOLERANCE and abs(int(size[1]) - h) <= TOLERANCE:
+            return w, h
+    return None
 def window_size(executor) -> tuple[int, int] | None:
     """The game window's own size: ``current_size`` plus the black bars that
     are cut off every picture (src/compat/letterbox_capture.py)."""
@@ -338,7 +346,8 @@ def resize_to_fix(executor, target: tuple[int, int] = FIX_SIZE, fit_screen: bool
         result = resize_game_window(manager, target, executor=None, **extra)
     except Exception as exc:
         return str(exc) or type(exc).__name__
-    if getattr(result, "changed", False):
+    # A snap to the size it nearly had (_snap_to) is not put back afterwards.
+    if getattr(result, "changed", False) and tuple(target) == FIX_SIZE:
         _to_restore.clear()
         _to_restore.update(
             id=next(_restore_ids),
@@ -461,6 +470,10 @@ def fix_or_warn(
     True when the game is still at an untested size; the run goes on either way.
     """
     executor = getattr(task, "executor", None)
+    snap = near_miss(current_size(executor))
+    if snap is not None:
+        _snap_to(task, executor, snap, resize=resize, sleep=sleep, monotonic=monotonic)
+        return False
     size = unsupported_size(executor)
     if size is None:
         _size_is_fine()
@@ -535,6 +548,32 @@ def _square_up(task, resize, sleep, monotonic) -> None:
     text = squared_up_message(size, target)
     task.info_set(NOTICE_KEY, text)
     task.log_info(text)
+
+
+def _snap_to(task, executor, target, *, resize, sleep, monotonic) -> None:
+    """A window a pixel or two off a supported size is set to it exactly.
+
+    bd2 session 2026-10-31: the game came up at 1918x1080 (its frame at
+    x=-7); the 抽抽乐 entry on the home page took no click there, twice,
+    and took the first one once the window was 1920x1080 again.  Within
+    TOLERANCE it is still a supported size, so a failure here is only
+    logged and the run goes on.
+    """
+    size = current_size(executor)
+    now = monotonic()
+    if _last_failed_fix["at"] and now - _last_failed_fix["at"] < NOTIFY_GAP_SECONDS:
+        return
+    reason = (resize or resize_to_fix)(executor, target)
+    if not reason and _wait_for_supported(executor, sleep, monotonic, exact=target):
+        task.log_info(
+            f"游戏画面是 {size[0]}×{size[1]}，差了一两个像素，已调成 {target[0]}×{target[1]}。"
+        )
+        return
+    _last_failed_fix.update(at=now, reason=reason)
+    task.log_info(
+        f"游戏画面是 {size[0]}×{size[1]}，想调成 {target[0]}×{target[1]} 没成功"
+        f"（{reason or '调整后大小没变'}），照常执行。"
+    )
 
 
 # Runs going on inside ``fixed_for_run``: while one does, a size the window

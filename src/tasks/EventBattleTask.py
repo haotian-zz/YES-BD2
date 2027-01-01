@@ -106,11 +106,14 @@ DEFEAT_LEAVE_ATTEMPTS = 3
 DEFEAT_BLANK_POINT = (960, 140)
 # Out of battle, with neither result screen read, this long: a screen the
 # watch does not know (the chain normally moves on within a few seconds).
-# Leo 2026-10-14 「認不出畫面要等30秒太久 8秒就可以了」.  Only one blank-area
-# tap is tried there, never Esc or a button: a skill animation that hides the
+# Leo 2026-10-14 「認不出畫面要等30秒太久 8秒就可以了」.  Only blank-area
+# taps (UNKNOWN_END_TAPS) are tried there, never Esc or a button: a skill animation that hides the
 # battle text must not get a pause menu, and the battle is never ended.  The
 # battle text coming back counts as still fighting.
 UNKNOWN_END_SECONDS = 8.0
+# bd2 会话 2026-11-06: a first clear showed a full-screen costume picture
+# with no text before VICTORY, and one blank tap did not take it away.
+UNKNOWN_END_TAPS = 3
 # Between two battles of the game's own chain (第3次 of 共5次 done) there is
 # no battle text: the camera pans, VICTORY shows, the screen fades and the
 # next battle loads.  A player's 1080p HDR PC (v0.2.31, 2026-11-05) took
@@ -1795,7 +1798,7 @@ class EventBattleTask(EventPresetMixin, _ClaimTaskBase):
         busy_at = monotonic()  # last frame in battle or on a known screen
         battle_at = busy_at  # last frame in battle
         still = StillTimer()
-        tapped = False
+        taps = 0
         # A battle of the chain was on screen (its line, its stop button or
         # the game's auto line), whatever the client's wording of the count.
         fought = False
@@ -1824,7 +1827,7 @@ class EventBattleTask(EventPresetMixin, _ClaimTaskBase):
                 defeat_calm = 0
                 busy_at = battle_at = monotonic()
                 still.reset()
-                tapped = False
+                taps = 0
             elif self._defeat_shown(frame):
                 # Two calm frames, as for the win screen.
                 calm = 0
@@ -1849,7 +1852,7 @@ class EventBattleTask(EventPresetMixin, _ClaimTaskBase):
                 if field_battle.auto_on(screen):
                     fought = True
                     busy_at = battle_at = monotonic()
-                    tapped = False
+                    taps = 0
                 elif self._between_battles(
                     frame, screen, seen > 0 or fought, still, monotonic() - battle_at
                 ):
@@ -1859,11 +1862,11 @@ class EventBattleTask(EventPresetMixin, _ClaimTaskBase):
                     # Neither battle nor a result screen it knows.
                     if mode and self._wait_for_stage_page(mode, timeout=0.0, quiet=True):
                         return max(seen, planned)  # the chain came back by itself
-                    if tapped:
+                    if taps >= UNKNOWN_END_TAPS:
                         self._save_flow_diagnostic(f"{self.claim_log_name}_unknown_end")
                         self._failed(
                             f"打完后停在认不出的画面，等了 {UNKNOWN_END_SECONDS:g} 秒、"
-                            "点空白处也没离开"
+                            f"点了 {taps} 次空白处也没离开"
                         )
                         return None
                     self.log_info(
@@ -1872,7 +1875,7 @@ class EventBattleTask(EventPresetMixin, _ClaimTaskBase):
                     self._click_reference(  # 不用确认：接着照常看画面
                         *DEFEAT_BLANK_POINT, after_sleep=1.0
                     )
-                    tapped = True
+                    taps += 1
                     busy_at = monotonic()
             self.sleep(1.5)
         self.log_info("活动每日战斗：自动战斗超时。")

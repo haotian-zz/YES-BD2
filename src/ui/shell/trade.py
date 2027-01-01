@@ -16,6 +16,7 @@ from src.tasks.map_trade.trade_place import (
     TRADE_PLACES,
     trade_place,
 )
+from src.ui.shell.config_form import ConfigForm
 from src.ui.shell import actions, data, motion, start_place, theme
 from src.ui.shell.floating import Floating
 from src.ui.shell.hero import LOW, Hero, StartBox
@@ -581,6 +582,10 @@ class TradePage(Page):
                 rows.addWidget(Separator())
             rows.addWidget(line)
         self.cook_card.column.addWidget(self.dish_rows)
+        if task is not None and "练料理份数" in task.config:
+            self.cook_card.column.addWidget(
+                ConfigForm(task, keys=["练料理份数"], labels={"练料理份数": "都做不了时练料理（份）"})
+            )
         self.cook_card.column.addStretch(1)
 
     def _toggle_dish(self, key: str, name: str) -> None:

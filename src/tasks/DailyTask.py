@@ -115,6 +115,10 @@ GUILD_POPUP_TAP_SECONDS = 1.5
 SETTLE_STEP_KEYS = ("执行一键收菜", "执行游戏内容奖励")
 
 
+# 未加入公会时公会入口打开的是加入/创建页（win4090 bd2 会话 2026-10-22 实测
+# OCR「申请列表 创建公会」）：没有可签到的公会，跳过而不是记为失败。
+GUILD_NOT_JOINED_KEYWORDS = ["申请列表", "创建公会"]
+
 class DailyTask(daily_settle.DailySettleMixin, QuickHuntConfigMixin, BaseBD2Task):
     recover_home_on_failure = True
     start_from_home = True
@@ -272,13 +276,20 @@ class DailyTask(daily_settle.DailySettleMixin, QuickHuntConfigMixin, BaseBD2Task
             # covered home under 公会/小屋 and all three steps failed).
             home_lost = False
             if not result:
-                if self._wait_for_home_confirmation(f"{name}失败后主页确认", timeout=3.0):
+                at_home = self._wait_for_home_confirmation(f"{name}失败后主页确认", timeout=3.0)
+                # A step that ended on another page is tried again too once
+                # home is back (bd2 会话 2026-10-27: the 小屋 press right after
+                # login opened a SEASON shop page; the back press reached home
+                # but 小屋签到 was left failed).  The last step still leaves
+                # the game where it is.
+                if not at_home and name != enabled[-1]:
+                    at_home = self._recover_home_after_failed_step(name)
+                home_lost = not at_home
+                if at_home:
                     self.log_info(f"{name}：没成功，已回到主页，再试一次。")
                     self._step_why = ""
                     self._home_lost_after_done = False
                     result = self._run_step(name, func)
-                else:
-                    home_lost = True
             if result == STEP_SKIPPED:
                 skipped.append(name)
             elif result:
@@ -294,11 +305,8 @@ class DailyTask(daily_settle.DailySettleMixin, QuickHuntConfigMixin, BaseBD2Task
                 # on home stops the rest (finding 24).
                 if name == enabled[-1]:
                     continue
-                back_home = (
-                    self._recover_home_after_failed_step(name)
-                    if home_lost
-                    else self._home_after_failed_step(name)
-                )
+                # home_lost: the way back already failed once above.
+                back_home = not home_lost and self._home_after_failed_step(name)
                 if not back_home:
                     stop_remaining = True
                     self.log_info(f"{name} 失败后未能确认回到主页，停止剩余子任务。")
@@ -451,7 +459,7 @@ class DailyTask(daily_settle.DailySettleMixin, QuickHuntConfigMixin, BaseBD2Task
                 return True
             self.sleep(0.5)
 
-    def _visit_guild(self, linger: bool) -> bool:
+    def _visit_guild(self, linger: bool) -> bool | str:
         """Enter the guild page from home and come back.
 
         ``linger``: the entry was marked, so the sign-in panel is waited for
@@ -497,6 +505,13 @@ class DailyTask(daily_settle.DailySettleMixin, QuickHuntConfigMixin, BaseBD2Task
             load=True,
         )
         self.info_set("公会签到 OCR", text or "-")
+        if state == "not_joined":
+            self._status_set("公会判断", "未加入公会")
+            self._status_set("公会签到成功", "否")
+            self.log_info("公会签到：打开的是加入/创建公会页面（未加入公会），跳过公会签到。")
+            if not self._return_home_from_guild():
+                return self._home_after_done("公会签到")
+            return STEP_SKIPPED
         self._status_set("公会签到成功", "是" if state else "否")
         if state is None:
             self.log_info(
@@ -533,7 +548,8 @@ class DailyTask(daily_settle.DailySettleMixin, QuickHuntConfigMixin, BaseBD2Task
         return True
 
     def _wait_guild_page(self, timeout: float, load: bool = False) -> tuple[str | None, str]:
-        """"toast" (签到成功 shown), "page" (guild page UI) or None.
+        """"toast" (签到成功 shown), "page" (guild page UI), "not_joined" (the
+        join/create page of an account without a guild) or None.
 
         The sign-in words count only over the guild page itself: event login
         popups use the same words (player 2026-10-21, many popups on entry:
@@ -549,6 +565,8 @@ class DailyTask(daily_settle.DailySettleMixin, QuickHuntConfigMixin, BaseBD2Task
             text = self._ocr_text(frame, name="公会页面")
             page_hits = self._keyword_match_count(text, GUILD_PAGE_KEYWORDS)
             toast = self._keyword_match_count(text, GUILD_SUCCESS_KEYWORDS) >= 1
+            if not page_hits and self._keyword_match_count(text, GUILD_NOT_JOINED_KEYWORDS) >= 2:
+                return "not_joined", text
             if toast and page_hits >= 1:
                 return "toast", text
             if page_hits >= 2:

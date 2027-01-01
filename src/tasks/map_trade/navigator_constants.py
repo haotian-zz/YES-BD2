@@ -1386,6 +1386,9 @@ FIRST_CARD_SKIP_TEMPLATE = TemplateSpec(
     roi=(915, 9, 265, 68),
 )
 FIRST_CARD_CONFIRM_REGION = (626, 368, 186, 293)
+# 「跳过对话 / 是否结束剧情观看？」 with 取消 / 确认 (确认 at 1045,780 or
+# 1044,628 in 1080p, src/utils/story_push.py SKIP_CONFIRM_ROI), as fractions.
+TALK_SKIP_CONFIRM_REGION = (0.3, 0.3, 0.7, 0.85)
 # A 确认 seen while waiting to enter a card is pressed only when the button
 # reads exactly 确认 and the dialog around it names nothing that buys or uses
 # something up; such a dialog stops the step instead (review #11).
@@ -1394,6 +1397,14 @@ FIRST_CARD_PAID_WORDS = ("购买", "钻石", "鸡尾酒", "消耗", "使用", "�
 # The story's 「跳过对话」 box (1280x720), whole: its title and question.
 STORY_SKIP_BOX_REGION = (333, 80, 614, 547)
 FIRST_CARD_PAID_DIALOG_MESSAGE = "进入卡带时出现可能花费资源的确认框，没有按确认"
+# 「无法移动 / 消耗品背包需有空位，才能前往战斗区域。」 with a lone 确认 that
+# only closes it (bd2 session 2026-11-18, 第8～10章 主城 -> 战斗区域): its
+# 消耗品 is no cost.  Every battle area waits on the same full bag, so the
+# run stops instead of skipping card after card.
+CONSUMABLE_BAG_FULL_WORDS = ("无法移动", "消耗品背包")
+CONSUMABLE_BAG_FULL_MESSAGE = "消耗品背包满了，进不了战斗区域"
+# The notice closes at once on a press that lands; a lost one is pressed again.
+BAG_FULL_CLOSE_SECONDS = 2.0
 # The card menu itself never opened (主页 → 最近卡带 → 快速切换).  That is the
 # tool's way in failing, not the account missing the card: a 镜中之战 恭喜晋级
 # page over the recent cartridge read as 「第1章进不去，可能还没有这张卡带」 and

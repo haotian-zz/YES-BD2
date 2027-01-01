@@ -179,6 +179,8 @@ PVP_STAGE_BACK_REFERENCE_POINT = (150, 50)
 # Card 1 of the quick bar (40 px higher since 2026-12-03).
 PVP_CARTRIDGE_SLOT_POINT = (152 / REFERENCE_WIDTH, 930 / REFERENCE_HEIGHT)
 PVP_AUTO_BATTLE_SCREEN_ROI = (1470, 910, 170, 150)
+# Pre-battle header (1920x1080): season state (结束) and rank under the medal.
+PVP_SEASON_HEADER_ROI = (220, 10, 420, 90)
 # 「Repeat Battle」 is wider than 自动战斗 (x 1451..1588; 「Rotate」 ends 1433).
 PVP_AUTO_BATTLE_SCREEN_ROI_EN = (1438, 910, 202, 150)
 # Reference ROI for the multiplier value in the main auto-battle popup. The value
@@ -392,6 +394,8 @@ STAGE_RESET_MOVED = "已按，角色走了"
 STAGE_RESET_STILL = "已按，角色没有动"
 STAGE_RESET_SETTLE_SECONDS = 1.5
 STAGE_RESET_NO_MOVE_SECONDS = 4.0
+# The stage gone from view: the pre-battle screen may still be loading.
+PVP_STAGE_LOADING_SECONDS = 6.0
 # 自动战斗弹窗（1920×1080 参考，2026-09-26 实测）。
 PVP_MULTIPLIER_STEP_POINTS = {
     "big_plus": (1034, 534),
@@ -422,6 +426,7 @@ PVP_RANK_CONFIRM_SETTLE_SECONDS = 1.5
 BATTLE_COUNT_MAX = "MAX"
 BATTLE_COUNT_OPTIONS = [BATTLE_COUNT_MAX, *(str(count) for count in range(1, 41))]
 PVP_MAX_ROUNDS = 12
+PVP_FREE_SWITCH_MENU_TRIES = 2
 # Free Blood Cocktails a day: 倍数 x 场数 never asks for more (Leo 2026-10-05:
 # 預設40倍 1場，兩個值相乘不可以超出40，不可以花到付費雞尾酒).
 FREE_COCKTAILS_PER_DAY = 40
@@ -679,6 +684,12 @@ class PVPTask(BaseBD2Task):
                 # Leo 2026-10-05: going back can bring up the rank-down page
                 # (段位下滑) here too; it sat on it until he moved the mouse.
                 # Confirm it the same way as after a battle.
+                self._ensure_pvp_hub_after_leave()
+                return self._return_home_from_pvp_hub()
+            if start_state == "season_ended":
+                self.info_set("状态", "赛季已结束，今天没有可打的。")
+                self.log_completion("镜中之战：赛季已结束，自动战斗不可用，跳过，等下个赛季。")
+                self._click_reference(*PVP_STAGE_BACK_REFERENCE_POINT, after_sleep=1.0)  # 不用确认：下一行 _ensure_pvp_hub_after_leave 确认回到大厅
                 self._ensure_pvp_hub_after_leave()
                 return self._return_home_from_pvp_hub()
             if start_state == "season_settling":
@@ -1521,6 +1532,12 @@ class PVPTask(BaseBD2Task):
                     last_view = None
                     continue
                 if missing >= 3:
+                    # Stepping on it opens the pre-battle screen behind a ~3 s
+                    # 「BROWN DUST II」 loading frame (live 2026-10-23: given up
+                    # 1 s before 阵形设置 showed).
+                    if self._pre_battle_after_loading():
+                        self.info_set("PVP 舞台走位", "加载后进入战前画面")
+                        return True
                     self.log_info("镜中之战：画面中找不到红色舞台。")
                     return False
                 if last_step is None:
@@ -1588,6 +1605,15 @@ class PVPTask(BaseBD2Task):
             # ✕ and the minimap are looked at again.
             expected = predict_after_move(stage, steps) if source == "红色" else None
         return self._nudge_until_pre_battle()
+
+    def _pre_battle_after_loading(self) -> bool:
+        found, _text = self._wait_for_ocr_patterns(
+            [r"自动战斗", r"自动"],
+            timeout=PVP_STAGE_LOADING_SECONDS,
+            name="PVP 战前画面",
+            roi=PVP_AUTO_BATTLE_SCREEN_ROI,
+        )
+        return found
 
     def _reset_before_walk(self, resets_left: int, why: str) -> int:
         """Press 定位修正 for the walk; what is left of the presses after it.
@@ -1725,6 +1751,62 @@ class PVPTask(BaseBD2Task):
         if switched:
             move_mode_note(self, STAGE_MOVE_WASD, first_still)
 
+        # bd2 会话 2026-10-22: both presses on the free switch did nothing
+        # (yellow 0.000 throughout) and the day's PVP was dropped; a rerun a
+        # few minutes later turned it on with one press.  The switch costs
+        # nothing, so the menu is closed and opened once more before giving up.
+        for switch_try in range(PVP_FREE_SWITCH_MENU_TRIES):
+            if not self._open_auto_battle_menu():
+                if getattr(self, "_season_settling_seen", False):
+                    return "season_settling"
+                return "season_ended" if self._season_ended() else "failed"
+            self._free_cocktails_short = False
+            if self._ensure_free_ap_enabled():
+                break
+            self._close_auto_battle_dialogs()
+            if self._free_cocktails_short:
+                # No free cocktail at all: a 1x retry cannot help either.
+                return "free_empty"
+            self._save_flow_diagnostic("pvp_free_switch_unconfirmed")
+            if switch_try + 1 < PVP_FREE_SWITCH_MENU_TRIES:
+                self.log_info("镜中之战：免费鸡尾酒开关没按上，关掉自动战斗菜单重开再试一次。")
+        else:
+            return "failed"
+        if not self._ensure_multiplier(multiplier):
+            self._close_auto_battle_dialogs()
+            return "failed"
+        if not self._select_battle_count(multiplier):
+            self.info_set("当前阶段", "免费鸡尾酒核对失败，取消")
+            self._click_reference(*PVP_DIALOG_CANCEL_POINT, after_sleep=1.0)  # 不用确认：下面读到取消还在就再按
+            if self._free_cocktails_short:
+                # Today's free cocktails are spent at this multiplier: done,
+                # not a failure (live 2026-09-29: 4 left at 18x).
+                self._close_auto_battle_dialogs()
+                return "free_short"
+            self._save_flow_diagnostic("pvp_cost_check_failed")
+            return "failed"
+
+        self._background_on = self._ensure_background_mode()
+        self.info_set("当前阶段", "点击战斗开始")
+        self.info_set("PVP 开始战斗 OCR", "跳过前置 OCR，按固定比例点击")
+        return self._press_battle_start(multiplier)
+
+    def _season_ended(self) -> bool:
+        """The pre-battle header reads 结束 between seasons.
+
+        bd2 session 2026-11-01: 「结束 · 未进入名次」, cocktails 40/40, and
+        three presses on 自动战斗 opened nothing; nothing to fight until the
+        next season, so the day counts as done (user: 记成跳过).
+        """
+        ended, text = self._wait_for_ocr_patterns(
+            [r"结束"], timeout=1.0, name="PVP 赛季状态", roi=PVP_SEASON_HEADER_ROI
+        )
+        if ended:
+            self.log_info(f"镜中之战：赛季已结束（左上读到「{text}」），自动战斗不可用。")
+        return ended
+
+    def _open_auto_battle_menu(self) -> bool:
+        """Press 自动战斗 on the pre-battle screen until its menu shows."""
         menu_roi = self._auto_battle_menu_roi()
         # 2026-09 客户端改版把按钮热区收到图标/背板上（RPT-20260905-201103），
         # OCR 标签中心点击不再打开弹窗；先点校准图标位，未验证到弹窗再兜底
@@ -1773,7 +1855,7 @@ class PVPTask(BaseBD2Task):
             if found_menu:
                 break
             if getattr(self, "_season_settling_seen", False):
-                return "season_settling"
+                return False
             if attempt < PVP_CLICK_VERIFY_ATTEMPTS:
                 self.log_info(
                     f"镜中之战：第{attempt}/{PVP_CLICK_VERIFY_ATTEMPTS}次点击"
@@ -1781,35 +1863,13 @@ class PVPTask(BaseBD2Task):
                 )
         self.info_set("PVP 自动战斗 OCR", menu_text or "-")
         if not found_menu and self._season_ended_shown():
-            return "season_settling"
+            self._season_settling_seen = True
+            return False
         if not found_menu:
             self.log_info("镜中之战：多次点击后自动战斗菜单仍未出现。")
             self._save_flow_diagnostic("pvp_auto_battle_failed")
-            return "failed"
-
-        self._free_cocktails_short = False
-        if not self._ensure_free_ap_enabled():
-            self._close_auto_battle_dialogs()
-            # No free cocktail at all: a 1x retry cannot help either.
-            return "free_empty" if self._free_cocktails_short else "failed"
-        if not self._ensure_multiplier(multiplier):
-            self._close_auto_battle_dialogs()
-            return "failed"
-        if not self._select_battle_count(multiplier):
-            self.info_set("当前阶段", "免费鸡尾酒核对失败，取消")
-            self._click_reference(*PVP_DIALOG_CANCEL_POINT, after_sleep=1.0)  # 不用确认：下面读到取消还在就再按
-            if self._free_cocktails_short:
-                # Today's free cocktails are spent at this multiplier: done,
-                # not a failure (live 2026-09-29: 4 left at 18x).
-                self._close_auto_battle_dialogs()
-                return "free_short"
-            self._save_flow_diagnostic("pvp_cost_check_failed")
-            return "failed"
-
-        self._background_on = self._ensure_background_mode()
-        self.info_set("当前阶段", "点击战斗开始")
-        self.info_set("PVP 开始战斗 OCR", "跳过前置 OCR，按固定比例点击")
-        return self._press_battle_start(multiplier)
+            return False
+        return True
 
     def _close_auto_battle_dialogs(self) -> None:
         """Press a read 取消 on up to two layers (倍率 setting, auto battle).
