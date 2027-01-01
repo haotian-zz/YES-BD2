@@ -28,7 +28,8 @@ not a 主页 task: it neither goes home first nor goes home when it ends.
   遊戲中 is pressed (no other one); the book with all three 完成 ends it.
 - Leo 2026-11-07: a battle still on TURN 1 sixty seconds after it was first
   seen gets the game's auto battle pressed, once (a second way only if that
-  press did nothing).  Otherwise battles stay the player's.
+  press did nothing).  Otherwise battles stay the player's.  Since 12-30 a
+  lost battle fought again is all theirs (「輸過就讓玩家自己打」).
 - Player 2026-12-03 「很久屏幕未变化时需求玩家介入提醒…提示音…弹窗提醒」: every
   wait for the player is a call (src/utils/player_call.py: toast + sound +
   card, also out of the 桌面分身), and a story that has not moved on for
@@ -404,6 +405,9 @@ class MainStoryTask(_ClaimTaskBase):
     status_bar_always = True
     # Start leaves the player's window in front: it runs behind it.
     stays_behind = True
+    # The clone's connection dropped and the game was opened again
+    # (clone_flow._open_after_frozen_game): started over it just goes on.
+    starts_again_after_freeze = True
     # Leo 2026-11-07 「頂部欄不用顯示那麼多資訊 不要重複資訊 不要顯示參數」: the bar
     # says only which screen it is on; scores and points stay in the log.
     status_bar_plain = True
@@ -433,9 +437,7 @@ class MainStoryTask(_ClaimTaskBase):
         return any(win32api.GetAsyncKeyState(button) & 0x8000 for button in borrow.VK_BUTTONS)
 
     def _mouse_quiet(self) -> None:
-        import win32api
-
-        waited = borrow.wait_mouse_quiet(win32api.GetCursorPos, self._mouse_button_held, self._mouse_wait)
+        waited = borrow.wait_mouse_quiet(self._cursor_position, self._mouse_button_held, self._mouse_wait)
         if waited > 2 * borrow.MOUSE_QUIET:
             self.log_info(f"{LABEL}：等鼠标停下 {waited:.1f} 秒。")
 
@@ -594,6 +596,9 @@ class MainStoryTask(_ClaimTaskBase):
         player_step: str | None = None  # the quest line while the player does a step
         player_new = ""  # the last other quest read during it
         lost = False  # on the DEFEAT screen, or what follows until a known screen
+        by_hand = False  # a lost battle being fought again: the player's own
+        quest_seen = ""  # the quest line as last read outside a battle
+        lost_quest = ""  # and before the lost battle
         arrived_watch = ArrivedWatch()
         presses = 0  # on this kind of screen; a moving picture does not reset it
         esc_at: float | None = None  # the last-remedy Esc on this screen
@@ -663,6 +668,7 @@ class MainStoryTask(_ClaimTaskBase):
                     battle_at = now
                     if battle_wait is None:
                         battle_wait = BattleWait(now)
+                        battle_wait.over = by_hand  # no auto, no preset team (YES-BD2 #209)
                     turn_one = screen.turn_one(small, boxes)
                     if (
                         not turn_one
@@ -690,6 +696,14 @@ class MainStoryTask(_ClaimTaskBase):
                         self._press_auto(battle_wait.presses)  # 不用确认：BattleWait 再看 TURN 和 SP，没开始才按第二次
                 elif kind not in (Kind.OTHER, Kind.LOADING):
                     battle_wait = None
+                    # Until it is won or the story is at another quest: a line of
+                    # story or the field may come before the retry.
+                    quest = screen.quest_text(boxes) if kind in (Kind.GUIDE, Kind.FIELD, Kind.PROMPT) else ""
+                    if kind == Kind.DEFEAT:
+                        by_hand, lost_quest = True, lost_quest if by_hand else quest_seen
+                    elif by_hand and (kind == Kind.RESULT or (quest == quest_seen and new_quest(quest, lost_quest))):
+                        by_hand = False
+                    quest_seen = quest or quest_seen
                 arrived_watch.look(kind, screen.arrived(boxes))
                 if kind == Kind.MANUAL and player_step is None:
                     player_step = screen.quest_text(boxes)
@@ -808,7 +822,7 @@ class MainStoryTask(_ClaimTaskBase):
                     # 重新挑战 may ask first: an unknown screen is theirs too.
                     if not lost:
                         lost = True
-                        self._call_player(f"{LABEL}：战斗输了，等你重新挑战，打赢会自动接着推。")
+                        self._call_player(f"{LABEL}：战斗输了，请自己重新挑战。工具不会再按自动战斗，打赢会自动接着推。")
                     self.waiting_for_player = True
                     self.info_set("状态", "战斗失败")
                     last_change = battle_at = now

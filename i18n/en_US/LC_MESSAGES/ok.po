@@ -2881,9 +2881,6 @@ msgstr "Map runs stopped without pressing any skill."
 msgid "选一张头像图片"
 msgstr "Pick a picture"
 
-msgid "开跑时关掉游戏声音，跑完恢复"
-msgstr "Turns the game sound off when a run starts and back on when it ends"
-
 msgid "本周代跑 {time}"
 msgstr "Ran for you this week: {time}"
 
@@ -4488,8 +4485,11 @@ msgstr "Daily Settlement · click to enlarge"
 msgid "公会签到"
 msgstr "Guild Check-in"
 
-msgid "进入公会领取每日签到奖励。"
-msgstr "Enter the guild and claim the daily check-in reward."
+msgid "进入公会领取每日签到奖励，再进一次我的小屋（有的活动任务要去）。"
+msgstr "Enter the guild and claim the daily check-in reward, then open My Room once (some event missions ask for it)."
+
+msgid "从主页进一次我的小屋再回来，有的活动任务要去。"
+msgstr "Opens My Room once from the home screen and comes back; some event missions ask for it."
 
 msgid "需要你操作"
 msgstr "Your turn"
@@ -4746,8 +4746,8 @@ msgstr "Weekly Steal"
 msgid "偷窃"
 msgstr "Steal"
 
-msgid "进剧情卡带找名单上的 NPC，按 F 后用每个会偷窃的角色各偷一次金币（每次花 4 个结晶，每周一次）。"
-msgstr "Goes into the Story Packs to the listed NPCs, presses F and steals Gold once with every character that can steal (4 crystals each time, once a week)."
+msgid "进剧情卡带找名单上的 NPC，按 F 后用每个会偷窃的角色各偷一次金币（每次花 4～5 个结晶，每周一次）。"
+msgstr "Goes into the Story Packs to the listed NPCs, presses F and steals Gold once with every character that can steal (4-5 crystals each time, once a week)."
 
 msgid "分身里的工具 {seconds} 秒还没打开，会继续等它。一直没打开的话，请在分身里自己打开 YES-BD2；还是不行请把 {folder} 里的 viewer.log 传给我们"
 msgstr "The tool on the Clone Desktop hasn't opened after {seconds} seconds. It will keep waiting. If it never opens, open YES-BD2 there yourself. If that doesn't work, send us viewer.log from {folder}"
@@ -4758,8 +4758,8 @@ msgstr "The tool on the Clone Desktop never opened, so nothing ran this time. Op
 msgid "跑图时顺便偷窃"
 msgstr "Steal while farming maps"
 
-msgid "跑图到每章的城镇时顺便偷这章名单上的 NPC（每周一次，每次花 4 个结晶），跑完再去没顺路的章节补偷；开了以后一键日常里排在跑图后面的「偷窃」只补跑图没偷到的。"
-msgstr "When the map run reaches each chapter's town, it also steals from that chapter's listed NPCs (once a week, 4 crystals each time), then after the map run steals from the chapters it did not pass; with this on, Daily Run's 「Steal」 right after the map run only steals what the map run did not."
+msgid "跑图到每章的城镇时顺便偷这章名单上的 NPC（每周一次，每次花 4～5 个结晶），跑完再去没顺路的章节补偷；开了以后一键日常里排在跑图后面的「偷窃」只补跑图没偷到的。"
+msgstr "When the map run reaches each chapter's town, it also steals from that chapter's listed NPCs (once a week, 4-5 crystals each time), then after the map run steals from the chapters it did not pass; with this on, Daily Run's 「Steal」 right after the map run only steals what the map run did not."
 
 msgid "跑图时会顺便偷窃，这里不另外跑"
 msgstr "Stealing is done during the map run, not separately here"
@@ -5280,12 +5280,6 @@ msgstr "Mercenary Bracelet"
 msgid "开始搓粉"
 msgstr "Start crafting"
 
-msgid "接着搓粉"
-msgstr "Continue"
-
-msgid "再做一轮"
-msgstr "Do another round"
-
 msgid "正在搓粉"
 msgstr "Crafting"
 
@@ -5297,18 +5291,6 @@ msgstr "Crafting in the clone"
 
 msgid "已选 {n} 种"
 msgstr "{n} selected"
-
-msgid "约花 {n} 金币"
-msgstr "About {n} gold"
-
-msgid "已得到 {n} 粉末"
-msgstr "{n} powder so far"
-
-msgid "进度从头算"
-msgstr "Reset progress"
-
-msgid "把选中的几种已经做的件数归零，下次开始重新做满"
-msgstr "Sets the pieces already made of the selected gear back to 0; the next start makes the full amount again"
 
 msgid "强化到 +几再分解；越高一件给的粉末越多，花的金币也越多"
 msgstr "The + level to reach before dismantling. Higher gives more powder per piece and costs more gold"
@@ -5325,14 +5307,11 @@ msgstr "Crafting list"
 msgid "在搓粉页选的装备，各自的强化等级和件数。"
 msgstr "The gear chosen on the powder page, each with its level and amount."
 
-msgid "先点要做的装备（可以多选），再设每一种强化到 +几、做几件。按开始后工具在游戏的「装备制作」一次做完制作、强化和分解。\n只分解这次做出来的装备，背包里原有的不会动。\n中途停下也没关系，下次开始会从停下的地方接着做。"
-msgstr "Click the gear to craft (several are fine), then set the + level and the amount for each. After Start, the tool crafts, enhances and dismantles in one go on the game's craft page.\nOnly the pieces just made are dismantled; gear already in the bag is never touched.\nStopping halfway is fine: the next start goes on where it stopped."
+msgid "先点要做的装备（可以多选），再设每一种强化到 +几、做几件。按开始后工具在游戏的「装备制作」一次做完制作、强化和分解。\n只分解这次做出来的装备，背包里原有的不会动。\n每次按开始都从 0 件重新算起。"
+msgstr "Click the gear to craft (several are fine), then set the + level and the amount for each. After Start, the tool crafts, enhances and dismantles in one go on the game's craft page.\nOnly the pieces just made are dismantled; gear already in the bag is never touched.\nEvery press of Start counts from 0 again."
 
 msgid "选装备"
 msgstr "Choose gear"
-
-msgid "强化到几、做几件"
-msgstr "Level and amount"
 
 msgid "装备"
 msgstr "Gear"
@@ -5346,14 +5325,8 @@ msgstr "Amount"
 msgid "进度"
 msgstr "Progress"
 
-msgid "大约得到粉末"
-msgstr "Powder (about)"
-
 msgid "已做 {n}"
 msgstr "{n} made"
-
-msgid "/ {total} 件"
-msgstr "/ {total}"
 
 msgid "可以直接输入，最多 99,999 件；－ ＋ 一次加减 1,000"
 msgstr "Type a number, up to 99,999; − and + change it by 1,000"
@@ -5817,8 +5790,8 @@ msgstr "Pick Packs"
 msgid "先设好快速狩猎，再按一键进行，抽抽乐、收菜、任务奖励一起领"
 msgstr "Sets up quick hunt, then runs the daily list: draws, crops and mission rewards"
 
-msgid "公会签到，顺便收小屋和酒馆"
-msgstr "Guild check-in, plus cabin and tavern"
+msgid "公会签到，再进一次我的小屋"
+msgstr "Guild check-in, then one visit to My Room"
 
 msgid "用自动战斗打完设置的场数"
 msgstr "Auto battles for the set number of fights"
@@ -5897,9 +5870,6 @@ msgstr "Back to progress"
 
 msgid "每天 3 次免费相遇，顺便领常客满 3 次的钻石，绝不花钻石"
 msgstr "Uses the 3 free encounters a day, claims diamonds from regulars at 3 visits, never spends any"
-
-msgid "约用 {n} 天赋神药"
-msgstr "About {n} Ability Pills"
 
 msgid "Windows 不让 YES-BD2 操作现在这个游戏窗口，点击和按键都会被挡掉。请完全关掉 YES-BD2，再从桌面图标重新打开（不要从别的程序里启动）；还是这样就重新开机再试。要照样跑，就再按一次开始"
 msgstr "Windows does not let YES-BD2 control this game window, so every click and key is blocked. Quit YES-BD2 completely and open it again from its desktop icon (not from inside another program); if it stays like this, restart the PC and try again. To run anyway, press Start once more"
@@ -6207,6 +6177,21 @@ msgstr "{n} h"
 msgid "使用本功能建议须通关，且手动开启所有传送阵，否则高概率报错"
 msgstr "Before using Farming, clear the story and open every teleport circle by hand; otherwise errors are very likely."
 
+msgid "桌面分身断线后，游戏卡住不动了。工具已经关掉它，正在重新打开"
+msgstr "The Clone Desktop's connection dropped and the game froze. The tool closed it and is opening it again."
+
+msgid "桌面分身断线后，游戏卡住不动了。工具已经关掉它，正在重新打开。「{task}」没有做完，回到主页后请再按一次开始"
+msgstr "The Clone Desktop's connection dropped and the game froze. The tool closed it and is opening it again. \"{task}\" was not finished: press Start again once the game is back on Home."
+
+msgid "桌面分身断线后，游戏卡住不动了，工具也关不掉它。请关掉桌面分身，再重新打开"
+msgstr "The Clone Desktop's connection dropped and the game froze, and the tool could not close it. Please close the Clone Desktop and open it again."
+
+msgid "桌面分身画面更顺"
+msgstr "Smoother Clone Desktop picture"
+
+msgid "桌面分身窗口看起来卡时再开（有的电脑约 24 fps 变 30 fps，本来就顺的差别不大），下次打开分身时生效"
+msgstr "Turn on if the Clone Desktop window looks choppy (about 24 to 30 fps on some PCs, little change if it is already smooth). Takes effect the next time you open it."
+
 msgid "净赚 {net} 金币（卖出 {earned}，进货 {spent}）"
 msgstr "{net} gold earned (sales {earned}, stock {spent})"
 
@@ -6225,8 +6210,341 @@ msgstr "Sales gold could not be read"
 msgid "进货花了多少金币没读到"
 msgstr "Stock cost could not be read"
 
-msgid "今天跑商净赚 {n} 金币"
-msgstr "Trade Run earned {n} gold today"
+msgid "魂之盘"
+msgstr "Soul-Wager"
 
-msgid "今天跑商净花 {n} 金币"
-msgstr "Trade Run spent {n} gold today"
+msgid "工具自己买单位、摆棋盘、升级、开战，一盘接一盘打到全部通关。只花盘里发的金币，不消耗体力和钻石。\n你自己打到一半的盘不会动；工具打到一半停下，下次会接着打。"
+msgstr "The tool buys units, places them, upgrades and fights, one board after another until all are cleared. It only spends the coins given inside a run, never stamina or diamonds.\nA run you started yourself is left alone; a run the tool stopped halfway is continued next time."
+
+msgid "棋盘"
+msgstr "Board"
+
+msgid "最远到"
+msgstr "Furthest"
+
+msgid "赢"
+msgstr "Won"
+
+msgid "输"
+msgstr "Lost"
+
+msgid "不消耗体力和钻石"
+msgstr "No stamina or diamonds"
+
+msgid "怎么打"
+msgstr "How to play"
+
+msgid "打哪一盘"
+msgstr "Which board"
+
+msgid "每盘最多打几局"
+msgstr "Most runs per board"
+
+msgid "还没通关的"
+msgstr "Not cleared yet"
+
+msgid "第 1 盘"
+msgstr "Board 1"
+
+msgid "第 2 盘"
+msgstr "Board 2"
+
+msgid "第 3 盘"
+msgstr "Board 3"
+
+msgid "第 4 盘"
+msgstr "Board 4"
+
+msgid "第 5 盘"
+msgstr "Board 5"
+
+msgid "通关过的盘也重打"
+msgstr "Replay a cleared board"
+
+msgid "选了某一盘、它又已经通关时才用得到。重打会先清掉那一盘的通关记录，从第 1 关打起；关着就不动它。"
+msgstr "Only matters when you picked one board and it is already cleared. A replay first wipes that board's clear record and starts at stage 1; off, the board is left alone."
+
+msgid "选「还没通关的」会照顺序一盘接一盘打。"
+msgstr "“Not cleared yet” plays the boards in order, one after another."
+
+msgid "挑战次数用完就重新打这一盘，打满这个局数还没通关就停。"
+msgstr "When the tries run out the board starts over; after this many runs without a clear it stops."
+
+msgid "局"
+msgstr "runs"
+
+msgid "最近的战绩"
+msgstr "Recent fights"
+
+msgid "最近 {n} 场"
+msgstr "The last {n} fights"
+
+msgid "正在打魂之盘"
+msgstr "Playing Soul-Wager"
+
+msgid "自动打魂之盘：自己买单位、摆棋盘、升级、开战，一盘接一盘打到全部通关。不消耗体力和钻石。你自己打到一半的盘不会动。"
+msgstr "Plays Soul-Wager: buys, places and upgrades units and fights, one board after another until all are cleared. No stamina or diamonds. A run you started yourself is left alone."
+
+msgid "结果："
+msgstr "Result:"
+
+msgid "预计："
+msgstr "Estimate:"
+
+msgid "魂之盘是随机发牌，有可能会通关失败，会一直尝试到通关，但就算高难度的关卡也有6成以上通关率"
+msgstr "Soul-Wager deals at random, so a run can fail; the tool keeps trying until the board is cleared, and even the hard boards are cleared in over 60% of runs"
+
+msgid "全部亮着：照顺序打还没通关的。按一盘只打那一盘，再按一下回到全部。"
+msgstr "All lit: the boards not cleared yet, in order. Press one to play only that board, press it again for all."
+
+msgid "打哪几盘"
+msgstr "Boards to play"
+
+msgid "照顺序打还没通关的"
+msgstr "Not cleared yet, in order"
+
+msgid "盘，打到通关"
+msgstr "boards, played until cleared"
+
+msgid "第 {n} 盘"
+msgstr "Board {n}"
+
+msgid "还没通关"
+msgstr "Not cleared"
+
+msgid "女神之泪"
+msgstr "Tear of Goddess"
+
+msgid "精炼粉末"
+msgstr "Refining Powder"
+
+msgid "天赋神药"
+msgstr "Ability Pill"
+
+msgid "火圣石"
+msgstr "Fire Magic Crystal"
+
+msgid "水圣石"
+msgstr "Water Magic Crystal"
+
+msgid "风圣石"
+msgstr "Wind Magic Crystal"
+
+msgid "光明圣石"
+msgstr "Light Magic Crystal"
+
+msgid "黑暗圣石"
+msgstr "Darkness Magic Crystal"
+
+msgid "打完去商店换道具"
+msgstr "Exchange chips in the shop afterwards"
+
+msgid "打完后进魂之盘商店，用通关拿到的筹码换选中的道具，照图上的数字顺序换到筹码用完。只用魂之盘的筹码，不花钻石。"
+msgstr "After the boards the tool opens the Soul-Wager shop and exchanges the chips from clears for the chosen items, in the order of the numbers on the pictures, until the chips run out. Only Soul-Wager chips are used, never diamonds."
+
+msgid "{price} 筹码一次，最多 {limit} 次"
+msgstr "{price} chips each, up to {limit} times"
+
+msgid "换哪些道具"
+msgstr "Items to exchange"
+
+msgid "只在上面那一项打开时有用。"
+msgstr "Only used while the option above is on."
+
+msgid "照点的顺序换，暗的不换"
+msgstr "In the order clicked; grey ones are skipped"
+
+msgid "道具"
+msgstr "Items"
+
+msgid "用装饰币补充次数"
+msgstr "Buy more encounters with Deco Coins"
+
+msgid "免费的 3 次用完后，还有角色能继续聊时，用装饰币补充相遇次数再接着聊。只按装饰币的按钮，认不清楚就不补充，绝不花钻石。"
+msgstr "When the 3 free ones are used up and someone still has more to say, buys encounters with Deco Coins and talks on. Only the Deco Coin button is ever pressed; if it cannot be told for sure, nothing is bought. Never spends diamonds."
+
+msgid "每天补充几次"
+msgstr "How many a day"
+
+msgid "游戏每天最多补充 3 次，手动补充的也算在内。"
+msgstr "The game allows 3 a day at most, counting the ones you buy yourself."
+
+msgid "{time} 到了只跑勾的任务，今天做完的不再跑（镜中之战除外）"
+msgstr "At {time} only the ticked tasks run; those done today are not run again (except Mirror Wars)"
+
+msgid "时间到了，但这个时段勾的任务今天都做完了，所以没有再跑。"
+msgstr "It is time, but everything ticked for this slot is already done today, so nothing was run again."
+
+msgid "每个功能都一样：开跑时关掉游戏声音，跑完恢复"
+msgstr "For every feature: turns the game sound off when a run starts and back on when it ends"
+
+msgid "秒后自动关机"
+msgstr "seconds to shutdown"
+
+msgid "{n} 秒后自动关机"
+msgstr "Shutting down in {n} s"
+
+msgid "取消关机"
+msgstr "Cancel shutdown"
+
+msgid "钓鱼时间到了。不想关机就按「取消关机」。"
+msgstr "Fishing time is up. Press \"Cancel shutdown\" to keep the PC on."
+
+msgid "时间到就关机"
+msgstr "Shut down when time is up"
+
+msgid "小时后收竿并关机"
+msgstr "hours, then shut down"
+
+msgid "{time} 收竿并关机"
+msgstr "Stops and shuts down at {time}"
+
+msgid "钓满设好的小时数、停下来后，倒数 60 秒关机，倒数时可以取消"
+msgstr "Once the set hours are up and it has stopped, the PC shuts down after a 60 s countdown you can cancel"
+
+msgid "打开时会自动选「钓几小时」"
+msgstr "Turning this on picks \"Hours\" for you"
+
+msgid "背包满、卡住或自己按停止都不关机"
+msgstr "The PC stays on if the bag is full, the run gets stuck or you press Stop"
+
+msgid "在桌面分身里钓不会关机"
+msgstr "The PC stays on when fishing in the Clone Desktop"
+
+msgid "点一下游戏马上静音"
+msgstr "Press to mute the game now"
+
+msgid "已静音，点一下恢复声音"
+msgstr "Muted. Press to turn the sound back on"
+
+msgid "自动采集"
+msgstr "Gathering"
+
+msgid "领地采集"
+msgstr "Territory Gathering"
+
+msgid "采到你按停止"
+msgstr "Until you press Stop"
+
+msgid "一直采"
+msgstr "Keep going"
+
+msgid "采几小时"
+msgstr "Hours"
+
+msgid "小时后停"
+msgstr "hours, then stop"
+
+msgid "正在采集"
+msgstr "Gathering"
+
+msgid "开始采集"
+msgstr "Start"
+
+msgid "{n} 停"
+msgstr "Stops {n}"
+
+msgid "第 {n} 轮"
+msgstr "Round {n}"
+
+msgid "下一轮 {n}"
+msgstr "Next round {n}"
+
+msgid "要采什么"
+msgstr "What to gather"
+
+msgid "采矿"
+msgstr "Mining"
+
+msgid "砍树"
+msgstr "Logging"
+
+msgid "点一下就勾选或取消；没盖的地方不用勾"
+msgstr "Click to tick or untick. Leave out a place you have not built."
+
+msgid "这次采到"
+msgstr "Gathered this time"
+
+msgid "小树等长大再砍"
+msgstr "Let small trees grow first"
+
+msgid "小树只给树枝，留到下一轮长大再砍，才拿得到坚硬木材"
+msgstr "Small trees only give Wooden Branch. Left for the next round they grow up and give Sturdy Lumber."
+
+msgid "小树只给树枝，留到下一轮长大再砍，才拿得到坚硬木材。"
+msgstr "Small trees only give Wooden Branch. Left for the next round they grow up and give Sturdy Lumber."
+
+msgid "一键日常也采一轮"
+msgstr "One round in Run All Dailies"
+
+msgid "一键日常会进领地采一轮再回主页；和「今天」页的「领地采集」是同一个开关"
+msgstr "Run All Dailies goes to the Territory for one round and back Home. The same switch as \"Territory Gathering\" on the Today page."
+
+msgid "停下后从领地回主页"
+msgstr "Goes Home from the Territory when it stops"
+
+msgid "自己停下来时（时间到、卡住）发一个通知"
+msgstr "Sends a notification when it stops by itself (time is up, or it got stuck)"
+
+msgid "从主页或领地都能开始，会自己找到采石场和伐木场"
+msgstr "Start it from Home or in the Territory; it finds the quarry and the lumberyard by itself"
+
+msgid "一轮采完等长回来再采，两轮大约隔 10 分钟"
+msgstr "After a round it waits for everything to grow back, about 10 minutes from round to round"
+
+msgid "采的时候也能改设置，马上就照新的"
+msgstr "Settings can be changed while it runs and count at once"
+
+msgid "不花任何东西，也不会盖、卖或搬动领地里的东西"
+msgstr "Costs nothing, and never builds, sells or moves anything in the Territory"
+
+msgid "卡住或找不到地方会停下来告诉你原因"
+msgstr "If it gets stuck or cannot find a place it stops and tells you why"
+
+msgid "采集设置"
+msgstr "Gathering settings"
+
+msgid "领地的矿和树采一轮就回主页，不花任何东西"
+msgstr "One round of the Territory's ores and trees, then Home. Costs nothing."
+
+msgid "进领地，把采石场和伐木场采光，等长回来再采。"
+msgstr "Goes to the Territory, clears the quarry and the lumberyard, and goes again once they have grown back."
+
+msgid "去采石场采矿。"
+msgstr "Mines the ores in the quarry."
+
+msgid "去伐木场砍树。"
+msgstr "Fells the trees in the lumberyard."
+
+msgid "石头"
+msgstr "Rock"
+
+msgid "铁矿石"
+msgstr "Iron Ore"
+
+msgid "银矿石"
+msgstr "Silver Ore"
+
+msgid "金矿石"
+msgstr "Gold Ore"
+
+msgid "树枝"
+msgstr "Wooden Branch"
+
+msgid "普通木材"
+msgstr "Lumber"
+
+msgid "坚硬木材"
+msgstr "Sturdy Lumber"
+
+msgid "连不上桌面分身（Windows 代码 {code}）：这台电脑的 Windows 没有启动分身要用的功能，不是密码的问题。请依序试：重新开机再试 → 在「开始」按钮上点右键选「终端（管理员）」，输入 sfc /scannow 按 Enter，跑完重新开机再试 → 还不行就是这个 Windows 少了这个功能（常见于精简版），请用「这台桌面」跑"
+msgstr "Couldn't reach the Clone Desktop (Windows code {code}): Windows on this PC did not start the feature it needs. It's not a password problem. Try in order: restart the PC and try again → right-click the Start button, choose Terminal (Admin), type sfc /scannow, press Enter, and restart when it finishes → if it still fails, this Windows lacks the feature (common in trimmed versions); run on This desktop instead"
+
+msgid "还不行：在「开始」按钮上点右键选「终端（管理员）」，输入 sfc /scannow 按 Enter，跑完重新开机"
+msgstr "Still failing: right-click the Start button, choose Terminal (Admin), type sfc /scannow, press Enter, and restart when it finishes"
+
+msgid "跑到一半关掉了工具"
+msgstr "The tool was closed partway through"
+
+msgid "游戏守住了自己的窗口大小（{size}），工具改不了。请在游戏里打开 设置 → 图像，在「画面模式」下面勾选「16 : 9」，再试一次。"
+msgstr "The game keeps its own window size ({size}), so the tool can't resize it. In the game, open Settings → Graphics, tick 16 : 9 below Screen Mode, then try again."

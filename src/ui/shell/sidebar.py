@@ -395,8 +395,12 @@ class Sidebar(QWidget):
         ("gacha", "无限抽抽乐", "roulette"),
         # Leo 2026-12-09 「開發釣魚功能」: cast, wait, the reel minigame, sell.
         ("fishing", "自动钓鱼", "fish"),
+        # Leo 2026-12-30 「自动家园采矿砍木头」: the 领地's quarry and forest.
+        ("gather", "自动采集", "pickaxe"),
         # YES-BD2 #166, Leo 2026-12-22: craft, enhance and dismantle N gear for powder.
         ("powder", "自动搓粉", "hammer"),
+        # Leo 2026-12-25 「自動魂之盤」: buys, places and fights by itself.
+        ("soul_wager", "魂之盘", "skull"),
         None,
         # Leo 2026-10-05: the guide sits where new players see it (必看).
         ("guide", "使用说明", "book-open"),

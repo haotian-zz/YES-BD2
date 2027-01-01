@@ -14,7 +14,7 @@ import unittest
 from unittest import mock
 
 from src.utils import clone_desktop
-from src.utils.wait_limits import LOADING_MAX_SECONDS
+from src.utils.clone_desktop import LOGOFF_WAIT_SECONDS
 
 CHILD = 15
 # Measured on the 4K (TerminalServices-LocalSessionManager, 20:39:23.2 -> 20:39:44.1).
@@ -69,6 +69,9 @@ class EndCloneTest(unittest.TestCase):
             mock.patch.object(clone_desktop, "clone_open", side_effect=clone_open),
             mock.patch.object(clone_desktop.subprocess, "run", side_effect=run),
             mock.patch.object(clone_desktop, "time", clock),
+            mock.patch.object(
+                clone_desktop, "ask_capture_to_stop", side_effect=lambda: steps.append("capture stopped")
+            ),
         ):
             ended = clone_desktop.end_clone()
         return ended, clock.now, steps
@@ -81,7 +84,7 @@ class EndCloneTest(unittest.TestCase):
 
     def test_the_viewer_closes_before_the_clone_is_signed_out(self):
         _ended, _waited, steps = self._end(1.0)
-        self.assertEqual(steps, ["viewer closed", ["logoff", str(CHILD)]])
+        self.assertEqual(steps, ["capture stopped", "viewer closed", ["logoff", str(CHILD)]])
 
     def test_the_viewer_tray_icon_is_removed_before_it_is_closed(self):
         """Terminated without this, its 「桌面分身」 icon stayed as a ghost (2K 2026-12-09)."""
@@ -91,14 +94,14 @@ class EndCloneTest(unittest.TestCase):
             side_effect=lambda pid: order.append(("icons", pid)) or 1,
         ):
             _ended, _waited, steps = self._end(1.0)
-        self.assertEqual(order, [("icons", 4242)])  # the pid pids_named gave
-        self.assertEqual(steps[0], "viewer closed")
+        self.assertEqual(order, [("icons", 4242)])
+        self.assertEqual(steps[1], "viewer closed")
 
-    def test_a_clone_that_never_signs_out_is_given_up_at_the_loading_cap(self):
+    def test_a_clone_that_never_signs_out_is_given_up_at_the_cap(self):
         ended, waited, _steps = self._end(None)
         self.assertFalse(ended)
-        self.assertGreaterEqual(waited, LOADING_MAX_SECONDS)
-        self.assertLess(waited, LOADING_MAX_SECONDS + 1)
+        self.assertGreaterEqual(waited, LOGOFF_WAIT_SECONDS)
+        self.assertLess(waited, LOGOFF_WAIT_SECONDS + 1)
 
 
 if __name__ == "__main__":

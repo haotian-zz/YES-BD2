@@ -172,7 +172,7 @@ class FakeGame:
                  stuck_after_fish=(), cast_after_fish=(), stuck_cast=False, sail_minutes=None, ignore_taps=0, spot=0, pin_dy=0, holds=(), ice_at=None,
                  rare=0, legend=0, filter_stuck=False, baits=None, game_auto=False, hide=None, deaf=0.0,
                  ghost_bite=None, repeat_every=0, buy_ask=False, silver=1_000_000, buy_ignored=False, ice_flash=None, splash=None, first_extra=0.03,
-                 refused_fish=(), notice_hud_gone=False, spot_unread=0, edge=None, edge_blocked=()):
+                 refused_fish=(), notice_hud_gone=False, notice_then=None, card_taps=1, spot_unread=0, edge=None, edge_blocked=()):
         self.clock = clock
         # Every Nth minigame screenshot is the one before again (live 2K
         # round 9: ~15 % of looks).
@@ -235,6 +235,11 @@ class FakeGame:
         # ... and after its 確認 the boat stayed without its HUD: H, Space
         # and taps do nothing, Esc opens 返回碼頭 (2K 12-14 13:37-13:51).
         self.notice_hud_gone = notice_hud_gone
+        # YES-BD2 #184: what the game goes on with once the notice is closed
+        # ("card": the fish counts after all, "bar": it is still on).
+        self.notice_then = notice_then
+        # Presses the first result card takes to go (#184 12-24 23:30: 7).
+        self.card_taps = card_taps
         # Minutes of the sail left when the run starts (None: the fixtures' text).
         self.sail_minutes = sail_minutes
         self.sail_from = clock()
@@ -555,7 +560,7 @@ class FakeGame:
         if chr(code) in "WASD":
             key = chr(code).lower()
             self.walks.append((key, round(seconds, 2)))
-            if key not in self.edge_blocked and self.state == "idle":
+            if self.edge is not None and key not in self.edge_blocked and self.state == "idle":
                 axis, sign = {"w": (1, 1), "s": (1, -1), "a": (0, -1), "d": (0, 1)}[key]
                 self.place[axis] = max(-self.edge, min(self.edge, self.place[axis] + sign * seconds))
         elif code == task_file.SPACE:
@@ -731,11 +736,19 @@ class FakeGame:
         p = (x, y)
         s = self.state
         if s == "result":
-            self.go("fade", 0.6)
+            self.card_taps -= 1
+            if self.card_taps <= 0:
+                self.go("fade", 0.6)
         elif s == "notice" and near(p, 960, 593, 40):
             self.notices_closed += 1
             if self.notice_hud_gone:
                 self.state = "nohud"
+            elif self.notice_then == "card":
+                self.landed += 1
+                self.go("landing", 1.7)
+            elif self.notice_then == "bar":
+                self.hp, self.state = 1, "bar"
+                self.bar_start = self.clock()
             else:
                 self.go("fade", 0.6)
         elif s == "settle" and 500 <= x <= 540 and 835 <= y <= 875:
@@ -861,6 +874,7 @@ def fake_task(game, clock, count=3, sell=True, home=True, spot=None, **options):
     task._send_game_key = game.key
     task._click_reference = game.click
     task.cast_lit = lambda _frame: game.at_edge()
+    task._screen_black = lambda _frame: game.state == "black"  # the made-up frames are mostly black
     task.sleep = lambda seconds: game.tick(max(0.0, float(seconds)))
     task.info = {}
     task.info_set = lambda key, value: task.info.__setitem__(key, value)
@@ -1671,10 +1685,12 @@ class SceneTest(unittest.TestCase):
     def test_charge_ring_on_real_frames(self):
         # The ring has no words: the same on both clients.  Lit at full and
         # nearly empty; dark on idle, with the line out and in a minigame.
-        for name in ("charge_on.png", "charge_low.png"):
+        # The turtle ones: by day in 深渊岔口 its sunlit shell is behind it.
+        for name in ("charge_on.png", "charge_low.png", "charge_on_turtle_day.png"):
             with self.subTest(name=name):
                 self.assertTrue(scene.charge_ring(_embed(name, scene.CHARGE_ROI)))
-        for name in ("charge_off_idle.png", "charge_off_line_out.png", "charge_off_minigame.png"):
+        for name in ("charge_off_idle.png", "charge_off_line_out.png", "charge_off_minigame.png",
+                     "charge_off_turtle_day.png", "charge_off_turtle_line_out.png"):
             with self.subTest(name=name):
                 self.assertFalse(scene.charge_ring(_embed(name, scene.CHARGE_ROI)))
 

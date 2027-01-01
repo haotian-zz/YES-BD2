@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from ok.task.exceptions import FinishedException, TaskDisabledException
 
+from src.tasks import problem_report
 from src.tasks.steal import week_record
 from src.tasks.steal.runner import LOG, StealResult, StealRunner
 from src.tasks.steal.targets import known_targets
@@ -25,7 +26,7 @@ from src.utils.frozen_screen import FrozenScreen, ItemTooLong, watch_over_again
 
 STEAL_IN_MAP_RUN_KEY = "跑图时顺便偷窃"
 STEAL_IN_MAP_RUN_DESCRIPTION = (
-    "跑图到每章的城镇时顺便偷这章名单上的 NPC（每周一次，每次花 4 个结晶），"
+    "跑图到每章的城镇时顺便偷这章名单上的 NPC（每周一次，每次花 4～5 个结晶），"
     "跑完再去没顺路的章节补偷；开了以后一键日常里排在跑图后面的「偷窃」只补跑图没偷到的。"
 )
 # 一键日常 tells its 偷窃 item that 每周跑图 will steal (batch overlay).
@@ -67,10 +68,13 @@ class StealAlongMapRun:
         except FrozenScreen as exc:
             from src.tasks.BaseBD2Task import stuck_reason
 
-            self.task.log_warning(f"{LOG}：{card_id} 顺便偷窃时{stuck_reason(self.task, exc)}，跳过，继续跑图。")
+            why = stuck_reason(self.task, exc)
+            self.task.log_warning(f"{LOG}：{card_id} 顺便偷窃时{why}，跳过，继续跑图。")
+            problem_report.keep_skip_frame(f"{card_id} 顺便偷窃时{why}", own=True)
             watch_over_again(self.task)
         except Exception as exc:  # noqa: BLE001 - the map run goes on
             self.task.log_warning(f"{LOG}：{card_id} 顺便偷窃出错，跳过，继续跑图：{exc!r}")
+            problem_report.keep_skip_frame(f"{card_id} 顺便偷窃出错", own=True)
 
     def catch_up(self) -> StealResult:
         return self.runner.catch_up()

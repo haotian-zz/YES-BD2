@@ -30,13 +30,14 @@ from src.tasks.map_trade.trader_constants import (
     COOKING_BACK_POINT,
     split_items,
 )
-from src.tasks.map_trade.vision import normalize_text
+from src.tasks.map_trade.vision import is_cooking_title, normalize_text
 from src.utils.calibration import FHD_1080
 from src.utils.image_utils import to_gray
-from src.utils.wait_limits import STUCK_SECONDS, StillTimer
+from src.utils.wait_limits import CHANGED_LOAD_SECONDS, LOADING_MAX_SECONDS, STUCK_SECONDS, StillTimer
 from src.utils import ocr_size, player_fix
 from src.utils.stop_exc import reraise_if_stopping
-from src.tasks.map_trade import skill_bar_empty
+from src.tasks.map_trade import skill_layout
+from src.tasks.map_trade.action_icons import ActionIconDetector, selected_skill_group
 
 # The supplied 1920x1080 PC recording shows the complete recipe grid on one
 # page.  Every fixed control below is stored as a ratio; recipe and action
@@ -119,7 +120,15 @@ COOKING_PAGE_TIMEOUT = 10.0
 COOKING_START_TIMEOUT = 6.0
 # The cooking animation may run this long while it moves; a screen still
 # for STUCK_SECONDS ends the wait sooner (Leo 2026-10-14 「頂多等8秒到10秒」).
+# Without a 「制作中.. N%」 on screen; with one, see _CookingProgress.
 COOKING_COMPLETION_TIMEOUT = 40.0
+# A batch of 10000 is 100 server requests (「每次进行100次制作」, 1% each) and
+# took 51 s on a player's PC (YES-BD2 #192: 21% at 10 s, 41% at 21 s, 61% at
+# 31 s, 100% at 49 s): the 40 s above gave every such batch up.  While the
+# percent climbs the batch is waited for, up to this long in all.
+COOKING_BATCH_MAX_SECONDS = 300.0
+# How often the percent is read while the result bar has not come.
+COOKING_PROGRESS_LOOK_SECONDS = 5.0
 # 切换技能组2后等待 UI 稳定、点击制作料理技能的识别窗口、
 # 以及点击数量选项后的停顿。
 COOKING_SKILL_GROUP_SWITCH_SETTLE_SECONDS = 0.5
@@ -265,6 +274,32 @@ def _owned(text: str) -> int | None:
     return int(found.group(1)) if found else None
 
 
+class _CookingProgress:
+    """「制作中.. N%」 of the batch being waited for (YES-BD2 #192).
+
+    A new percent is the game working; the same percent is one server request
+    taking long, waited for like any loading (LOADING_MAX_SECONDS)."""
+
+    def __init__(self, now: float):
+        self.text = ""  # as last read, kept for the warning
+        self.showing = False
+        self.moved_at = now
+        self.look_at = now + COOKING_PROGRESS_LOOK_SECONDS
+
+    def due(self, now: float) -> bool:
+        return now >= self.look_at
+
+    def note(self, text: str, now: float) -> None:
+        self.look_at = now + COOKING_PROGRESS_LOOK_SECONDS
+        self.showing = bool(text)
+        if text and text != self.text:
+            self.text = text
+            self.moved_at = now
+
+    def cooking(self, now: float) -> bool:
+        return self.showing and now - self.moved_at < LOADING_MAX_SECONDS
+
+
 def _character_coverage(expected: str, observed: str) -> float:
     expected_text = normalize_text(expected)
     observed_text = normalize_text(observed)
@@ -363,6 +398,8 @@ class CookingFlowMixin:
         unavailable: list[str] = []
         absent: list[str] = []
         cooked: list[str] = []
+        stopped_at = ""
+        self._cooking_wait_ended = ""
         try:
             self._list_snapshot_cache = None
             if self._enter_cooking_list():
@@ -376,6 +413,7 @@ class CookingFlowMixin:
                             continue
                         self.task.log_warning(f"料理：{recipe} 接着再做时没完成，停止后续料理。")
                         flow_success = False
+                        stopped_at = recipe
                         break
                     if outcome is CookingRecipeOutcome.UNAVAILABLE:
                         unavailable.append(recipe)
@@ -385,6 +423,7 @@ class CookingFlowMixin:
                         continue
                     self.task.log_warning(f"料理：{recipe} 未完成，停止后续料理。")
                     flow_success = False
+                    stopped_at = recipe
                     break
                 practice = int(self.task.config.get(PRACTICE_COOKING_KEY, PRACTICE_COOKING_DEFAULT) or 0)
                 if flow_success and not cooked and practice > 0:
@@ -408,6 +447,13 @@ class CookingFlowMixin:
             if cooked:
                 self.task.log_info(f"料理：本次已完成 {'、'.join(cooked)}。")
             if not flow_success:
+                why = self._cooking_wait_ended
+                if stopped_at and (why or absent):
+                    # 「最后」 of the 问题摘要 is the last warning: a dish that is
+                    # only not in the list hid why it stopped (YES-BD2 #192).
+                    self.task.log_warning(
+                        f"料理：停在 {stopped_at}" + (f"：{why}" if why else "，后面的料理没做") + "。"
+                    )
                 self._status("料理状态", "失败")
         return flow_success
 
@@ -495,7 +541,7 @@ class CookingFlowMixin:
     def _open_cooking_skill(self) -> bool:
         """Click the cooking skill, switching skill groups until it shows."""
 
-        self._cooking_bar_empty = False
+        self._cooking_groups = {}
         if self.vision.click_stable_template(
             COOKING_ICON.template,
             timeout=COOKING_ICON_QUICK_TIMEOUT,
@@ -506,7 +552,6 @@ class CookingFlowMixin:
             # The player's own group (Leo keeps 跑图 on group 2): put back
             # after cooking, never left on the cooking group (4K 2026-10-10).
             self._group_before_cooking = self._read_skill_group()
-        empty_groups = 0
         for index, point in enumerate(COOKING_SKILL_GROUP_POINTS, start=1):
             self._status("料理状态", f"切换技能组{index}")
             self._group_switched = True
@@ -518,22 +563,24 @@ class CookingFlowMixin:
                 after_sleep=0.0,
             ):
                 return True
-            empty_groups += self._bar_shows_empty()
-        # YES-BD2 #168: every group was 1-5 bare 「+」 -- nothing to press.
-        self._cooking_bar_empty = empty_groups == len(COOKING_SKILL_GROUP_POINTS)
+            self._cooking_groups[index] = self._group_holds(index)
         return False
 
-    def _bar_shows_empty(self) -> bool:
-        """This group's slots 1-5 are all bare 「+」 (only asked on the
-        merchant's field, after the cooking icon was not found)."""
+    def _group_holds(self, group: int) -> tuple[str, ...] | None:
+        """What slots 1-5 of ``group`` hold, None when another group is still
+        on screen (a swallowed press) or not all are told for sure (only asked on the merchant's field, after the cooking icon was
+        not found)."""
         capture = getattr(self.vision, "capture", None)
         if not callable(capture):
-            return False
+            return None
         try:
-            return skill_bar_empty.bar_empty(capture())
+            frame = capture()
+            if selected_skill_group(frame) != group:
+                return None
+            return skill_layout.group_holds(ActionIconDetector(self.vision), frame)
         except Exception:  # a frame it cannot read says nothing
             reraise_if_stopping()
-            return False
+            return None
 
     def _say_cooking_skill_missing(self) -> None:
         """No 制作料理 in any group: the player's bar, in their words.
@@ -541,13 +588,27 @@ class CookingFlowMixin:
         YES-BD2 #168 (Leo 2026-12-21 「要讓用戶看摘要知道問題在哪裡」): the
         player read 「三个技能组中都未稳定识别到制作料理技能」 and could not
         tell it was their own empty bar.  The tool's line stays for the
-        author; the 【需要你处理】 line says what to do."""
+        author; the 【需要你处理】 line says what to do.
+
+        YES-BD2 #204: groups 2 and 3 were empty and group 1 held 制作装备, 探查,
+        吸收 and 炼金术, all made out; the player was still told to send a
+        report if the skill was there, and sent one.  Every slot told for sure
+        and none of them 料理 is the player's part, said as such."""
         self.task.log_warning("料理：三个技能组中都未稳定识别到制作料理技能。")
-        if getattr(self, "_cooking_bar_empty", False):
-            # Home and back shows the same empty bar: no redo.
+        held = getattr(self, "_cooking_groups", {})
+        proven = len(held) == len(COOKING_SKILL_GROUP_POINTS) and all(
+            names is not None and "料理" not in names for names in held.values()
+        )
+        if proven:
+            # Home and back shows the same bar: no redo.
+            what = (
+                f"技能栏三组里都没有「制作料理」（{skill_layout.groups_text(held)}）"
+                if any(held.values())
+                else "右下角技能栏三组都是空的（1~5 格都是「+」），没有「制作料理」可以点"
+            )
             player_fix.say(
                 self.task,
-                "右下角技能栏三组都是空的（1~5 格都是「+」），没有「制作料理」可以点",
+                what,
                 "请在游戏里把「制作料理」放到技能栏（哪一组都可以），再跑一次",
                 no_redo=True,
             )
@@ -904,7 +965,7 @@ class CookingFlowMixin:
             relative_roi=COOKING_HEADER_ROI,
             target_height=ocr_size.READ_HEIGHT,
         )
-        if "料理" not in normalize_text(self.vision.simplify(header)):
+        if not is_cooking_title(self.vision.simplify(header)):  # 有备案：等列表的循环里下一轮再看
             return None
         specs = list(COOKING_IDENTITY_SPECS.values())
         last = getattr(self, "_last_list_spec", None)
@@ -1020,7 +1081,7 @@ class CookingFlowMixin:
             relative_roi=COOKING_HEADER_ROI,
             target_height=ocr_size.READ_HEIGHT,
         )
-        if "料理" not in normalize_text(self.vision.simplify(header)):
+        if not is_cooking_title(self.vision.simplify(header)):  # 有备案：等详情的循环里下一轮再看
             return None
         name = self.vision.ocr_text(
             frame,
@@ -1061,7 +1122,7 @@ class CookingFlowMixin:
             relative_roi=COOKING_HEADER_ROI,
             target_height=ocr_size.READ_HEIGHT,
         )
-        if "料理" not in normalize_text(self.vision.simplify(header)):
+        if not is_cooking_title(self.vision.simplify(header)):  # 有备案：没认到就回主页整步再做一次
             return None
         bright_ratio = self.vision.bright_neutral_ratio(frame, COOKING_START_BRIGHT_ROI)
         return CookingDetailSnapshot(
@@ -1188,6 +1249,9 @@ class CookingFlowMixin:
         batches): the bar is the one already on screen before 开始 (same
         count, not gone since, at most COOKING_EARLIER_BAR_HOLD_SECONDS), or
         「製作中」 still shows.  返回 does nothing while a batch cooks.
+
+        ``timeout`` is for a screen without 「制作中.. N%」.  With one, the
+        batch is waited for while its percent climbs (_CookingProgress).
         """
         started = monotonic()
         end_at = started + max(0.0, timeout)
@@ -1195,24 +1259,35 @@ class CookingFlowMixin:
         still = StillTimer()
         earlier_count = trade_detail.result_quantity(earlier_bar, recipe) if earlier_bar else None
         noted = set()
-        last_progress = ""
+        progress = _CookingProgress(started)
+        # ``timeout`` 0 is a single look, also at a batch that still cooks.
+        batch_max = COOKING_BATCH_MAX_SECONDS if timeout > 0 else 0.0
         raw_bar = ""
         while True:
             frame = self.vision.capture()
-            stuck = still.still_for(frame, monotonic()) >= STUCK_SECONDS
-            if stuck:
+            now = monotonic()
+            stuck = still.still_for(frame, now) >= STUCK_SECONDS
+            if progress.due(now) or ((stuck or now >= end_at) and not progress.showing):
                 # A big batch cooks longer than STUCK_SECONDS and only the
                 # small 「製作中.. N%」 changes: the picture looks still
                 # (player v0.4.3 1080p 2026-11-19: 巧克力面包 given up after
-                # 10 s, 返回 then ignored because it still cooked).  A new
-                # percentage is the game working: keep waiting, up to timeout.
-                progress = self._cooking_progress(frame, recipe)
-                if progress and progress != last_progress:
-                    if not last_progress:
-                        self._status("料理状态", f"{recipe} 还在制作中（{progress}），画面少动，继续等")
-                    last_progress = progress
+                # 10 s, 返回 then ignored because it still cooked).
+                was_showing = progress.showing
+                progress.note(self._cooking_progress(frame, recipe), now)
+                if progress.showing and "progress" not in noted:
+                    noted.add("progress")
+                    self._status("料理状态", f"{recipe} 还在制作中（{progress.text}），继续等")
+                if was_showing and not progress.showing:
+                    # Done cooking (or one unread look): time for its bar.
                     still.reset()
                     stuck = False
+                    end_at = max(end_at, now + CHANGED_LOAD_SECONDS)
+            halted = progress.showing and not progress.cooking(now)
+            if progress.showing:
+                stuck = False
+                over = halted or now - started >= batch_max
+            else:
+                over = stuck or now >= end_at
             text = self._cooking_result_bar(frame, recipe, f"料理-{recipe}结果")
             raw_bar = getattr(self, "_last_result_bar_raw", "") or raw_bar
             last_text = text or last_text
@@ -1235,17 +1310,30 @@ class CookingFlowMixin:
                 self._status("料理状态", f"{recipe} 结果已确认：{text}")
                 self._last_cooking_result_text = text
                 return frame
-            if monotonic() >= end_at or stuck:
+            if over:
+                self._cooking_wait_ended = self._cooking_wait_reason(progress, halted, stuck)
                 self.task.log_warning(
                     f"料理：{recipe} 未识别到含料理名和数量的结果条，OCR={last_text or raw_bar or '-'}"
                     + ("（只看到上一批的结果条）" if "earlier" in noted else "")
                     + ("（还显示制作中）" if "cooking" in noted else "")
-                    + (f"（最后看到{last_progress}）" if last_progress else "")
+                    + (f"（最后看到{progress.text}）" if progress.text else "")
                     + (f"（画面 {STUCK_SECONDS:.0f} 秒没动）" if stuck else "")
+                    + (f"（进度 {LOADING_MAX_SECONDS:.0f} 秒没动）" if halted else "")
                     + "。"
                 )
                 return None
             self.task.sleep(COOKING_POLL_INTERVAL)
+
+    @staticmethod
+    def _cooking_wait_reason(progress: _CookingProgress, halted: bool, stuck: bool) -> str:
+        """Why the wait for a batch ended, in the player's words."""
+        if halted:
+            return f"{progress.text}停了 {LOADING_MAX_SECONDS:.0f} 秒没动，可能是网络卡住"
+        if progress.showing:
+            return f"等了 {COOKING_BATCH_MAX_SECONDS / 60:.0f} 分钟还没做完（{progress.text}）"
+        if stuck:
+            return f"按了制作后画面 {STUCK_SECONDS:.0f} 秒没动，没看到做好的提示"
+        return "一直没看到做好的提示"
 
     def _return_from_detail_to_list(self, recipe: str) -> bool:
         detail = self._wait_for_cooking_detail(recipe, 2.0)

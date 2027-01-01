@@ -169,6 +169,8 @@ class DailyBatchTaskTest(unittest.TestCase):
             # Leo 2026-12-03: the 人气投票 tickets (about 28 days), after
             # the daily items, before the long map run.
             "领取人气投票",
+            # Leo 2026-12-30: one round in the 领地, off until it is ticked.
+            "自动采集",
             "每周跑图",
             # Leo 2026-12-07 「偷竊應該也做成小卡片排在跑圖後面」.
             "偷窃",
@@ -176,7 +178,7 @@ class DailyBatchTaskTest(unittest.TestCase):
         from src.tasks.DailyBatchTask import DAILY_BATCH_CHILDREN
 
         self.assertEqual(expected, [c.config_key for c in DAILY_BATCH_CHILDREN])
-        self.assertTrue(all(task.default_config[key] for key in expected))
+        self.assertEqual(["自动采集"], [key for key in expected if not task.default_config[key]])
 
     def test_weekly_map_collection_card_is_shown_in_the_daily_group(self):
         executor = SimpleNamespace(scene=None)
@@ -428,10 +430,18 @@ class DailyBatchTaskTest(unittest.TestCase):
         self.assertIn("完成（1项失败）", task.info.get("状态"))
 
     def test_stop_keeps_children_done_before_it_so_continue_skips_them(self):
+        from ok.task.exceptions import TaskDisabledException
+
+        self._ended_halfway(TaskDisabledException)
+
+    def test_closing_the_tool_halfway_is_the_same_as_stop(self):
+        # YES-BD2 #209: ok-script leaves the run by sys.exit(0) then.
+        self._ended_halfway(SystemExit)
+
+    def _ended_halfway(self, ending):
         # Leo 2026-10-06: stopped during 抽抽乐, 继续 must not redo the
         # children already done.  ok-script sends no task_done on Stop, so
         # the batch records them itself.
-        from ok.task.exceptions import TaskDisabledException
 
         class First:
             pass
@@ -445,7 +455,7 @@ class DailyBatchTaskTest(unittest.TestCase):
         class _StoppedChild(_ChildTask):
             def run(self):
                 super().run()
-                raise TaskDisabledException()
+                raise ending()
 
         calls = []
         stopped = _StoppedChild("gacha", calls)
@@ -465,7 +475,7 @@ class DailyBatchTaskTest(unittest.TestCase):
             set_default_store(store)
             try:
                 with mock.patch("src.tasks.scheduler.default_store", return_value=schedule):
-                    with self.assertRaises(TaskDisabledException):
+                    with self.assertRaises(ending):
                         DailyBatchTask.run(task, RUN_MODE_ALL)
                     reloaded = RunHistoryStore(store.path)
                     self.assertTrue(reloaded.is_completed_today("first"))
@@ -601,6 +611,7 @@ class DailyBatchTaskTest(unittest.TestCase):
         task = self._weekly_batch(calls, {"做完的周常": True, "没做的周常": False})
         self._run_with_week_done(task)
         self.assertIs(False, task.config["做完的周常"])
+        weekly_ticks.ticked_by_player("做完的周常", True)  # as the list does
         task.config["做完的周常"] = True
         calls.clear()
         self._run_with_week_done(task)
@@ -2100,6 +2111,32 @@ class CrashRestartTest(unittest.TestCase):
                 self.assertTrue(DailyBatchTask.run(task))
                 self.open_game.assert_not_called()
                 self.assertEqual(3, len(calls))
+
+
+class GatherOneRoundTest(unittest.TestCase):
+    """Leo 2026-12-30: 一键日常 gathers one round, whatever 停止方式 the
+    page has for its own start button, and leaves that setting alone."""
+
+    def test_one_round_then_home(self):
+        from src.tasks import GatherTask as gather
+
+        seen = []
+        saved = {gather.STOP_KEY: gather.STOP_NEVER, gather.HOME_KEY: False, gather.NOTIFY_KEY: True}
+
+        class Child(_ChildTask):
+            def run(self):
+                seen.append([self.config.get(key) for key in (gather.STOP_KEY, gather.HOME_KEY, gather.NOTIFY_KEY)])
+                return True
+
+        child = Child("自动采集", [])
+        child.config = saved
+        task, _resets = DailyBatchTaskTest().make_task(
+            {gather.GatherTask: child}, (DailyBatchChild("自动采集", gather.GatherTask, on=False),), {"启用": True, "自动采集": True}
+        )
+        self.assertTrue(DailyBatchTask.run(task))
+        self.assertEqual([[gather.STOP_ONCE, True, False]], seen)
+        self.assertEqual(gather.STOP_NEVER, saved[gather.STOP_KEY])
+        self.assertIs(saved, child.config)
 
 
 class JunkAfterGachaFlagTest(unittest.TestCase):

@@ -22,12 +22,14 @@ try:
 except ImportError:  # pragma: no cover - CI without OCR
     ONNXPaddleOcr = None
 
-from src.tasks import story_skip
+from src.tasks import recovery, story_answers, story_skip
+from src.tasks.FreeDiamondTask import section_icon_ys
 from src.tasks.glu_talk import screen as glu_talk
 from src.tasks.map_trade.models import ScreenState
 from src.tasks.map_trade.navigator import Navigator
 from src.tasks.map_trade.vision import Vision
-from src.utils import field_battle, known_popups, pvp_repeat, terms_dialog, title_screen
+from src.tasks.soul_wager import screen as soul_wager
+from src.utils import field_battle, known_popups, pvp_repeat, special_pages, terms_dialog, title_screen
 from src.utils.game_text import to_tool_text
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -47,6 +49,9 @@ TRADE_STATES = {
     "field_nav_menu": ScreenState.SANDBOX,
     # The square beside 洛兹, his 「F 洛兹」 prompt up (YES-BD2 #168 player).
     "merchant_field": ScreenState.SANDBOX,
+    # Its P and H key caps are the field's (going home from it: live 4K 2026-12-25).
+    "soul_wager_lobby": ScreenState.SANDBOX,
+    "arena_lobby": ScreenState.SANDBOX,
     "merchant_menu": ScreenState.MERCHANT_DIALOG,
     # The discount shop's 购买 page (a player's 1080p frame, 2026-11-02):
     # 跑商 presses its back once more, then Esc, only while it reads SHOP.
@@ -65,6 +70,16 @@ TRADE_STATES = {
 }
 
 
+def _words_in(nav, frame, roi):
+    """The words in one area of a 1920x1080 picture, as the tool's own words."""
+    x, y, w, h = roi
+    return [
+        SimpleNamespace(name=to_tool_text(box.name, True), x=box.x, y=box.y, width=box.width, height=box.height)
+        for box in nav.task.ocr(frame=frame)
+        if x <= box.x + box.width / 2 <= x + w and y <= box.y + box.height / 2 <= y + h
+    ]
+
+
 def _glu_talk_scene(nav, frame):
     """The dialog over the middle of the screen (its words, whole-frame read)."""
     x, y, w, h = glu_talk.DIALOG_ROI
@@ -74,6 +89,10 @@ def _glu_talk_scene(nav, frame):
         if x <= box.x + box.width / 2 <= x + w and y <= box.y + box.height / 2 <= y + h
     ]
     return glu_talk.dialog_scene(boxes)
+
+
+def _special(nav, frame) -> str:
+    return special_pages.name(nav.task.ocr(frame=frame), frame.shape[0])
 
 
 def _regulars_book(nav, frame):
@@ -96,6 +115,42 @@ def _regulars_book(nav, frame):
 
 # name -> (check, the pages it says yes on)
 CHECKS = {
+    # One of its pictures has no readable title (YES-BD2 #188): its buttons.
+    "钓鱼码头": (lambda nav, frame: recovery.fishing_screen(nav.vision, frame) == "dock", {"fishing_dock"}),
+    "魂之盘大厅": (
+        lambda nav, frame: soul_wager.is_lobby(_words_in(nav, frame, soul_wager.LIST_ROI)),
+        {"soul_wager_lobby"},
+    ),
+    # The special gameplay's pages by the words on the whole picture: the
+    # login and the way home ask these (player 2026-12-29).
+    "特殊玩法：魂之盘大厅": (lambda nav, frame: _special(nav, frame) == special_pages.SOUL_LOBBY, {"soul_wager_lobby"}),
+    "特殊玩法：魂之盘战斗": (lambda nav, frame: _special(nav, frame) == special_pages.SOUL_FIGHT, {"soul_wager_fight"}),
+    "特殊玩法：黄金竞技场": (lambda nav, frame: _special(nav, frame) == special_pages.ARENA_LOBBY, {"arena_lobby"}),
+    # The paid shop by its column of section icons, whatever the title says
+    # (YES-BD2 #211: a new event section with a new title).
+    "付费商店的分区图示": (lambda nav, frame: bool(section_icon_ys(frame)), {"paid_shop", "paid_shop_event"}),
+    # Its 确认 leaves the fight; the menu's 「离开」 opens it.
+    "特殊玩法：离开战斗的确认": (
+        lambda nav, frame: special_pages.leave_question(nav.task.ocr(frame=frame)) is not None,
+        {"battle_leave_question"},
+    ),
+    "特殊玩法：战斗的暂停菜单": (
+        lambda nav, frame: _special(nav, frame) == special_pages.FIGHT_MENU, {"battle_pause_menu"},
+    ),
+    "魂之盘商店": (
+        lambda nav, frame: soul_wager.shop_stage(
+            _words_in(nav, frame, soul_wager.SHOP_TITLE_ROI),
+            _words_in(nav, frame, soul_wager.SHOP_BUTTONS_ROI),
+        ),
+        {"soul_wager_shop"},
+    ),
+    "魂之盘结果": (
+        lambda nav, frame: soul_wager.read_result(
+            _words_in(nav, frame, soul_wager.RESULT_ROI),
+            _words_in(nav, frame, soul_wager.RESULT_BUTTONS_ROI),
+        ),
+        {"soul_wager_result"},
+    ),
     "主页": (lambda nav, frame: nav._home_confirmation_signals(frame)[0], {"home"}),
     "商人菜单": (lambda nav, frame: nav._merchant_menu_in_frame(frame), {"merchant_menu"}),
     # Going home from the shop presses its back after only this look (and
@@ -117,7 +172,8 @@ CHECKS = {
     "≡菜单": (
         lambda nav, frame: nav._nav_menu_shown(frame),
         # The 立即前往 dialog opens over the still-listed menu.
-        {"field_nav_menu", "travel_dialog_nav_menu", "travel_dialog_square"},
+        # 「付费钻石特别商店」 reads as its 「商店」 row: only asked on the map.
+        {"field_nav_menu", "travel_dialog_nav_menu", "travel_dialog_square", "paid_shop_event"},
     ),
     # 确认 is pressed again only while it reads (player v0.5.39 2026-12-13:
     # left up over the field, the field wait ran out after 45 s).
@@ -132,13 +188,14 @@ CHECKS = {
     # F, M and P are sent only on it: on 主页 F opens the recent cartridge.
     "场景按键": (
         lambda nav, frame: nav._field_keycaps_shown(frame),
-        {"field", "field_nav_menu", "merchant_field"},
+        # The lobby's P and H keys; the way home from it works like the field's.
+        {"field", "field_nav_menu", "merchant_field", "soul_wager_lobby", "arena_lobby"},
     ),
     # 跑商 presses the 价目表's ✕ again, then Esc, only while its title reads,
     # and the sale dialog's ✕ only while 拥有/可购买 read (no picture of the
-    # dialog yet: it may say yes on none of these).
+    # dialog yet).  The paid shop's cards say 可购买 too: only asked at a merchant's.
     "价目表": (lambda nav, frame: _trader(nav)._price_list_open(frame), {"price_list"}),
-    "出售弹窗": (lambda nav, frame: _trader(nav)._sale_dialog_shown(frame), set()),
+    "出售弹窗": (lambda nav, frame: _trader(nav)._sale_dialog_shown(frame), {"paid_shop", "paid_shop_event"}),
     # Only 「点击继续」 is pressed on it, never its 「关闭」 setting (Leo's 4K
     # 2026-10-28 16:02).
     "战斗暂停菜单": (
@@ -193,7 +250,9 @@ CHECKS = {
     ),
     "抽卡结果页": (
         lambda nav, frame: _gacha_result(nav, frame),
-        {"gacha_result"},
+        # 「付费 0」/「免费」 with counts: only asked after a draw, and only its
+        # back arrow is pressed.
+        {"gacha_result", "paid_shop", "paid_shop_event"},
     ),
     # The login's title, also with TOUCH TO START hidden (YES-BD2 #75): its
     # blank upper middle is tapped only there; recovery hands it to the login.
@@ -216,13 +275,22 @@ CHECKS = {
     # caps' letters too (a player 2026-11-09: bright maps were not known).
     "剧情跳过列": (
         lambda nav, frame: _story_row(frame),
-        {"story_scene"},
+        # 末日之书's fight has ⏭ ▶ ‖ there too: the way home tells it by its
+        # words first (recovery._leave_story), nothing else looks in a fight.
+        # A talk at its answers keeps the row, without F2: the way home answers
+        # first (story_skip.leave_story, YES-BD2 #208).
+        {"story_scene", "doom_fight", "talk_answers"},
     ),
     # Enter is pressed on the story's 「跳过对话」 box, on the way into a
     # cartridge and on every way home too (YES-BD2 #177).
     "跳过对话框": (
         lambda nav, frame: getattr(story_skip.reading_of(frame), "kind", None) == story_skip.SKIP_DIALOG,
         {"story_skip_box"},
+    ),
+    # Every way home answers these before anything else (YES-BD2 #208).
+    "谈心选答案": (
+        lambda nav, frame: bool(story_answers.buttons(frame)),
+        {"talk_answers"},
     ),
     # 推剧情 keeps pressing Enter on black narration with no F1/F2/F3 row, by
     # its middle lines (player 2026-12-04 「黑色背景纯文字的画面…卡住不动」).
@@ -360,6 +428,15 @@ def _win_back(boxes) -> bool:
     return button is not None and "返回" in str(getattr(button, "name", ""))
 
 
+# Pages that are past the login and have no page title (special_pages.name).
+SPECIAL_GAMEPLAY_PAGES = {
+    "soul_wager_lobby", "soul_wager_fight", "soul_wager_result", "arena_lobby",
+    "battle_leave_question", "battle_pause_menu", "battle_result", "battle_result_win",
+    "fiend_hunt", "doom", "doom_fight", "doom_result", "gacha_result", "gacha_redraw_dialog", "field_battle",
+    "server_error",  # its picture is a notice over a fight
+}
+
+
 def navigator_with_real_ocr():
     engine = ONNXPaddleOcr(use_angle_cls=False, use_openvino=True, use_npu=False)
     cache = {}
@@ -443,6 +520,14 @@ class PageLookalikeTest(unittest.TestCase):
                 with self.subTest(check=name, picture=path):
                     said = bool(check(self.navigator, self.frame(path)))
                     self.assertEqual(page in pages, said, f"「{name}」 on a {page} picture")
+
+    def test_no_other_page_is_taken_for_special_gameplay(self):
+        # A login, title, download or loading page taken for one would end
+        # the login before it was made.
+        for path, page in self.pages.items():
+            with self.subTest(picture=path):
+                if _special(self.navigator, self.frame(path)):
+                    self.assertIn(page, SPECIAL_GAMEPLAY_PAGES, path)
 
     def test_trade_screen_names_each_page(self):
         for path, page in self.pages.items():

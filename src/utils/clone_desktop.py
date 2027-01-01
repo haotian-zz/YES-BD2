@@ -22,7 +22,6 @@ from pathlib import Path
 from src.utils.process_snapshot import pids_named
 from src.compat.own_python import PYTHON_FLAGS
 from src.utils import real_registry
-from src.utils.wait_limits import LOADING_MAX_SECONDS
 
 REPO = Path(__file__).resolve().parents[2]
 SETUP_SCRIPT = REPO / "tools" / "clone_desktop" / "setup.ps1"
@@ -53,6 +52,13 @@ JOB_FILE = DATA_DIR / "pending-run.json"
 STATUS_FILE = DATA_DIR / "clone-status.json"
 # "pause", "resume" or "stop" from the tool outside, done once by the tool inside.
 CONTROL_FILE = DATA_DIR / "clone-control.txt"
+# Left by whoever closes the 桌面分身 just before it does: the tool in it lets
+# go of the graphics card and takes the file away (YES-BD2 #210; the viewer
+# does the same, CloneDesktop.cs closingPath).
+CLOSING_FILE = DATA_DIR / "clone-closing.txt"
+CLOSING_WAIT_SECONDS = 3.0
+# The tool in the clone writes STATUS_FILE every second; older = no tool there.
+CLOSING_STATUS_SECONDS = 5.0
 MODES = ("normal", "clone")
 
 
@@ -159,10 +165,11 @@ CONNECT_FAILURES = frozenset({260, 264, 516, 520, 772, 1028, 1288, 2308})
 
 def launch_failure(result: str) -> tuple[str, int | None]:
     """Split the viewer's "failed ..." line: ("noconnect", 516) when it could
-    not reach the clone, otherwise ("other", None)."""
+    not reach the clone, ("nolistener", 516) when Windows' own part for the
+    clone is not running either (YES-BD2 #207), otherwise ("other", None)."""
     words = result.split()
     if len(words) >= 3 and words[1] == "noconnect" and words[2].isdigit():
-        return "noconnect", int(words[2])
+        return "nolistener" if "nolistener" in words[3:] else "noconnect", int(words[2])
     return "other", None
 
 
@@ -421,7 +428,7 @@ GAME_NAMES = {"browndust ii.exe"}
 # `logoff` at 20:39:23.2 and 「Session logoff succeeded」 at 20:39:44.1 (20.9 s)
 # with the game and the tool in it.  The 20 s wait gave up 0.9 s before the
 # clone was gone, so the run here never started.  Waited like a loading screen.
-LOGOFF_WAIT_SECONDS = LOADING_MAX_SECONDS
+LOGOFF_WAIT_SECONDS = 45.0
 
 
 def _tool_names() -> set[str]:
@@ -462,6 +469,60 @@ def _remove_tray_icons(pid) -> int:
         return 0
 
 
+def ask_capture_to_stop(wait: float = CLOSING_WAIT_SECONDS) -> bool:
+    """From outside, before the clone is closed: the tool in it stops taking
+    pictures first.  True when it did; never keeps the clone from closing."""
+    try:
+        if time.time() - STATUS_FILE.stat().st_mtime > CLOSING_STATUS_SECONDS:
+            return False
+        CLOSING_FILE.write_text("closing", encoding="utf-8")
+    except OSError:
+        return False
+    for _ in range(max(1, round(wait / 0.1))):
+        if not CLOSING_FILE.exists():
+            return True
+        time.sleep(0.1)
+    try:
+        CLOSING_FILE.unlink()
+    except OSError:
+        pass
+    return False
+
+
+def stop_own_capture() -> None:
+    """In the clone: let go of the graphics card, this desktop is closing."""
+    try:
+        from ok import og
+
+        from src.compat.windows_graphics import stop_for_session_end
+
+        manager = getattr(og, "device_manager", None)
+        stop_for_session_end(getattr(manager, "capture_method", None))
+    except Exception as exc:
+        from ok import Logger
+
+        Logger.get_logger(__name__).warning(f"clone: capture not stopped before closing: {exc}")
+
+
+def watch_closing(stop=None, look: float = 0.2) -> None:
+    """In the clone, on its own thread: wait for CLOSING_FILE."""
+    import threading
+
+    stop = threading.Event() if stop is None else stop
+    try:
+        CLOSING_FILE.unlink()  # left from a clone before this one
+    except OSError:
+        pass
+    while not stop.wait(look):
+        if not CLOSING_FILE.exists():
+            continue
+        stop_own_capture()
+        try:
+            CLOSING_FILE.unlink()
+        except OSError:
+            pass
+
+
 def end_clone(timeout: float = LOGOFF_WAIT_SECONDS) -> bool:
     """From outside: close the viewer and sign out the 桌面分身, as its X does.
 
@@ -476,6 +537,7 @@ def end_clone(timeout: float = LOGOFF_WAIT_SECONDS) -> bool:
         import psutil
     except ImportError:
         return False
+    ask_capture_to_stop()
     for pid in pids_named({"clonedesktop.exe"}):
         # 强制结束前先拿掉它右下角的「桌面分身」图示，不留殘影（2K 2026-12-09）。
         _remove_tray_icons(pid)
@@ -533,6 +595,7 @@ def end_from_inside(how: str = END_JUST_CLOSE, wait: float = END_REQUEST_WAIT_SE
     """
     if not in_clone():
         return False
+    stop_own_capture()
     try:
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         END_REQUEST.write_text(how, encoding="utf-8")
@@ -700,6 +763,13 @@ def open_viewer(launch_tool: bool = True) -> bool:
 
         # 设置「最小化到托盘」 (CloneDesktop.cs trayPath).
         tray_mode.sync_viewer()
+    except Exception:
+        pass
+    try:
+        from src.utils import clone_smooth
+
+        # 设置「桌面分身画面更顺」 (CloneDesktop.cs smoothPath).
+        clone_smooth.sync_viewer()
     except Exception:
         pass
     write_startup_list()

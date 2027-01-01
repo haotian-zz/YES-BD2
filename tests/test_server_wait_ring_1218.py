@@ -27,6 +27,7 @@ RING_PICTURES = (
     "server_wait/ring_sell_cn_player_1080_v0555_b3.jpg",
     # An older shop capture had it too (part of the page, 1440x810).
     "map_trade/trade_shop/before_purchase.png",
+    "map_trade/cooking_batch_done_cn_issue192_1080.jpg",  # YES-BD2 #192
 )
 
 
@@ -140,7 +141,7 @@ class WaitBeforeClickTest(unittest.TestCase):
         cx, cy = int(width * 0.5), int(height * 420 / 1080)
         self.clear[cy - 30 : cy + 31, cx - 30 : cx + 31] = (40, 30, 28)
         self.clock = _Clock()
-        patcher = mock.patch.object(base_module, "monotonic", self.clock.monotonic)
+        patcher = mock.patch.object(base_module.time, "monotonic", self.clock.monotonic)
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -162,8 +163,9 @@ class WaitBeforeClickTest(unittest.TestCase):
         task, lines = _task([self.ring] * 1000, self.clock)
         self.assertTrue(BaseBD2Task._wait_server_ring(task, "MAX"))
         waited = self.clock.now - 1000.0
-        self.assertGreaterEqual(waited, server_wait.WAIT_MAX_SECONDS)
-        self.assertLess(waited, server_wait.WAIT_MAX_SECONDS + 1.0)
+        # The same picture each time: nothing turns, so it may be the page's own.
+        self.assertGreaterEqual(waited, server_wait.UNPROVEN_WAIT_SECONDS)
+        self.assertLess(waited, server_wait.UNPROVEN_WAIT_SECONDS + 1.0)
         warnings = [line[1] for line in lines if line[0] == "warning"]
         self.assertEqual(len(warnings), 1)
         self.assertIn("可能网络卡", warnings[0])

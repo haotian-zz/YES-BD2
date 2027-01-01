@@ -26,6 +26,7 @@ does it once for every task; this module is that one place (Leo 2026-10-12,
   关闭; the only button on it is 购买, never pressed);
 - 「离开」 on a field battle's result (VICTORY / DEFEAT), where Esc does
   nothing (src/utils/field_battle);
+- 「返回」 on a lost battle's DEFEAT screen, on the way home only;
 - 「点击继续」 (繁中 「繼續」) on the battle's 暂停 menu, never its 「关闭」,
   which is the 技能过场动画 (繁中 技能詮釋動畫) setting;
 - 「取消」 on the 镜中之战 「重复战斗中断」 dialog (it asks whether to stop
@@ -338,6 +339,10 @@ def pass_signin_spot(boxes):
     return _Spot(PASS_SIGNIN_LABEL, x, y)
 
 
+REPEAT_INTERRUPT_LABEL = "取消（不中止后台的自动战斗）"
+REPEAT_RESULT_LABEL = "后台战斗结果旁边的空白处"
+
+
 def item_card_close(boxes):
     """The ✕ of an item card on screen, or None."""
     named = _named(boxes)
@@ -385,6 +390,40 @@ def repeat_result_spot(boxes):
         float(getattr(box, "y", 0) or 0) + float(getattr(box, "height", 0) or 0) / 2 for box in placed
     ]
     return _Spot(REPEAT_RESULT_LABEL, x, sum(middles) / len(middles))
+
+
+# A page that only tells something: a few lines and one 确认 at the bottom
+# centre, nothing else to press.  镜中之战's rank-down page was in the game's
+# English words, which the tool did not know: it stood 5 minutes on it and
+# 一键日常 stopped with 16 items left (2K 桌面分身 2026-12-29).  Of 1381 saved
+# full screens only the rank pages look like this.
+INFO_PAGE_MAX_LINES = 8
+INFO_PAGE_CONFIRM_MIN_Y = 0.85
+INFO_PAGE_CONFIRM_MAX_OFF_CENTRE = 0.03
+INFO_PAGE_BLOCKING_WORDS = (
+    "购买", "購買", "钻石", "鑽石", "消耗", "支付", "是否", "Purchase", "Buy", "?", "？", "¥", "$",
+)
+
+
+def info_page_confirm(boxes, width: int, height: int):
+    """The only button of a page that just tells something, or None.  For the
+    way home only.  Off the centre it could be one of two buttons whose other
+    one was not read."""
+    lines = [box for box in boxes or () if str(getattr(box, "name", "")).strip()]
+    if len(lines) > INFO_PAGE_MAX_LINES or _exact(_named(lines), CANCEL_TEXT) is not None:
+        return None
+    text = "".join(f"{getattr(box, 'name', '')}{getattr(box, 'game_raw', '')}" for box in lines)
+    if any(word.lower() in text.lower() for word in INFO_PAGE_BLOCKING_WORDS):
+        return None
+    wanted = normalize_ocr_text(CONFIRM_TEXT)
+    confirms = [box for name, box in _named(lines) if name == wanted]
+    if len(confirms) != 1:
+        return None
+    x = (confirms[0].x + confirms[0].width / 2) / max(1, width)
+    y = (confirms[0].y + confirms[0].height / 2) / max(1, height)
+    if y < INFO_PAGE_CONFIRM_MIN_Y or abs(x - 0.5) > INFO_PAGE_CONFIRM_MAX_OFF_CENTRE:
+        return None
+    return confirms[0]
 
 
 def pick(boxes, *, allow_cancel: bool = False) -> PopupPress | None:
@@ -451,7 +490,8 @@ def pick(boxes, *, allow_cancel: bool = False) -> PopupPress | None:
     spot = pass_signin_spot(boxes)
     if spot is not None:
         return PopupPress(PASS_SIGNIN_LABEL, spot)
-    box = field_battle.leave_button(boxes)
+    # A lost battle's 「返回」 on the way home only: 推主线 waits there.
+    box = field_battle.end_button(boxes) if allow_cancel else field_battle.leave_button(boxes)
     if box is not None:
         name = str(getattr(box, "name", ""))
         label = "返回" if "返回" in name else field_battle.LEAVE_TEXTS[0]

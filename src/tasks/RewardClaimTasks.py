@@ -227,7 +227,7 @@ class MissionRewardTask(daily_settle.DailySettleMixin, _ClaimTaskBase):
             for extra in SETTLE_AGAIN_ROWS:
                 if results.get(extra.label) == daily_settle.ROW_FAILED:
                     # 任务奖励 is in; the extra row stays for tomorrow's look.
-                    run_report.add_current_note(f"每日结算「{extra.label}」按了没确认领到")
+                    run_report.add_skip_note(f"每日结算「{extra.label}」按了没确认领到")
             if results.get(daily_settle.HOME_KEY) == daily_settle.ROW_FAILED:
                 return self._claim_fail("每日结算返回主页")
             return True
@@ -355,7 +355,7 @@ class PassRewardTask(_ClaimTaskBase):
         if skipped:
             left = "、".join(f"「{key}」{why}" for key, why in skipped.items())
             self.log_warning(f"通行证：这些有红点但没领到：{left}。")
-            run_report.add_current_note(f"有红点但没领到：{left}")
+            run_report.add_skip_note(f"有红点但没领到：{left}")
         if not self._leave_to_home("通行证", PASS_TITLE_KEYWORDS):
             return self._claim_fail("通行证返回主页")
         return True
@@ -706,7 +706,7 @@ def vote_entry_ended(boxes: list) -> bool:
 
 # The event runs about 28 days from 2026-12-03 (Leo).  Its card goes away by
 # itself once it is over (Leo 12-03 「123可以做」): when the home screen had
-# no 人气投票 icon on two game days from VOTE_SURELY_ON_UNTIL on, or at the
+# no 人气投票 icon (or an ended one) on two game days from VOTE_SURELY_ON_UNTIL on, or at the
 # latest on VOTE_HIDE_BY.  Before that a missed icon (a popup over it) never
 # hides it.
 VOTE_MISSED_KEY = "_人气投票没入口的日子"
@@ -800,6 +800,8 @@ class VoteRewardTask(_ClaimTaskBase):
                 "关闭投票券任务",
                 lambda: self._click_reference_box(cancel, after_sleep=0.6),
                 lambda: not self._popup_open(),
+                patient=False,
+                second_at=0.0,
                 still_before=self._popup_open,
             )
         if self._popup_open():

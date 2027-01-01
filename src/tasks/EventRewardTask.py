@@ -19,6 +19,7 @@ Unknown pages are skipped, with a diagnostic picture.
 from __future__ import annotations
 
 import re
+from difflib import SequenceMatcher
 from types import SimpleNamespace
 
 import cv2
@@ -26,10 +27,11 @@ import numpy as np
 from qfluentwidgets import FluentIcon
 
 from src.utils.mouse_guard import clock as monotonic  # 等鼠标、等游戏出画面的时间不算
+from src.tasks import my_house, problem_report
 from src.tasks.BaseBD2Task import TEMPLATE_DIR
 from src.tasks.claim_page import find_red_badges
 from src.tasks.RewardClaimTasks import _ClaimTaskBase
-from src.utils import image_io
+from src.utils import image_io, ocr_count
 from src.utils.chinese import to_simplified
 from src.utils.image_utils import template_match_response
 from src.utils.known_popups import OVERLAY_DISMISS_KEYWORDS, REWARD_DIALOG_TITLES
@@ -40,6 +42,17 @@ NO_KNOWN_BUTTON = "页面上没有认得的按钮"
 
 EVENT_ENTRY_POINT = (889, 985)  # 主页 bottom bar 「活动」
 EVENT_TITLE_KEYWORDS = ("活动",)
+
+# An event's task page can ask for one visit to 我的小屋 a day (YES-BD2 #203, 简中
+# 3.5th Pickup活动任务 12-27..29: 「前往「我的小屋」 0/1」, two 拼图用触控笔).  The
+# 公会签到 item goes there every day; this is for a run without it.
+# The verb differs by client (简中 「前往「我的小屋」」, 繁中 「移動至我的小屋」, 2K
+# 12-29; the English words are not known), so any few words that end in the
+# room's name count, with nothing but the task's count behind it.
+HOUSE_TASK_WORDS = re.compile(r"^.{1,12}?(?:我的小屋|myroom)[^\w]*(?=[\do]|$)")
+# The task's count starts at most this far right of its name (the reward's
+# own number is at the far right of the row).
+HOUSE_COUNT_MAX_GAP = 260
 
 # Left card list (1920x1080 reference).
 LIST_CARD_X = 422
@@ -55,11 +68,27 @@ LIST_SETTLE_SECONDS = 1.5
 LIST_MAX_STEPS = 12
 
 PANEL_ROI = (545, 250, 1100, 585)
+# Several cards carry the same caption: three 「Pickup 活动任务」 at once (a
+# player 2026-12-29, YES-BD2 #202; four or more after the 2026-12-31 update,
+# #212), four 「活动任务」 (2K 2026-12-29).  Counted by caption, the third one
+# was "handled twice" and never opened, and one 付费 page skipped its
+# namesakes too.  So a card is its caption and its picture: beside the 「D-13」
+# timer and left of the badge, from 8 px above the badge's middle.  On 30
+# cards of 7 real pages the same card gives 0.96 or more, two cards 0.47 or less.
+CARD_ART_X = (385, 492)
+CARD_ART_Y = (-8, 36)
+CARD_ART_SIZE = (36, 15)
+CARD_ART_MIN_ROWS = 6
+CARD_ART_SAME = 0.8
+CARD_ART_FLAT = 2.0
+CARD_CAPTION_ALIKE = 0.5
 CURRENCY_ROI = (1440, 20, 460, 80)
 TOKEN_ROI = (1700, 35, 110, 45)
 
 # Leo 2026-11-07: only 付费 skips an event page (see the module notes).
 PAID_WORDS = ("付费", "付費")
+# The English client: 「Paid Dia」 in a title or a sentence stays as it was read.
+PAID_WORD_EN = "paid"
 # 累积参与N次: how many spins so far (a spin that changed neither this nor
 # the token count did not happen).
 SPUN_PATTERN = re.compile(r"参与(\d+)次")
@@ -83,6 +112,8 @@ EXCHANGE_WORD = "兑换"
 # and 「即時更新」 (Leo's 2K PC 12-04, 3.5th 活動交換所), so the page had no
 # known button and was left with its red badge.  Both read as the 简中 words.
 EXCHANGE_PREFIXES = ("兑换", "交换")
+# 「Exchange x 1」 on the English client, its thin 1 read as a box of its own.
+EXCHANGE_EN_NO_COUNT = "exchangex"
 REFRESH_WORDS = ("即刻刷新", "即时更新")
 # The puzzle page's open-every-tile button: 「全部解锁」 (简中) and 「開啟全部」
 # (繁中, the 12-23 3.5th 拼圖活動).  Its grey 「即時更新」 was known, so the page
@@ -199,6 +230,10 @@ def parse_token_count(text: str) -> int | None:
     return int(digits) if digits else None
 
 
+def _says_paid(text: str) -> bool:
+    return any(word in text for word in PAID_WORDS) or PAID_WORD_EN in text.lower()
+
+
 def _box_text(box) -> str:
     return normalize_ocr_text(to_simplified(getattr(box, "name", "")))
 
@@ -215,6 +250,36 @@ def spin_buttons(boxes: list) -> list[tuple[int, object]]:
         if match and len(name) <= len(match.group(0)) + BUTTON_TEXT_SLACK:
             found.append((int(match.group(1)), box))
     return sorted(found, key=lambda item: item[0], reverse=True)
+
+
+def house_visit_open(boxes: list) -> bool:
+    """A task on this page asks to visit 我的小屋 and is not done yet.
+
+    The task's name is on screen twice (the task and its note under it), its
+    count right after the first.  A done one reads 「1/1」 or, with the slash
+    lost, 「11」; a count that cannot be read counts as open (a visit costs
+    nothing and is made once a run)."""
+    asked = done = False
+    for box in boxes:
+        name = _box_text(box)
+        match = HOUSE_TASK_WORDS.search(name)
+        if match is None:
+            continue
+        asked = True
+        middle, right = box.y + box.height / 2, box.x + box.width
+        beside = [
+            _box_text(other)
+            for other in sorted(boxes, key=lambda item: item.x)
+            if other is not box
+            and abs(other.y + other.height / 2 - middle) <= box.height / 2
+            and right - box.height <= other.x <= right + HOUSE_COUNT_MAX_GAP
+        ]
+        text = re.sub(r"[^\d/]", "", name[match.end() :] + "".join(beside))
+        count = ocr_count.parse_count(text, limit=1)
+        if text.startswith("0") or (count is not None and count[0] < count[1]):
+            return True
+        done = done or count is not None or text == "11"
+    return asked and not done
 
 
 def spun_count(boxes: list) -> int | None:
@@ -242,6 +307,40 @@ def list_view(frame):
         return None
     grey = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
     return cv2.resize(grey, (48, 128), interpolation=cv2.INTER_AREA).astype(np.int16)
+
+
+def card_art(frame, badge_y: float):
+    """A small grey picture of the badged card (1920x1080 reference): fewer
+    rows when the list's lower edge cuts it, None when nothing can be told."""
+    if frame is None or getattr(frame, "ndim", 0) != 3:
+        return None
+    scale_x, scale_y = frame.shape[1] / 1920, frame.shape[0] / 1080
+    top, bottom = badge_y + CARD_ART_Y[0], badge_y + CARD_ART_Y[1]
+    shown = min(bottom, BADGE_STRIP[1] + BADGE_STRIP[3])
+    rows = int(CARD_ART_SIZE[1] * (shown - top) / (bottom - top))
+    if top < 0 or rows < CARD_ART_MIN_ROWS:
+        return None
+    left, right = (int(x * scale_x) for x in CARD_ART_X)
+    crop = frame[int(top * scale_y) : int(bottom * scale_y), left:right, :3]
+    if crop.size == 0:
+        return None
+    grey = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    art = cv2.resize(grey, CARD_ART_SIZE, interpolation=cv2.INTER_AREA).astype(np.float32)[:rows]
+    return art if float(art.std()) >= CARD_ART_FLAT else None
+
+
+def art_likeness(first, second) -> float:
+    """1.0 = the same picture, whatever its brightness; a badge read a few
+    pixels higher or lower does not matter."""
+    best = -1.0
+    for shift in range(-2, 3):
+        above, below = first[max(0, shift) :], second[max(0, -shift) :]
+        rows = min(len(above), len(below))
+        above, below = above[:rows] - above[:rows].mean(), below[:rows] - below[:rows].mean()
+        size = float(np.sqrt((above**2).sum() * (below**2).sum()))
+        if size > 0:
+            best = max(best, float((above * below).sum()) / size)
+    return best
 
 
 def panel_view(frame):
@@ -324,6 +423,8 @@ def _same_place(first, second) -> bool:
 
 class EventRewardTask(_ClaimTaskBase):
     claim_log_name = "event_reward"
+    _house_asked_by = ""  # the event whose task asks for a 我的小屋 visit
+    _house_tried = False  # once a run
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -341,12 +442,16 @@ class EventRewardTask(_ClaimTaskBase):
             return self._claim_fail("打开活动页")
         skipped: dict[str, str] = {}  # card -> why its badge was left
         claimed = 0
+        self._house_asked_by, self._house_tried = "", False
+        self._cards_seen = []
         # Leo 10-04: a second pass from the top, since a claim can badge
-        # another card; skipped pages (付费, unknown) do not count.
-        for sweep in (1, 2):
-            if sweep == 2 and not self._reopen_event_page():
+        # another card; skipped pages (付费, unknown) do not count.  A third
+        # one only after a 我的小屋 visit: its reward (拼图用触控笔) is claimed
+        # in the second, and what it opens is badged after one more reopening.
+        for sweep in (1, 2, 3):
+            if sweep > 1 and not self._reopen_event_page():
                 return self._claim_fail("重新打开活动页")
-            if sweep == 2:
+            if sweep > 1:
                 # Leo 11-19 「第二次打開活動頁檢查 他沒有去點紅色驚嘆號」: only
                 # pages that must not be touched (付费, unknown) stay skipped;
                 # one that kept its badge after two goes gets looked at again
@@ -356,8 +461,12 @@ class EventRewardTask(_ClaimTaskBase):
             done = self._sweep_list(skipped)
             claimed += done
             self.info_set("活动领取轮次", f"第{sweep}轮处理 {done} 个")
-            if sweep == 1 and done == 0:
+            if done == 0 or (sweep == 2 and not self._house_tried):
                 break
+        if self._house_tried and self._house_asked_by:
+            self.log_warning(
+                f"活动「{self._house_asked_by}」：我的小屋那个任务还没算完成。"
+            )
         self.info_set("活动领取结果", f"处理 {claimed} 个，跳过 {len(skipped)} 个")
         if not self._leave_to_home("活动", EVENT_TITLE_KEYWORDS):
             return self._claim_fail("活动页返回主页")
@@ -374,7 +483,22 @@ class EventRewardTask(_ClaimTaskBase):
         self.info_set("当前阶段", "活动：关闭后重新打开，再看一轮")
         if not self._leave_to_home("活动", EVENT_TITLE_KEYWORDS):
             return False
+        if self._house_asked_by and not self._house_tried:
+            self._visit_house()
         return self._open_page_from_home("活动", EVENT_ENTRY_POINT, EVENT_TITLE_KEYWORDS)
+
+    def _visit_house(self) -> bool:
+        """Open 我的小屋 and come back, for the task that asks for it.
+
+        Never fails the run: the other events are still to be claimed, and
+        opening 活动 again goes back to 主页 by itself."""
+        self._house_tried = True
+        self.log_info(f"活动「{self._house_asked_by}」：有「前往我的小屋」的任务，去一次。")
+        why_before = getattr(self, "_why", "")
+        opened, _home = my_house.visit(self)
+        self._house_asked_by = ""  # set again only by a page that still asks
+        self._why = why_before  # not why a later step of this run fails
+        return opened
 
     def _sweep_list(self, skipped: dict[str, str]) -> int:
         self._list_to_top()
@@ -411,6 +535,8 @@ class EventRewardTask(_ClaimTaskBase):
                     self.log_info(f"活动「{key}」：页面上没有认得的按钮，再点一次这个活动。")
                 else:
                     skipped[key] = self._page_skip_why or "跳过"
+                    if self._page_skip_why == NO_KNOWN_BUTTON:
+                        problem_report.keep_skip_frame(f"活动「{key}」{NO_KNOWN_BUTTON}", own=True)
                 continue  # same scroll position: look again
             list_text = self._list_text(frame)
             if not list_text.strip() and empty_reads < 4:
@@ -459,6 +585,7 @@ class EventRewardTask(_ClaimTaskBase):
         """The page is still open: a lit button the tool does not know shows
         only there (拼圖活動 12-23 left nothing to look at).  Not a give-up
         frame: the run goes on (see the list-end note in ``_sweep_list``)."""
+        problem_report.keep_skip_frame(f"活动「{key}」处理两次后红点还在", frame, own=True)
         try:
             self.save_frame(f"event_reward_still_badged_{key}", frame)
         except Exception as exc:
@@ -483,10 +610,36 @@ class EventRewardTask(_ClaimTaskBase):
             return None
         boxes = self._reference_boxes(frame, LIST_CAPTION_ROI, "活动列表")
         for badge_y in badges:
-            caption = self._card_caption(boxes, badge_y)
-            if (caption or f"y{badge_y}") not in skipped:
-                return badge_y, caption
+            key = self._card_key(self._card_caption(boxes, badge_y), card_art(frame, badge_y), badge_y)
+            if key not in skipped:
+                return badge_y, key
         return None
+
+    def _card_key(self, caption: str, art, badge_y: int) -> str:
+        """This card's own name for the run: its caption, with 「（第2张）」
+        when another card with that caption was seen before."""
+        cards = self.__dict__.setdefault("_cards_seen", [])
+        if art is not None:
+            alike = [
+                (art_likeness(art, seen_art), key)
+                for key, seen_caption, seen_art in cards
+                if not caption
+                or not seen_caption
+                or SequenceMatcher(None, caption, seen_caption).ratio() >= CARD_CAPTION_ALIKE
+            ]
+            score, key = max(alike, default=(0.0, ""))
+            if score >= CARD_ART_SAME:
+                return key
+        name = caption or f"y{badge_y}"
+        if art is None:
+            return name  # no picture to tell namesakes by
+        taken = {key for key, _caption, _art in cards}
+        key, number = name, 1
+        while key in taken:
+            number += 1
+            key = f"{name}（第{number}张）"
+        cards.append((key, caption, art))
+        return key
 
     @staticmethod
     def _card_caption(boxes: list, badge_y: int) -> str:
@@ -540,7 +693,7 @@ class EventRewardTask(_ClaimTaskBase):
         currency = self._reference_boxes(frame, CURRENCY_ROI, "活动货币")
         text = caption + " " + self._boxes_text(panel) + " " + self._boxes_text(currency)
         self.info_set("活动页 OCR", text[:160] or "-")
-        if any(word in text for word in PAID_WORDS):
+        if _says_paid(text):
             self.log_info(f"活动「{label}」：页面有付费字样，整页跳过。")
             self._page_skip_why = "付费页面，不碰"
             return True
@@ -607,6 +760,8 @@ class EventRewardTask(_ClaimTaskBase):
             panel = self._reference_boxes(frame, PANEL_ROI, f"{label}按钮")
             if self._paid_now(frame, panel, label):
                 return False
+            if house_visit_open(panel):
+                self._house_asked_by = label
             if (
                 not auto_tried
                 and self._dice_button(panel) is not None
@@ -849,6 +1004,8 @@ class EventRewardTask(_ClaimTaskBase):
             match = EXCHANGE_PATTERN.search(_box_text(box))
             if match:
                 found.append((int(match.group(1)), box))
+            elif _box_text(box).lower() == EXCHANGE_EN_NO_COUNT:
+                found.append((1, box))
         return sorted(found, key=lambda item: item[0], reverse=True)
 
     def _token_text(self, frame) -> str:
@@ -876,7 +1033,7 @@ class EventRewardTask(_ClaimTaskBase):
             frame = self.capture_frame()
             boxes = self._reference_boxes(frame, DIALOG_ROI, f"{label}确认")
             text = self._boxes_text(boxes)
-            if any(word in text for word in PAID_WORDS):
+            if _says_paid(text):
                 self.log_info(f"活动「{label}」：确认框有付费字样，取消。")
                 cancel = self._box_with(boxes, ("取消",))
                 if cancel is not None:

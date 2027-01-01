@@ -51,15 +51,19 @@ FIX_SIZE = (1920, 1080)
 # The picture the tool captures follows the new window size within a frame
 # or two; give it this long before the run starts.
 FIX_SETTLE_SECONDS = 3.0
-# A window sized by hand can be a pixel or two off.
+# A window sized by hand can be a pixel or two off.  Close enough not to warn,
+# not close enough to leave (``near_size``).
 TOLERANCE = 2
 # One notice is enough while the batch's children and the scheduler's
 # retries each start on the same window.
 NOTIFY_GAP_SECONDS = 600.0
 
 _last_notified = {"at": 0.0}
-# A resize that failed is not tried again for each child of the same batch.
+# A resize that failed is not tried again for each child of the same batch,
+# while the window stays the size it failed at (``_failed_lately``).
 _last_failed_fix = {"at": 0.0}
+# The same for a window only a pixel or two off (``_square_up``).
+_last_failed_square = {"at": 0.0}
 # The last resize a run made: what to put back when that run ends.
 _to_restore: dict = {}
 _restore_ids = itertools.count(1)
@@ -154,6 +158,26 @@ def supported(width: int, height: int) -> bool:
     return any(
         abs(int(width) - w) <= TOLERANCE and abs(int(height) - h) <= TOLERANCE
         for w, h in SUPPORTED_SIZES
+    )
+
+
+def near_size(size: tuple[int, int] | None) -> tuple[int, int] | None:
+    """The supported size ``size`` misses by a pixel or two, else None.
+
+    YES-BD2 #171's player, 2026-12-21: a 1918x1078 window counted as 1080p and
+    was left as it was.  Every icon is then drawn a hair smaller and between
+    pixels, and the 传送页's own icon was missed 807 times out of 807 (at
+    1920x1080 the same day: 76 of 76 found), so 每周跑图 failed in chapters
+    1 and 4-10 with 「没确认到传送阵」.
+    """
+    if size is None or tuple(size) in SUPPORTED_SIZES:
+        return None
+    return next(
+        (
+            (w, h) for w, h in SUPPORTED_SIZES
+            if abs(size[0] - w) <= TOLERANCE and abs(size[1] - h) <= TOLERANCE
+        ),
+        None,
     )
 
 
@@ -274,7 +298,12 @@ def message(size: tuple[int, int], reason: str = "") -> str:
     head = (
         f"游戏画面是 {size[0]}×{size[1]}，不是 1920×1080、2560×1440、3840×2160，"
         "很容易认不准、卡住，任务很可能失败。"
-    ) + stream_hint(size)
+    )
+    if "16 : 9" in reason:  # in every language of the tool
+        # The game's own 4 : 3 option: 「调整」 fails the same way, and it is
+        # no stream's doing.  The reason says what to choose.
+        return f"{head}没能自动调成 1920×1080：{reason}这次照常执行。"
+    head += stream_hint(size)
     if "窗口模式" in reason:
         # The game's own 全屏 keeps it at the screen's size (a 16:10 screen,
         # 2026-10-12): the reason already says what to change in the game,
@@ -357,11 +386,7 @@ def cover_clone_screen(executor) -> str:
     size = current_size(executor)
     if size is None or not supported(*size):
         return "读不到游戏画面大小"
-    target = next(
-        ((w, h) for w, h in SUPPORTED_SIZES if abs(size[0] - w) <= TOLERANCE and abs(size[1] - h) <= TOLERANCE),
-        FIX_SIZE,
-    )
-    return resize_to_fix(executor, target, fit_screen=True)
+    return resize_to_fix(executor, near_size(size) or size, fit_screen=True)
 
 
 def clone_cover_message() -> str:
@@ -397,13 +422,12 @@ def _refresh_capture(executor) -> None:
 
 
 def _wait_for_supported(executor, sleep, monotonic, exact=None) -> bool:
+    """The picture is at a supported size (``exact``: at just this one)."""
     deadline = monotonic() + FIX_SETTLE_SECONDS
     while True:
         _refresh_capture(executor)
         size = current_size(executor)
-        if size is not None and (
-            tuple(size) == exact if exact else supported(*size)
-        ):
+        if size is not None and (supported(*size) if exact is None else tuple(size) == exact):
             return True
         if monotonic() >= deadline:
             return False
@@ -416,6 +440,17 @@ def should_notify(now: float | None = None) -> bool:
         return False
     _last_notified["at"] = now
     return True
+
+
+def _failed_lately(failed: dict, size, now: float) -> bool:
+    """This very window size could not be changed a moment ago.
+
+    Another size is another try: a player who did what the notice says (16 : 9
+    chosen in the game, 1445x885 -> 1550x871) and started again was told the
+    old failure for ten minutes (2K live 2026-12-31)."""
+    return bool(
+        failed["at"] and now - failed["at"] < NOTIFY_GAP_SECONDS and failed.get("size") in (None, size)
+    )
 
 
 NOTICE_KEY = "画面大小提醒"
@@ -449,6 +484,8 @@ def fix_or_warn(
                 task.log_info(clone_cover_message())
             else:
                 task.log_info(f"桌面分身里的游戏窗口没能铺满分身画面：{why}")
+        else:
+            _square_up(task, resize or resize_to_fix, sleep, monotonic)
         return False
     size = window_size(executor) or size
     if _jumps_back(executor):
@@ -456,7 +493,8 @@ def fix_or_warn(
         return True
     full = fills_screen(executor)
     now = monotonic()
-    if _last_failed_fix["at"] and now - _last_failed_fix["at"] < NOTIFY_GAP_SECONDS:
+    failed_lately = _failed_lately(_last_failed_fix, size, now)
+    if failed_lately:
         reason = _last_failed_fix.get("reason", "")
     else:
         reason = (resize or resize_to_fix)(executor)
@@ -470,10 +508,46 @@ def fix_or_warn(
             return False
         after = current_size(executor)
         reason = f"调整后画面是 {after[0]}×{after[1]}" if after else "调整后读不到画面大小"
-    if not _last_failed_fix["at"] or now - _last_failed_fix["at"] >= NOTIFY_GAP_SECONDS:
-        _last_failed_fix.update(at=now, reason=reason)
+    if not failed_lately:
+        _last_failed_fix.update(at=now, reason=reason, size=size)
     _tell(task, screen_message(size) if full else player_fix.mark(message(size, reason)))
     return True
+
+
+def squared_up_message(size: tuple[int, int], target: tuple[int, int]) -> str:
+    return (
+        f"游戏画面是 {size[0]}×{size[1]}，差一两个像素，有些小图标会认不出来，"
+        f"已调成 {target[0]}×{target[1]}，跑完会改回原来的窗口。"
+    )
+
+
+def _square_up(task, resize, sleep, monotonic) -> None:
+    """A window a pixel or two off a supported size → exactly that size.
+
+    Nothing the player has to do: when it cannot be done the run goes on at
+    the size it has, as it always did.
+    """
+    executor = getattr(task, "executor", None)
+    size = window_size(executor)
+    target = near_size(size)
+    if target is None or fills_screen(executor):
+        return
+    now = monotonic()
+    if _failed_lately(_last_failed_square, size, now):
+        return
+    why = resize(executor, target)
+    if not why and not _wait_for_supported(executor, sleep, monotonic, exact=target):
+        after = current_size(executor)
+        why = f"调整后画面是 {after[0]}×{after[1]}" if after else "调整后读不到画面大小"
+    if why:
+        _last_failed_square.update(at=now, size=size)
+        task.log_info(
+            f"游戏画面是 {size[0]}×{size[1]}，没能调成 {target[0]}×{target[1]}：{why}。照常执行。"
+        )
+        return
+    text = squared_up_message(size, target)
+    task.info_set(NOTICE_KEY, text)
+    task.log_info(text)
 
 
 def _snap_to(task, executor, target, *, resize, sleep, monotonic) -> None:
@@ -582,7 +656,7 @@ def keep_fixed(task, *, resize=None, sleep=time.sleep, monotonic=time.monotonic)
             _tell(task, screen_message(size, jumped_back=True))
         return False
     full = fills_screen(executor)
-    if _last_failed_fix["at"] and now - _last_failed_fix["at"] < NOTIFY_GAP_SECONDS:
+    if _failed_lately(_last_failed_fix, size, now):
         return False
     _last_refix["at"] = now
     before_run = dict(_to_restore)
@@ -600,7 +674,7 @@ def keep_fixed(task, *, resize=None, sleep=time.sleep, monotonic=time.monotonic)
     if not reason:
         after = current_size(executor)
         reason = f"调整后画面是 {after[0]}×{after[1]}" if after else "调整后读不到画面大小"
-    _last_failed_fix.update(at=now, reason=reason)
+    _last_failed_fix.update(at=now, reason=reason, size=size)
     if full:
         _tell(task, screen_message(size))
         return False

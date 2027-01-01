@@ -2973,7 +2973,7 @@ class BuyEntryTest(unittest.TestCase):
         self.assertEqual((1047 / 1920, 652 / 1080), BARGAIN_CONFIRM_POINT)
         self.assertEqual("image/green/QuickSwitchPlayIco.png", QUICK_SWITCH_TEMPLATE.file_name)
         self.assertEqual(
-            ((0.15, 0.85, 0.65, 1.0), (0.16, 0.08, 0.24, 0.19)),
+            ((0.15, 0.85, 0.65, 1.0), (0.16, 0.08, 0.24, 0.19), (0.03, 0.85, 0.15, 1.0)),
             QUICK_SWITCH_TEMPLATE.relative_rois,
         )
         self.assertEqual((0.95, 0.975, 1.0, 1.025, 1.05), QUICK_SWITCH_TEMPLATE.scale_ratios)
@@ -6034,7 +6034,7 @@ class BuyPhaseAndClassifyTest(unittest.TestCase):
                 self.assertTrue(result.success)
                 self.assertEqual(
                     [
-                        ("close", {"timeout": 45.0}),  # a saved 45 s stays: loading (Leo 2026-10-15)
+                        ("close", {"timeout": 45.0}),  # no loading screen: MOVING_MAX_SECONDS
                         ("click", *CHAPTER_HOME_POINT, 0.0),
                         (
                             "home",
@@ -6114,7 +6114,7 @@ class BuyPhaseAndClassifyTest(unittest.TestCase):
         self.assertTrue(result.success)
         self.assertEqual(
             [
-                ({ScreenState.HOME, ScreenState.SANDBOX}, 45.0),  # loading: saved 45 s stays (Leo 2026-10-15)
+                ({ScreenState.HOME, ScreenState.SANDBOX}, 100.0),  # loading; a saved 45 s is the old default (Leo 2026-12-30)
                 (*CHAPTER_HOME_POINT, 0.0),
                 (
                     "wait_home",

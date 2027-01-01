@@ -25,7 +25,7 @@ from src.ui.shell import (
     schedule_ui,
     start_place,
 )
-from src.ui.shell.hero import ChipButton, Hero, StartBox
+from src.ui.shell.hero import ChipButton, Hero, SoundButton, StartBox
 from src.ui.shell.page import Page
 from src.ui.shell.run_panes import ResultPane, RunPane
 from src.ui.shell.safe import guarded
@@ -150,6 +150,10 @@ class HomePage(Page):
         )
         self.cancel_autorun.hide()
         self.banner.set_start(self.start_box)
+        # The start button goes away during a run and takes its loudspeaker away.
+        self.run_sound = SoundButton()
+        self.run_sound.hide()
+        self.banner.side.addWidget(self.run_sound, 0, Qt.AlignRight)
         self.stop_button = Button("停止", "primary", "square", on_click=self._stop)
         self.pause_button = Button("暂停", "secondary", "pause", on_click=self._pause)
         # Leo 2026-10-06: after a manual Stop, pick up where it stopped.
@@ -794,6 +798,7 @@ class HomePage(Page):
             self.result.setVisible(mode == "summary")
             self.pause_button.setVisible(mode == "run")
             self.stop_button.setVisible(mode == "run")
+            self.run_sound.setVisible(mode == "run")
             self.home_button.setVisible(mode == "summary")
             self.again_button.setVisible(False)
             self.cancel_autorun.hide()

@@ -42,6 +42,7 @@ KNOWN_SAFE = {
     "GetCurrentPackageFullName",
     "GetCurrentThreadId",
     "GetCurrentProcess",  # its token is only read (YES-BD2 #123, game_control)
+    "IsWow64Process2",  # is the PC's own CPU an ARM one (YES-BD2 #196, ocr_arm_pc)
     "GetLongPathNameW",
     "OpenProcess",
     "CloseHandle",
@@ -64,6 +65,9 @@ KNOWN_SAFE = {
     "InternalGetWindowText",
     "WTSGetActiveConsoleSessionId",
     "WTSGetChildSessionId",
+    # is this session connected, when was it last disconnected (clone_frozen_game)
+    "WTSQuerySessionInformationW",
+    "WTSFreeMemory",  # frees that answer (this process's own memory)
     "WTSIsChildSessionsEnabled",
     "IsUserAnAdmin",
     "WaitForSingleObject",

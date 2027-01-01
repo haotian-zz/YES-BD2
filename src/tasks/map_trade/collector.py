@@ -47,7 +47,7 @@ from src.utils import player_fix
 from src.utils.frozen_screen import FrozenScreen, ItemTooLong, watch_over_again
 from src.tasks.map_trade.progress import ProgressStore
 from src.tasks.map_trade.skill_group_keeper import SkillGroupKeeper, stopping
-from src.tasks.map_trade.skill_layout import SkillLayoutWrong
+from src.tasks.map_trade.skill_layout import NoCollectionSkills, SkillLayoutWrong
 from src.tasks.map_trade.vision import Vision
 from src.utils.plain_text import DIAGNOSTIC_PREFIX
 from src.utils.press_confirm import SLOW_PC_GRACE_SECONDS, wait_for
@@ -152,6 +152,7 @@ class Collector(SkillExecutionMixin):
         # 2026-10-12: skip the card, but the report must say where).
         self._skill_skips: dict[str, str] = {}
         self._unconfirmed_cards: set[str] = set()
+        self._suppress_locked_told: set[str] = set()
         self._cards_lacking_skills: set[str] = set()
         # card_id -> why a card was skipped (player report 2026-10-17: the
         # summary said only 「这次跳过」 and the stage left over from before).
@@ -171,10 +172,17 @@ class Collector(SkillExecutionMixin):
         self._skills_sought_in_groups: set[str] = set()
         self._skills_in_no_group: set[str] = set()
         self._present_in_group: set[str] = set()
+        # Cards on which all three groups held no collection skill for sure.
+        self._cards_without_skills: set[str] = set()
+        self._card_now = None
         try:
             return self._with_skipped_cards(self._run_collection())
         except SkillLayoutWrong as exc:
             self.task.log_warning(f"地图采集：{exc}")
+            # Nothing to collect with: from 主页 it would end the same.
+            no_redo = getattr(self.task, "no_redo", None)
+            if isinstance(exc, NoCollectionSkills) and callable(no_redo):
+                no_redo(player_fix.strip(str(exc)))
             return CollectionResult(False, message=str(exc))
         except RuntimeError as exc:
             self.task.log_error("地图采集流程异常", exc)
@@ -982,6 +990,7 @@ class Collector(SkillExecutionMixin):
         from src.tasks import problem_report
 
         problem_report.forget_skip()
+        problem_report.forget_skip_frames(card.label)
         self._skipped_cards = [item for item in self._skipped_cards if item.card_id != card.card_id]
         self._skill_skips.pop(card.card_id, None)
         self._skip_reasons.pop(card.card_id, None)
@@ -1011,6 +1020,7 @@ class Collector(SkillExecutionMixin):
         every later card.  It is skipped from the home screen, nothing is
         recorded for it and it stays in 跑图章节.
         None = go on; a result = stop, home was not reached."""
+        reason = self._connection_lost() or reason
         self._skipped_cards.append(card)
         self._skip_reasons.setdefault(card.card_id, reason)
         self.task.log_warning(f"地图采集：{card.label}{reason}，先跳过，继续下一张。")
@@ -1091,7 +1101,11 @@ class Collector(SkillExecutionMixin):
         try:
             from src.tasks import problem_report
 
-            problem_report.note_skip(self.task, page if page is not None else capture())
+            problem_report.note_skip(
+                self.task,
+                page if page is not None else capture(),
+                note=f"{card.label}{reason}" if card is not None else "",
+            )
         except (TaskDisabledException, FinishedException):
             raise
         except Exception as exc:  # a lost picture must never stop the run
@@ -1117,6 +1131,17 @@ class Collector(SkillExecutionMixin):
             self.task.log_warning(f"地图采集：通用退出失败：{exc}")
             return False
 
+    def _connection_lost(self) -> str:
+        """The game's connection dropped under this step: that is the reason,
+        not the page or the skill the step was looking for (YES-BD2 #219)."""
+        vision = getattr(getattr(self, "navigator", None), "vision", None)
+        capture = getattr(vision, "capture", None)
+        if capture is None:
+            return ""
+        from src.tasks.recovery import connection_lost
+
+        return connection_lost(vision, capture())
+
     def _skip_after_skill_failure(
         self,
         card,
@@ -1140,6 +1165,7 @@ class Collector(SkillExecutionMixin):
             # once): not a skill that failed, the bar is not there yet.
             return self._skip_card(card, STORY_ONLY_STARTED, completed_this_run)
         problem = f"{stage}技能操作失败" + (f"：{result.message}" if result.message else "")
+        problem = self._connection_lost() or problem
         if _own_wheel_card(card.card_id) and result.message == "未确认采集技能栏":
             # Character and event cards carry their own wheel, not the story
             # cards' three groups; until their story is played its collection
@@ -1236,7 +1262,7 @@ class Collector(SkillExecutionMixin):
             card for card in missing if STORY_NOT_CLEARED in str(reasons.get(card.card_id, ""))
         ]
         if not_cleared:
-            notes.insert(0, _story_not_cleared_note(not_cleared))
+            notes.insert(0, _story_not_cleared_note(not_cleared, reasons))
             missing = [card for card in missing if card not in not_cleared]
         # And a cartridge still in its opening story (YES-BD2 #177).
         only_started = [
@@ -1413,11 +1439,32 @@ def _circles_not_open_note(cards, reasons: dict) -> str:
     )
 
 
-def _story_not_cleared_note(cards) -> str:
-    """「疑似这章主线剧情还没通关：第12章的≡菜单里没有艾琳…」."""
+_DEAD_EXIT_MAP = re.compile(r"区域地图上点(.+?)出口仍?没有反应")
+
+
+def _story_not_cleared_note(cards, reasons: dict) -> str:
+    """「疑似这章主线剧情还没通关：第12章的≡菜单里没有艾琳…」; a card stopped
+    at an exit that did not react names that map (YES-BD2 #183, 角色卡3)."""
+    exits = {}
+    for card in cards:
+        found = _DEAD_EXIT_MAP.search(str(reasons.get(card.card_id, "")))
+        if found:
+            exits[card.card_id] = found.group(1)
+    no_way_back = [card for card in cards if card.card_id not in exits]
+    told = []
+    if no_way_back:
+        told.append(
+            f"{_card_names(no_way_back)}的≡菜单里没有艾琳（主线通关后才会出现），"
+            "人不在传送阵旁时工具没路回主城"
+        )
+    told.extend(
+        f"{card.label}的≡菜单里没有艾琳（主线通关后才会出现），"
+        f"去{exits[card.card_id]}的出口点了没反应，可能要主线走到那里才会开"
+        for card in cards
+        if card.card_id in exits
+    )
     return player_fix.mark(
-        f"{STORY_NOT_CLEARED}：{_card_names(cards)}的≡菜单里没有艾琳（主线通关后才会出现），"
-        "人不在传送阵旁时工具没路回主城，请先在游戏里通关这章主线；"
+        f"{STORY_NOT_CLEARED}：{'；'.join(told)}，请先在游戏里通关这章主线；"
         "这些卡带这次跳过，没有完成"
     )
 

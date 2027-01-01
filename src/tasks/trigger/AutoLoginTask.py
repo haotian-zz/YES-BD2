@@ -92,6 +92,9 @@ LOGIN_MAX_CLICKS = 3
 # forever with a gated batch never released: no login-screen signal this long
 # while a batch waits -> check whether the game is already in (once per span).
 PRELOGIN_QUIET_RECOVERY_SECONDS = 180.0
+SPECIAL_PAGE_RETRY_SECONDS = 20.0  # s between ways home from one (_already_in_special_page)
+IN_GAME_LOOK_SECONDS = 5.0  # s between looks for any other page of the game (_already_in_game_page)
+EARLY_HOME_TRIES = 3  # ways home begun by those looks; then only the 180 s check goes on
 FISHING_LOOK_SECONDS = 5.0  # s between looks for the fishing boat / 码头 (_already_fishing)
 # The check above found the game neither in nor at the login, and the run
 # kept waiting with a warning every 3 minutes for as long as the tool stayed
@@ -173,6 +176,10 @@ TITLE_WAKE_FAILED_MESSAGE = (
 # Two looks at the 公告事项 saying 维护 before the game is closed.
 MAINTENANCE_HITS_NEEDED = 2
 CONFIRM_WORDS = ("确认", "確認", "확인", "ok")
+# 繁中 writes 「下載中 3.61%」: a 4.2 GB update passed for an unknown screen, the
+# way home was tried on it, and in time the run would have been given up (2K
+# clone 2026-12-31).  The English word is a guess, not seen yet.
+DOWNLOADING_WORDS = ("正在下载", "下载中", "downloading")
 DOWNLOAD_PROGRESS_PATTERN = re.compile(
     r"(?<!\d)(?:100(?:[.,]0+)?|\d{1,2}(?:[.,]\d+)?)\s*[%％]"
 )
@@ -183,7 +190,7 @@ def login_gated_classes() -> tuple:
     """The runs that wait for this login and that it starts again when it is
     done: 一键日常/周常, and 自动钓鱼 that met the title screen (4K 12-19:
     fishing ended there, the login went on alone and the player had to press
-    开始 again)."""
+    开始 again), 魂之盘 likewise."""
     classes = []
     try:
         from src.tasks.DailyBatchTask import DailyBatchTask, WeeklyBatchTask
@@ -195,6 +202,12 @@ def login_gated_classes() -> tuple:
         from src.tasks.FishingTask import FishingTask
 
         classes.append(FishingTask)
+    except ImportError:  # pragma: no cover
+        pass
+    try:
+        from src.tasks.SoulWagerTask import SoulWagerTask
+
+        classes.append(SoulWagerTask)
     except ImportError:  # pragma: no cover
         pass
     return tuple(classes)
@@ -345,9 +358,11 @@ class AutoLoginTask(BaseBD2Task):
         self._release_login_gated_batch()
 
     def _release_login_gated_batch(self) -> None:
-        """放行因等待自动登录而挂起的一键完成日常/周常。"""
+        """放行因等待自动登录而挂起的一键完成日常/周常，和在标题画面开始的单项任务。"""
         for batch_class in login_gated_classes():
             batch_class.release_after_login(self.executor)
+        for task in single_runs_waiting(self.executor):
+            type(task).release_after_login(self.executor, task)
 
     def should_trigger(self):
         # The base class first: it notes when the task last had its turn, and
@@ -655,6 +670,7 @@ class AutoLoginTask(BaseBD2Task):
             # A confirm / update / download step was seen: the login screen is up.
             self._no_login_signal_since = None
             self._quiet_spans = 0
+            self._early_home_tries = 0
         boxes, login_text = self._login_page_ocr(frame)
         if self._maintenance_blocks(boxes, login_text):
             return False
@@ -732,6 +748,11 @@ class AutoLoginTask(BaseBD2Task):
             self._set_stage("等待登录页")
             self._set_action("等待 BrownDustX、Confirm、更新下载提示或 TOUCH TO START。")
         if self._state == "waiting" and self._already_fishing(frame):
+            return False
+        # A dark fight can pass for the BrownDustX panel by its pixels.
+        if self._state in ("waiting", "browndustx") and self._already_in_special_page(frame, boxes):
+            return False
+        if self._state in ("waiting", "browndustx") and self._already_in_game_page(login_text):
             return False
         if self._state in ("waiting", "browndustx") and (
             self._quiet_prelogin_recovery() or self._rest_when_nobody_waits()
@@ -837,7 +858,8 @@ class AutoLoginTask(BaseBD2Task):
                 return str(
                     getattr(batch, "batch_label", "") or getattr(batch, "login_wait_label", "") or "一键完成日常"
                 )
-        return "一键完成日常"
+        singles = single_runs_waiting(self.executor)
+        return str(singles[0].name) if singles else "一键完成日常"
 
     def _terms_dialog_blocks(self, boxes: list) -> bool:
         """A dialog only the player may answer is up (使用条款, 确认年龄):
@@ -959,7 +981,68 @@ class AutoLoginTask(BaseBD2Task):
             return False
         if not where:
             return False
-        self.log_info(f"自动登录：游戏已经在钓鱼{'码头' if where == 'dock' else '场景'}，不用登录。")
+        return self._past_login_at(f"钓鱼{'码头' if where == 'dock' else '场景'}")
+
+    def _already_in_special_page(self, frame, boxes: list) -> bool:
+        """The game stands on a special gameplay page (魂之盘, 塔洛斯, 魔兽,
+        无限抽抽乐 ...): long past login, like the fishing boat above.
+
+        Player 2026-12-29: 魂之盘 left on its page, the tool started the next
+        day 「卡住…不会返回主页」.  A fight or its result has no page title,
+        so the waiting run only got its first look after 180 s and was called
+        off after nine minutes.  ``boxes`` is the whole-frame read this round
+        made anyway.  Two reads in a row: one misread never ends the login."""
+        from src.utils import special_pages
+
+        where = special_pages.name(boxes, frame.shape[0]) if boxes else ""
+        before, self._special_page_seen = getattr(self, "_special_page_seen", ""), where
+        now = monotonic()
+        if not where or not before or now < getattr(self, "_special_page_retry_at", 0.0):
+            return False
+        self._special_page_retry_at = now + SPECIAL_PAGE_RETRY_SECONDS
+        return self._past_login_at(where)
+
+    def _already_in_game_page(self, login_text: str) -> bool:
+        """A run waits and the game stands on any page of its own (每日结算,
+        活动, 通行证, 背包, a shop, a story ...): taken home now.
+
+        2K clone 2026-12-30 13:42: the tool started on 每日结算 and only asked
+        in_game_page, which knows that page, after the 180 s of the quiet
+        check.  Two looks in a row, and _finish_by_recovery looks once more:
+        a page passing by never ends the login.  A few tries only, each a way
+        home of its own; the quiet check stays behind them."""
+        now = monotonic()
+        if (
+            now < getattr(self, "_in_game_look_at", 0.0)
+            or getattr(self, "_early_home_tries", 0) >= EARLY_HOME_TRIES
+            or not self._run_waits_for_login()
+        ):
+            return False
+        flat = self._normalize_ocr_text(login_text)
+        if "browndustx" in flat or "bdx" in flat:
+            return False  # the panel itself, over the login
+        from src.tasks import recovery
+
+        try:
+            inside = recovery.in_game_page(self)
+        except (TaskDisabledException, FinishedException):
+            raise
+        except Exception:
+            inside = False
+        before, self._in_game_seen = getattr(self, "_in_game_seen", False), inside
+        self._in_game_look_at = monotonic() + (0.0 if inside and not before else IN_GAME_LOOK_SECONDS)  # 自己等：隔几秒再看一次，不是按完等画面
+        if not inside or not before:
+            return False
+        self._in_game_seen = False
+        self._early_home_tries = getattr(self, "_early_home_tries", 0) + 1
+        self._in_game_look_at = monotonic() + SPECIAL_PAGE_RETRY_SECONDS  # 自己等：两次回主页之间隔开
+        self.log_info("自动登录：画面不是登录页，游戏已经在里面的某一页，不等登录画面。")
+        return self._finish_by_recovery()
+
+    def _past_login_at(self, page: str) -> bool:
+        """The game is on ``page``, so no login comes: a waiting run is taken
+        home, with nobody waiting the login just ends (True when it ended)."""
+        self.log_info(f"自动登录：游戏已经在{page}，不用登录。")
         if self._gated_batch_waiting():
             return self._finish_by_recovery()
         self.mark_logged_in()
@@ -968,7 +1051,7 @@ class AutoLoginTask(BaseBD2Task):
         self._release_login_gated_batch()
         self._login_retry_not_before = 0.0
         self._set_stage("已完成")
-        self._set_action("游戏已经在钓鱼画面，结束自动登录。")
+        self._set_action(f"游戏已经在{page}，结束自动登录。")
         return True
 
     def _go_home_anyway(self) -> bool:
@@ -1000,6 +1083,7 @@ class AutoLoginTask(BaseBD2Task):
         note = UNKNOWN_SCREEN_GIVE_UP_NOTE.format(m=max(1, round(waited / 60)))
         self._cancel_with_report("认不出游戏画面", note)
         self._quiet_spans = 0
+        self._early_home_tries = 0
         self._no_login_signal_since = None
 
     def _server_notice_blocks(self, boxes: list) -> bool:
@@ -1065,7 +1149,7 @@ class AutoLoginTask(BaseBD2Task):
             batch = self.executor.get_task_by_class(batch_class)
             if batch is not None and getattr(batch, "_start_after_login", False):
                 return True
-        return False
+        return bool(single_runs_waiting(self.executor))
 
     def _run_waits_for_login(self) -> bool:
         """A run waits for this login: 一键日常/周常, or a single task sent to
@@ -1078,8 +1162,12 @@ class AutoLoginTask(BaseBD2Task):
         return self._gated_batch_waiting() or bool(login_waiters.waiting_task())
 
     def _waiting_run_name(self) -> str:
-        """The single 桌面分身 task waiting, else the batches as before."""
-        return login_waiters.waiting_task() or "一键日常/周常"
+        """The single task waiting, else the batches as before."""
+        job = login_waiters.waiting_task()
+        if job:
+            return job
+        singles = single_runs_waiting(getattr(self, "_executor", None))
+        return str(singles[0].name) if singles else "一键日常/周常"
 
     def _clear_covered_home_for_waiting_run(self, button, spec, ratio, gacha_text) -> bool:
         """主页 is up but dimmed under a popup (the day's 登入活动 / 成长支援
@@ -1248,7 +1336,7 @@ class AutoLoginTask(BaseBD2Task):
         combined = self._normalize_ocr_text(
             " ".join(str(getattr(box, "name", "")) for box in boxes)
         )
-        if "正在下载" not in combined:
+        if not any(word in combined.lower() for word in DOWNLOADING_WORDS):
             return ""
         match = DOWNLOAD_PROGRESS_PATTERN.search(combined)
         return match.group(0) if match else ""
@@ -1536,6 +1624,13 @@ class AutoLoginTask(BaseBD2Task):
                 continue
             batch.cancel_resume()
             batch.disable()
+            cancelled = True
+        for task in single_runs_waiting(self.executor):
+            task.cancel_resume()
+            task.disable()
+            # The warnings that follow speak of 一键日常/周常.
+            task.info_set("状态", "没等到登录进主页，这次没有执行。")
+            self.log_info(f"自动登录：「{task.name}」也在等登录，这次没有执行。")
             cancelled = True
         return cancelled
 
@@ -1917,6 +2012,8 @@ class AutoLoginTask(BaseBD2Task):
         self._last_download_click_at = 0.0
         self._no_login_signal_since = None
         self._quiet_spans = 0
+        self._early_home_tries = 0
+        self._in_game_seen = False
         self._rest_pids = None
         self._title_held_for().reset()
         self._wake_taps = 0
@@ -1965,6 +2062,17 @@ class AutoLoginTask(BaseBD2Task):
 
     _normalize_ocr_text = staticmethod(normalize_ocr_text)
     _crop_relative = staticmethod(crop_relative)
+
+
+def single_runs_waiting(executor) -> list:
+    """The other tasks that met the title screen and wait for the login
+    (BaseBD2Task.wait_for_login)."""
+    gated = login_gated_classes()
+    return [
+        task
+        for task in list(getattr(executor, "onetime_tasks", None) or ())
+        if type(task) not in gated and getattr(task, "_start_after_login", False) is True
+    ]
 
 
 BROWNDUSTX_TEMPLATE = TemplateSpec(

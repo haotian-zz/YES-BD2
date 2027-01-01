@@ -55,6 +55,7 @@ CHILD_META = {
     "末日之书": ("末日之书", "book-open", "week"),
     "偷窃": ("偷窃", "hand", "week"),
     "领取人气投票": ("人气投票", "heart", "claim"),
+    "自动采集": ("领地采集", "pickaxe", "map"),
 }
 # Task display name -> (icon, kind) for tasks outside the batches.
 TASK_ICONS = {
@@ -308,7 +309,12 @@ def set_included(batch, key: str, on: bool) -> None:
     """Tick a card in the batch: every item behind it."""
     if batch is None:
         return
+    from src.tasks import weekly_ticks
+
     for each in card_keys(key):
+        # Before the tick: the config saves itself, and a sync in between
+        # must not take it for an old one.
+        weekly_ticks.ticked_by_player(each, on)
         batch.config[each] = bool(on)
 
 

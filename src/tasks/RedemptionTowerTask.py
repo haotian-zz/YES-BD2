@@ -37,7 +37,7 @@ from src.tasks.DoomBookTask import (
     QUICK_SLOT_XS,
     CartridgeFieldTask,
 )
-from src.tasks import run_report
+from src.tasks import problem_report, run_report
 from src.tasks.task_vision_mixin import REFERENCE_HEIGHT, REFERENCE_WIDTH
 from src.utils import game_language, image_io
 from src.utils.image_utils import template_match_response
@@ -116,6 +116,9 @@ WALK_MAX_SECONDS = 12.0
 CLICK_UP_POINT = (955, 250)
 CLICK_UP_MAX = 12
 CLICK_SETTLE_SECONDS = 1.2
+# This many clicks in a row that left the screen as it was: standing on the
+# circle, or the game does not walk by clicks (YES-BD2 #190).  Not all twelve.
+CLICK_STILL_TRIES = 3
 # Standing on the altar circle (left there by the last run) the page does not
 # open again and W is blocked by the wall behind (2K clone 10-21, runs 2-3):
 # one step down off the circle, then up onto it again.
@@ -574,7 +577,10 @@ class RedemptionTowerTask(CartridgeFieldTask):
 
     def _click_up(self) -> bool:  # 会补点：循环往上点到看见标记
         """Click straight up until the marker shows, then on it."""
+        from src.tasks.PVPTask import clicks_moved_nothing
+
         self.info_set("当前阶段", "鼠标往上走到祭坛")
+        still = 0
         for click in range(1, CLICK_UP_MAX + 1):
             frame = self.capture_frame()
             if self._castle_page_visible(frame):
@@ -594,6 +600,10 @@ class RedemptionTowerTask(CartridgeFieldTask):
                 self._castle_page_visible, timeout=CLICK_SETTLE_SECONDS if not marker else 6.0
             ):
                 return True
+            still = still + 1 if clicks_moved_nothing(self) else 0
+            if still >= CLICK_STILL_TRIES:
+                self.log_info(f"{LABEL}：点了{still}次画面都没有动，不再往上点。")
+                return False
         return False
 
     def _walk_to_marker(self) -> bool:
@@ -694,6 +704,7 @@ class RedemptionTowerTask(CartridgeFieldTask):
         ):
             if self._settling_page_visible(self.capture_frame()):
                 self.log_info(f"{LABEL}：{SETTLING_NOTE}，跳过。")
+                problem_report.keep_skip_frame(SETTLING_NOTE)
                 self.done_already(SETTLING_NOTE)
             return True
         self._note_why("点了救赎之塔没有进入")

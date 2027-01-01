@@ -440,6 +440,12 @@ static class Program
     static extern bool WTSIsChildSessionsEnabled(out bool enabled);
     [DllImport("wtsapi32.dll")]
     static extern bool WTSGetChildSessionId(out uint sessionId);
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct SessionInfo { public int Id; public IntPtr Name; public int State; }
+    [DllImport("wtsapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool WTSEnumerateSessionsW(IntPtr server, int reserved, int version, out IntPtr list, out int count);
+    [DllImport("wtsapi32.dll")]
+    static extern void WTSFreeMemory(IntPtr memory);
 
     [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern bool LogonUser(string user, string domain, string password, int logonType, int provider, out IntPtr token);
@@ -482,6 +488,11 @@ static class Program
     // (Leo 2026-11-08): end the clone as 「直接關掉」 or 「搬回桌面」 does.
     // Same name as END_REQUEST in clone_desktop.py.
     static readonly string endRequestPath = Path.Combine(dataDir, "end-request.txt");
+    // Left just before the clone is signed out: the tool in it stops taking
+    // pictures and takes the file away (YES-BD2 #210; clone_desktop.py
+    // CLOSING_FILE).  The status file is written every second by that tool.
+    static readonly string closingPath = Path.Combine(dataDir, "clone-closing.txt");
+    static readonly string statusPath = Path.Combine(dataDir, "clone-status.json");
 
     internal static void Log(string message)
     {
@@ -500,14 +511,17 @@ static class Program
         return string.IsNullOrEmpty(text) ? text : Email.Replace(text, "$1***@$2");
     }
 
-    // The lines older versions wrote are hidden too.
+    // The lines older versions wrote are hidden too.  And the log never fills
+    // the player's disk (Leo 2026-12-31): past 1 MB only its end stays.
     static void HideAccountInOldLog()
     {
         try
         {
             if (!File.Exists(logPath)) return;
             string text = File.ReadAllText(logPath);
-            string hidden = HideAccount(text);
+            string hidden = text;
+            if (hidden.Length > 1000000) hidden = hidden.Substring(hidden.IndexOf('\n', hidden.Length - 200000) + 1);
+            hidden = HideAccount(hidden);
             if (hidden != text) File.WriteAllText(logPath, hidden);
         }
         catch { }
@@ -522,6 +536,9 @@ static class Program
     // 设置「最小化到托盘」, written by the tool (src/utils/tray_mode.py): there
     // while it is on. Read every poll, so a change reaches an open window.
     static readonly string trayPath = Path.Combine(dataDir, "tray-minimize.txt");
+    // 设置「桌面分身画面更顺」, written by the tool (src/utils/clone_smooth.py):
+    // there while it is on. Read before each connect.
+    static readonly string smoothPath = Path.Combine(dataDir, "smooth-view.txt");
     // The first time only, the icon says where the window went.
     static readonly string trayTipPath = Path.Combine(dataDir, "tray-tip-shown.txt");
     static ITaskbarList taskbar;
@@ -572,6 +589,7 @@ static class Program
         { "變更密碼", "更改密碼" }, { "遠端", "遠程" }, { "重新開機", "重啟電腦" },
         { "資料夾", "文件夾" }, { "視窗", "窗口" }, { "圖示", "圖標" }, { "伺服器", "服務器" },
         { "網路", "網絡" }, { "連線", "連接" }, { "預設", "默認" },
+        { "終端機（系統管理員）", "終端（管理員）" }, { "於", "于" },
     };
 
     // A player-facing text in the tool's language.
@@ -600,6 +618,89 @@ static class Program
     {
         bool enabled;
         return WTSIsChildSessionsEnabled(out enabled) && enabled;
+    }
+
+    // The part of Windows' Remote Desktop service that takes the clone's
+    // connection. It is not the Remote Desktop port: the clone goes through this
+    // listener with Remote Desktop off, and without it every try ends after 16 s
+    // with 516 while child sessions read as on and the service as running
+    // (YES-BD2 #207; reproduced on Windows Server 2025 and Windows 11 25H2,
+    // 2026-12-30). Enabled() only reads the setting, so it cannot tell.
+    const string CloneListener = "7A78855482A04FA781DC";
+    const int StateListen = 6;
+
+    // "listening", "not listening", or "unknown" when Windows gives no list.
+    // Every listener's name and state goes into names for the log.
+    internal static string ListenerState(out string names)
+    {
+        names = "-";
+        IntPtr list;
+        int count;
+        try
+        {
+            if (!WTSEnumerateSessionsW(IntPtr.Zero, 0, 1, out list, out count))
+            {
+                names = "error " + Marshal.GetLastWin32Error();
+                return "unknown";
+            }
+        }
+        catch (Exception ex) { names = ex.GetType().Name; return "unknown"; }
+        var found = new StringBuilder();
+        bool listening = false;
+        int size = Marshal.SizeOf(typeof(SessionInfo));
+        for (int i = 0; i < count; i++)
+        {
+            var info = (SessionInfo)Marshal.PtrToStructure(new IntPtr(list.ToInt64() + (long)i * size), typeof(SessionInfo));
+            // Listeners are numbered from 65536; the rest are people's sessions.
+            if (info.Id < 65536) continue;
+            string name = Marshal.PtrToStringUni(info.Name);
+            found.Append(name + "/" + info.State + " ");
+            if (info.State == StateListen && string.Equals(name, CloneListener, StringComparison.OrdinalIgnoreCase)) listening = true;
+        }
+        WTSFreeMemory(list);
+        if (found.Length > 0) names = found.ToString().Trim();
+        return listening ? "listening" : "not listening";
+    }
+
+    // Child sessions read as on but nothing takes the clone's connection: off
+    // and on again makes Windows start that part anew (turning on alone does
+    // nothing while it already reads as on; all three measured, see above).
+    // Only while there is no clone session, which turning off could end.
+    internal static bool WakeListener()
+    {
+        string names;
+        string state = ListenerState(out names);
+        Log("clone listener: " + state + " (" + names + ")");
+        if (state != "not listening") return false;
+        uint id;
+        if (WTSGetChildSessionId(out id) && id != 0 && id != uint.MaxValue)
+        {
+            Log("clone listener: left alone, clone session " + id + " is there");
+            return false;
+        }
+        bool off = WTSEnableChildSessions(false);
+        System.Threading.Thread.Sleep(1000);
+        bool on = WTSEnableChildSessions(true);
+        for (int i = 0; i < 20 && state != "listening"; i++)
+        {
+            System.Threading.Thread.Sleep(500);
+            state = ListenerState(out names);
+        }
+        Log("clone listener: turned off (" + off + ") and on (" + on + "), now " + state + " (" + names + ")");
+        return state == "listening";
+    }
+
+    // The Windows files that part is made of: a trimmed Windows without them
+    // gives the same 516.
+    static string SystemFile(string name)
+    {
+        try
+        {
+            string path = Path.Combine(Environment.SystemDirectory, name);
+            if (!File.Exists(path)) return name + " missing";
+            return name + " " + System.Diagnostics.FileVersionInfo.GetVersionInfo(path).ProductVersion;
+        }
+        catch (Exception ex) { return name + " (" + ex.GetType().Name + ")"; }
     }
 
     // The port the Remote Desktop listener uses (BetterGI reads it the same way).
@@ -1004,6 +1105,23 @@ static class Program
         }
     }
 
+    // Windows takes the clone's screen away first and ends the tool ~5 s later:
+    // let it give the graphics card back before that.  At most 3 s.
+    static void StopCaptureInClone()
+    {
+        try
+        {
+            if (!File.Exists(statusPath)) return;
+            if ((DateTime.UtcNow - File.GetLastWriteTimeUtc(statusPath)).TotalSeconds > 5) return;
+            File.WriteAllText(closingPath, "closing");
+            for (int i = 0; i < 30 && File.Exists(closingPath); i++) System.Threading.Thread.Sleep(100);
+            bool taken = !File.Exists(closingPath);
+            if (!taken) File.Delete(closingPath);
+            Log("capture in the clone stopped before the sign-out: " + taken);
+        }
+        catch (Exception ex) { Log("capture stop failed: " + ex.Message); }
+    }
+
     static void SignOutChild(bool wait = false)
     {
         uint id;
@@ -1012,6 +1130,7 @@ static class Program
             Log("sign out: no child session");
             return;
         }
+        StopCaptureInClone();
         Log("signing out child session " + id);
         var info = new System.Diagnostics.ProcessStartInfo("logoff", id.ToString()) { UseShellExecute = false, CreateNoWindow = true };
         using (var logoff = System.Diagnostics.Process.Start(info))
@@ -1448,6 +1567,10 @@ static class Program
             Hklm(windows, "CurrentBuild") + "." + Hklm(windows, "UBR"));
         Log("facts: child sessions " + Enabled() + ", port " + RdpPort() +
             ", dll " + Hklm(@"SYSTEM\CurrentControlSet\Services\TermService\Parameters", "ServiceDll"));
+        string listeners;
+        string listener = ListenerState(out listeners);
+        Log("facts: clone listener " + listener + " (" + listeners + "), " + SystemFile("rdpcorets.dll") + ", " +
+            SystemFile("termsrv.dll") + ", " + SystemFile("rdpserverbase.dll") + ", " + SystemFile("rdpbase.dll"));
         Log("facts: fDenyTSConnections " + Hklm(server, "fDenyTSConnections") + ", fSingleSessionPerUser " + Hklm(server, "fSingleSessionPerUser") +
             ", listener fEnableWinStation " + Hklm(server + @"\WinStations\RDP-Tcp", "fEnableWinStation") +
             ", SecurityLayer " + Hklm(server + @"\WinStations\RDP-Tcp", "SecurityLayer"));
@@ -1770,6 +1893,9 @@ static class Program
         bool microsoftRetried = !(IsMicrosoftAccount(account) && preCheck == 0);
         int microsoftCheck = IsMicrosoftAccount(account) ? preCheck : -1;
         var timer = new Timer { Interval = 2000 };
+        bool smoothAsked = false;
+
+        bool listenerWoken = false;
 
         Action connect = delegate
         {
@@ -1792,6 +1918,22 @@ static class Program
                 try { ocx.AdvancedSettings7.EnableCredSspSupport = true; } catch { }
                 object yes = true;
                 ((IMsRdpExtendedSettings)rdp.Ocx).put_Property("ConnectToChildSession", ref yes);
+                // Share the picture's memory with the clone instead of encoding
+                // and decoding each picture (this PC connects to itself). Left
+                // alone unless the setting is, or was, on. Windows refusing it
+                // only means the usual way.
+                bool smooth = File.Exists(smoothPath);
+                if (smooth || smoothAsked)
+                {
+                    try
+                    {
+                        object share = smooth;
+                        ((IMsRdpExtendedSettings)rdp.Ocx).put_Property("EnableFrameBufferRedirection", ref share);
+                        smoothAsked = smooth;
+                        Log("smooth view: " + (smooth ? "on" : "off"));
+                    }
+                    catch (Exception ex) { Log("smooth view refused: " + ex.Message); }
+                }
                 Log("connecting");
                 ocx.Connect();
             }
@@ -1985,12 +2127,32 @@ static class Program
                     Log("first logon failed, not retrying: " + why);
                     if (IsConnectFailure(reason))
                     {
+                        // Once: Windows' own part for the clone is not running
+                        // (YES-BD2 #207), start it anew and connect again.
+                        if (!listenerWoken)
+                        {
+                            listenerWoken = true;
+                            if (WakeListener())
+                            {
+                                wantReconnect = true;
+                                connect();
+                                return;
+                            }
+                        }
+                        string listenerNames;
+                        bool noListener = ListenerState(out listenerNames) == "not listening";
                         // Never reached the sign-in: keep a saved password.
-                        if (launchPending) { launchPending = false; WriteLaunchResult("failed noconnect " + reason); }
+                        if (launchPending) { launchPending = false; WriteLaunchResult("failed noconnect " + reason + (noListener ? " nolistener" : "")); }
                         try { LogConnectFacts(lastAttempt.AddSeconds(-2)); }
                         catch (Exception ex) { Log("facts: " + ex.Message); }
                         // The folder path is shown as it is, never converted.
-                        MessageBox.Show(Say(
+                        MessageBox.Show(Say(noListener ?
+                            "連不上桌面分身（不是密碼的問題）。\n\n這台電腦的 Windows 沒有啟動桌面分身要用的功能。" +
+                            "\n\n請依序做：" +
+                            "\n1. 重新開機，再開一次桌面分身。" +
+                            "\n2. 還是不行：在「開始」按鈕上按右鍵，選「終端機（系統管理員）」，輸入 sfc /scannow 按 Enter，跑完重新開機再試。" +
+                            "\n3. 還是不行就是這個 Windows 少了這個功能（常見於精簡版、改過的 Windows），請改用一般模式。" +
+                            "\n\n請把這個資料夾裡的 viewer.log 傳給我們：\n" :
                             "連不上桌面分身（不是密碼的問題）。\n\nWindows 的說明：" + why +
                             "\n\n請依序試：" +
                             "\n1. 關掉這個視窗和工具，重新打開工具再按一次「在桌面分身跑」。" +

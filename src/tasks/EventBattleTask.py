@@ -43,8 +43,14 @@ from src.utils.free_switch import ensure_free_switch_on
 from src.utils.frozen_screen import FrozenScreen
 from src.utils.image_utils import template_match_response
 from src.utils.ocr_utils import keyword_match_count, normalize_ocr_text, title_word_read
-from src.utils.press_confirm import SLOW_PC_GRACE_SECONDS, wait_for
-from src.utils.wait_limits import LOADING_MAX_SECONDS, ProgressWait, StillTimer, is_loading_dark
+from src.utils.press_confirm import SECOND_PRESS_SECONDS, SLOW_PC_GRACE_SECONDS, wait_for
+from src.utils.wait_limits import (
+    LOADING_MAX_SECONDS,
+    MOVING_MAX_SECONDS,
+    ProgressWait,
+    StillTimer,
+    is_loading_dark,
+)
 from src.utils.stop_exc import reraise_if_stopping
 
 # 1920x1080 reference coordinates / ROIs.
@@ -133,7 +139,7 @@ AP_SHORT_CANCEL_READS = 3
 FAIL_SETTLE_SECONDS = 300.0
 BANNER_CLICK_ATTEMPTS = 3
 BANNER_POSITION_TOLERANCE = 24
-HUB_RETRY_SECONDS = 6.0
+HUB_RETRY_SECONDS = SECOND_PRESS_SECONDS  # the event page may come this late
 # The way home after the battles looks for the stage page / hub this long.
 ROUTE_LOOK_SECONDS = 1.0
 MODE_CLICK_ATTEMPTS = 3
@@ -592,7 +598,7 @@ class EventBattleTask(EventPresetMixin, _ClaimTaskBase):
         if stuck and farm is None:
             note = "；".join(stuck) + "。活动AP留着没用（不会拿去快速战斗还没推到的关卡）"
             self.log_warning(f"活动每日战斗：{note}", notify=True)
-            run_report.add_current_note(note)
+            run_report.add_skip_note(note)
             return self._finish("没推到设置的关卡，没有快速战斗")
         if farm and self._battle_budget() > 0:
             mode, stage = farm
@@ -619,7 +625,7 @@ class EventBattleTask(EventPresetMixin, _ClaimTaskBase):
                     "今天剩下的活动AP没用掉"
                 )
                 self.log_warning(f"活动每日战斗：{note}。", notify=True)
-                run_report.add_current_note(note)
+                run_report.add_skip_note(note)
                 return self._finish("快速战斗未执行")
             if result == "no_ap":
                 return self._finish(f"{done_text}，{self._no_ap_text()}")
@@ -635,7 +641,7 @@ class EventBattleTask(EventPresetMixin, _ClaimTaskBase):
             f"{where}打输了{unused}，今天的活动战斗不再继续，已回主页。"
             "可以把「挑战战斗最高关卡」设成打得过的关卡，或打开「只刷普通难度」"
         )
-        run_report.add_current_note(note)
+        run_report.add_skip_note(note)
         return self._finish(f"{where}打输了{unused}，今天不再打")
 
     def _modes(self) -> tuple[str, ...]:
@@ -1251,6 +1257,7 @@ class EventBattleTask(EventPresetMixin, _ClaimTaskBase):
             f"{mode}选第{target}关",
             lambda: self._click_reference(*point, after_sleep=0.8),
             lambda: self._panel_stage(mode) == target,
+            eager=True,
             still_before=lambda: self._panel_stage(mode) == current,
         )
         if not outcome:
@@ -1551,9 +1558,10 @@ class EventBattleTask(EventPresetMixin, _ClaimTaskBase):
     def _between_battles(self, frame, boxes, battle_seen: bool, still, since_battle: float) -> bool:
         """The game is moving on by itself to the chain's next battle or its
         result screen (see VICTORY_TEXT's note): VICTORY read, or a battle
-        seen and the screen loading or moving.  Never past LOADING_MAX_SECONDS
-        after the last battle frame.  Nothing is pressed."""
-        if since_battle > LOADING_MAX_SECONDS:
+        seen and the screen loading or moving.  Never past MOVING_MAX_SECONDS
+        (LOADING_MAX_SECONDS on a black loading screen) after the last battle
+        frame.  Nothing is pressed."""
+        if since_battle > (LOADING_MAX_SECONDS if is_loading_dark(frame) else MOVING_MAX_SECONDS):
             return False
         if title_word_read(boxes, (VICTORY_TEXT,)):
             return True

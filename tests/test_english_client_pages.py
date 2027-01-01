@@ -11,7 +11,7 @@ from unittest import mock
 import cv2
 import numpy as np
 
-from src.tasks import CraftGearTask, DoomBookTask, EventBattleTask, FishingTask, FreeDiamondTask, FreeGachaTask, JunkGearTask, PVPTask, RedemptionTowerTask, TalosTask
+from src.tasks import CraftGearTask, DoomBookTask, EventBattleTask, EventRewardTask, FishingTask, FreeDiamondTask, FreeGachaTask, JunkGearTask, PVPTask, RedemptionTowerTask, TalosTask
 from src.tasks import enhance_dialog
 from src.tasks import PowderTask, infinite_gacha, powder_plan
 from src.tasks.InfiniteGachaTask import InfiniteGachaTask
@@ -30,6 +30,7 @@ from src.tasks.map_trade.navigator_constants import DISCOUNT_SHOP_CLOSE_KEYWORDS
 from src.tasks.map_trade.trader import Trader
 from src.tasks.map_trade.trader_cartridge import shop_cartridge_templates_for_client
 from src.tasks.steal import panel
+from src.tasks.steal.targets import TARGETS
 from src.tasks.talos import stages
 from src.utils import cartridge_quick_switch as tabs
 from src.utils import card_insert, field_battle, game_language, game_text, game_text_en, home_confirmation, known_popups
@@ -193,6 +194,15 @@ class OtherPagesTest(EnglishPages):
         )
         self.assertIn("秒内确认隐藏物品的位置", text)
 
+    def test_nothing_to_absorb_toast(self):
+        # 2K 2026-12-31, 活动卡3 海岸椰林: unread, it was warned about as a
+        # press that did nothing.
+        text = self.vision.ocr_text(
+            page("nothing_to_absorb_toast"), "x",
+            relative_roi=collector_constants.action_feedback_relative_roi(),
+        )
+        self.assertIn(collector_constants.ACTION_FAILURE_FEEDBACK["吸收"][0], text)
+
     def test_target_level_under_a_two_line_label(self):
         """「Indiv. Target」 「Upgrade Level」 「5」: read 1 with the 简中 rows."""
         read = self.navigator.task.ocr
@@ -289,6 +299,16 @@ class OtherPagesTest(EnglishPages):
         self.assertGreater(run.x, 960)
         self.assertLess(run.y, 720)  # the dialog's, not the menu's under it
 
+    def test_fiend_hunt_season_reward_over_the_square(self):
+        # 2K 2026-12-31: it hid the wish row, and the day was called wished.
+        boxes = self.navigator.task.ocr(frame=page("season_reward"))
+        press = known_popups.pick(boxes)
+        self.assertEqual("点击画面返回", press.label)
+        self.assertGreater(press.box.y, 800)
+        _text, action, target = PVPTask.PVPTask._pvp_special_page_action(boxes)
+        self.assertEqual("魔兽追踪者赛季奖励", action)
+        self.assertGreater(target.y, 800)
+
     def test_exit_game_and_stray_settings(self):
         boxes = self.read(page("exit_dialog"))
         self.assertTrue(known_popups.is_quit_dialog(boxes))
@@ -380,6 +400,63 @@ class OtherPagesTest(EnglishPages):
         cards = panel.read_panel(panel.to_reference(boxes, (1080, 1920))).cards
         self.assertEqual(["", "5天", "5天", "5天"], [card.cooldown for card in cards])
         self.assertEqual(["偷窃"] * 3, [card.label for card in cards[1:]])
+
+    def test_map_skill_toasts(self):
+        # 2K 2026-12-28: read, but not known, so every press waited for its
+        # count instead.
+        for action, text in (
+            ("吸收", "Absorb nearby items."),
+            ("召集", "Assembles field fiends that give rewards."),
+            ("召集", "Absorb nearbyitems. Assembles field fiends that give rewards"),
+            ("压制", "All monsters on the map have been overpowered."),
+        ):
+            read = game_text_en.to_cn(text)
+            self.assertTrue(
+                any(phrase in read for phrase in collector_constants.ACTION_SUCCESS_FEEDBACK[action]), read
+            )
+
+    def _steal_boxes(self, name, roi):
+        x, y, w, h = roi
+        boxes = self.vision.ocr_boxes(page(name)[y : y + h, x : x + w], "x")
+        for box in boxes:
+            box.x, box.y = box.x + x, box.y + y
+        return panel.to_reference(boxes, (1080, 1920))
+
+    def test_steal_result_and_used_card(self):
+        # 2K 2026-12-28: the gold banner, and a used card pressed by hand.
+        self.assertEqual(15460, panel.gold_gained(self._steal_boxes("steal_banner", panel.BANNER_RECT)))
+        self.assertIsNone(panel.gold_gained(self._steal_boxes("steal_window_shop", panel.BANNER_RECT)))
+        self.assertTrue(panel.unusable_toast(self._steal_boxes("steal_unusable", panel.TOAST_RECT)))
+        cards = panel.read_panel(self._steal_boxes("steal_unusable", panel.PANEL_RECT)).cards
+        self.assertEqual([("偷窃", "6天")] * 3, [(card.label, card.cooldown) for card in cards])
+
+    def test_steal_npc_names(self):
+        # As their panels named them on the 2K, 2026-12-28.
+        seen = (
+            "Bored Hoarder", "Curious Young Man", "Daref Loan Shark", "Brwynn Shop Owner",
+            "Carefree Mercenary", "Pub Customer", "Wind-Loving Young Man", "Young Man in Love",
+            "Silk Road Merchant", "Magic Tower Apprentice Mage", "Warehouse Golem",
+            "Leisurely Ferryman", "Rodev Tax Officer",
+        )
+        for name, target in zip(seen, TARGETS, strict=True):
+            for text in (name, f"F {name}", name.replace(" ", "")):
+                read = game_text_en.to_cn(text)
+                self.assertEqual([target.name], [t.name for t in TARGETS if t.regex.search(read)], text)
+        header = self._steal_boxes("steal_unusable", panel.HEADER_RECT)
+        self.assertIsNotNone(panel.prompt_names(header, TARGETS[-1].regex))
+
+    def test_steal_window(self):
+        # 2K 2026-12-28: no 简中 word in it, so all 20 presses were cancelled as
+        # 「这张卡打开的不是偷窃窗」 and nothing was stolen.
+        for name in ("steal_window_shop", "steal_window_town"):
+            popup = panel.read_popup(self._steal_boxes(name, panel.POPUP_RECT))
+            self.assertTrue(popup.shown, popup.text)
+            self.assertFalse(popup.paid)
+            self.assertIn("持有物列表", popup.text)
+            self.assertIn("偷窃成功率100%", popup.text)
+            for button, (at_x, at_y) in ((popup.steal_button, (1051, 696)), (popup.cancel_button, (820, 696))):
+                self.assertLess(abs(button[0] - at_x), 12)
+                self.assertLess(abs(button[1] - at_y), 8)
 
     def task(self, cls, frame):
         """A bare task whose screen is ``frame``."""
@@ -547,6 +624,26 @@ class OtherPagesTest(EnglishPages):
         self.assertLess(abs(button.y + button.height / 2 - 1004), 15)
         self.assertIn("确认", known_popups.pick(boxes).label)
 
+    def test_rank_down_page(self):
+        # 2K 2026-12-29: 一键日常 stood 5 minutes on it and stopped.
+        frame = page("pvp_rank_fallen")
+        boxes = self.vision.ocr_boxes(frame, "x")
+        _text, title, button = PVPTask.PVPTask._pvp_special_page_action(boxes)
+        self.assertEqual("段位下滑", title)
+        self.assertLess(abs(button.y + button.height / 2 - 1004), 15)
+        self.assertIn("确认", known_popups.pick(boxes).label)
+
+    def test_a_page_with_only_a_confirm_is_closed_without_its_words(self):
+        for name in ("pvp_rank_fallen", "pvp_rank_up"):
+            boxes = self.vision.ocr_boxes(page(name), "x")
+            unknown = [box for box in boxes if box.name[:2] not in ("段位", "恭喜")]
+            self.assertLess(len(unknown), len(boxes))
+            self.assertIsNone(known_popups.pick(unknown, allow_cancel=True))
+            button = known_popups.info_page_confirm(unknown, 1920, 1080)
+            self.assertLess(abs(button.y + button.height / 2 - 1004), 15)
+        boxes = self.vision.ocr_boxes(page("craft_result"), "x")
+        self.assertIsNone(known_popups.info_page_confirm(boxes, 1920, 1080))
+
     def test_result_screens_of_the_daily(self):
         # 2K 2026-12-24: all four were done in the game and not recognised.
         frame = page("event_quick_reward")
@@ -562,6 +659,67 @@ class OtherPagesTest(EnglishPages):
         self.assertEqual((1, 1), CraftGearTask.parse_craft_result(text))
         frame = page("pvp_repeat_results")
         self.assertTrue(self.task(PVPTask.PVPTask, frame)._repeat_result_up())
+
+    def test_multiplier_setting_dialog(self):
+        # 4K 2026-12-26: the title was cut on both sides and every control sits
+        # lower than on the Chinese clients, so 10 instead of 20 was refused.
+        frame = page("pvp_multiplier_setting")
+        task = self.task(PVPTask.PVPTask, frame)
+        task.config = {}
+        clicks = []
+        task.operate_click = lambda x, y, **_k: clicks.append((x * 1920, y * 1080)) or True
+        self.assertTrue(task._open_multiplier_setting())
+        self.assertEqual(20, task._setting_multiplier_value())
+        self.assertTrue(task._setting_multiplier_matches(20))
+        self.assertFalse(task._setting_multiplier_matches(10))
+        self.assertTrue(task._setting_dialog_open(20))
+        clicks.clear()
+        task._click_setting_point(PVPTask.PVP_MULTIPLIER_1_OPTION_SCREEN_POINT, 0)
+        task._click_setting_point(PVPTask.PVP_MULTIPLIER_40_OPTION_SCREEN_POINT, 0)
+        task._click_setting_step("big_minus")
+        task._click_setting_step("big_plus")
+        task._click_setting_point(PVPTask.PVP_MULTIPLIER_CONFIRM_SCREEN_POINT, 0)
+        # MIN, MAX, -5, +5 and 确认 as read on the picture (「−」/「+」 are drawn at y 691).
+        for (x, y), (at_x, at_y) in zip(clicks, ((735, 589), (1184, 588), (884, 588), (1034, 588), (1038, 807)), strict=True):
+            self.assertLess(abs(x - at_x), 12)
+            self.assertLess(abs(y - at_y), 8)
+        clicks.clear()
+        task._click_setting_step("minus")
+        task._click_setting_step("plus")
+        self.assertEqual([(677, 691), (1242, 691)], [(round(x), round(y)) for x, y in clicks])
+
+    def test_multiplier_setting_is_not_seen_on_the_main_popup(self):
+        task = self.task(PVPTask.PVPTask, page("pvp_repeat_dialog"))
+        self.assertFalse(task._setting_dialog_open(40))
+
+    def _confirm_clicks_with_confirm_unread(self, name):
+        task = self.task(PVPTask.PVPTask, page(name))
+        task.config = {}
+        clicks = []
+        task.operate_click = lambda x, y, **_k: clicks.append((round(x * 1920), round(y * 1080))) or True
+        task._click_ocr_pattern_center = lambda *_a, **_k: False
+        task._multiplier_matches = lambda *_a, **_k: bool(clicks)
+        task._start_cost_is = lambda _n: False
+        task._confirm_setting_multiplier(20, last_round=False)
+        return clicks
+
+    def test_unread_confirm_never_presses_battle_start(self):
+        # The dialog's 确认 sits over the main popup's Battle Start: once the
+        # dialog is closed, the fixed point would start the battle.
+        self.assertEqual([], self._confirm_clicks_with_confirm_unread("pvp_repeat_dialog"))
+        ((x, y),) = self._confirm_clicks_with_confirm_unread("pvp_multiplier_setting")
+        self.assertLess(abs(x - 1038), 12)
+        self.assertLess(abs(y - 807), 8)
+
+    def test_chinese_multiplier_setting_stays_where_it_was(self):
+        game_language.reset()
+        task = object.__new__(PVPTask.PVPTask)
+        self.assertEqual(0, task._setting_shift())
+        self.assertTrue(task._setting_confirm_point_is_safe())
+        self.assertEqual(PVPTask.PVP_SETTING_CONFIRM_REFERENCE_ROI, task._setting_confirm_roi())
+        self.assertEqual(
+            task._mf_roi(*PVPTask.PVP_MULTIPLIER_SETTING_OCR_REFERENCE_ROI), task._setting_title_roi()
+        )
 
     def test_background_start_under_a_notice(self):
         # 2K 2026-12-25: the fight had started, the daily said it failed.
@@ -740,6 +898,30 @@ class OtherPagesTest(EnglishPages):
         names = [box.name for box in self.vision.ocr_boxes(page("event_reward_puzzle"), "x")]
         self.assertIn("全部解锁", names)
         self.assertIn("即刻刷新", names)  # 「Renew」 over 「Now」
+
+    def test_event_exchange_buttons(self):
+        # 2K 2026-12-29: 「Exchange x 100」 was no known button, 210 tokens stayed.
+        frame = page("event_exchange_210")
+        task = self.task(EventRewardTask.EventRewardTask, frame)
+        panel = task._reference_boxes(frame, EventRewardTask.PANEL_ROI, "x")
+        self.assertFalse(task._page_is_paid(frame, panel, "", "x"))
+        buttons = [(word, lit) for word, _box, lit in task._page_buttons(frame, panel, set())]
+        self.assertIn(("兑换100次", True), buttons)
+        self.assertIn(("兑换1次", True), buttons)
+        self.assertEqual("兑换10次", game_text_en.to_cn("Exchange x 10"))
+        self.assertEqual("兑换10次", game_text_en.to_cn("Exchangex10"))
+        paid = [*panel, SimpleNamespace(name="Full Moon Paid Dia Exchange", x=600, y=600, width=300, height=30)]
+        self.assertTrue(task._page_is_paid(frame, paid, "", "x"))
+
+    def test_cook_title_under_the_mission_banner(self):
+        # 2K 2026-12-29: 「Cook Leger」; the dishes were made, the step failed.
+        # (The banner of the same run laid over the page's real picture.)
+        for name in ("cook_title", "cook_title_under_banner"):
+            trader = self.trader(page(name))
+            with self.subTest(page=name):
+                self.assertIsNotNone(trader._generic_cooking_detail_snapshot(page(name)))
+        trader = self.trader(page("craft_result"))
+        self.assertIsNone(trader._generic_cooking_detail_snapshot(page("craft_result")))
 
     def test_story_battle_tip_is_no_defeat(self):
         """2K 2026-12-24: the tip 「Use your Characters' skills to defeat your
